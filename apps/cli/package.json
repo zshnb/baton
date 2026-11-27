@@ -1,0 +1,6 @@
+{
+  "name": "@baton/cli",
+  "private": true,
+  "type": "module",
+  "dependencies": { "@baton/harness": "0.1.0" }
+}

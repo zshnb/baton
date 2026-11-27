@@ -1,0 +1,81 @@
+import { randomBytes } from "node:crypto";
+import { readFile } from "node:fs/promises";
+import { createServer } from "node:http";
+import { homedir } from "node:os";
+import { delimiter, dirname, isAbsolute, join } from "node:path";
+import { createApi } from "./api.ts";
+
+const web = process.argv[2];
+if (!web || !isAbsolute(web)) throw new Error("The packaged web directory must be an absolute path.");
+const home = homedir();
+process.env.PATH = [...new Set([
+  ...(process.env.PATH ?? "").split(delimiter).filter(isAbsolute),
+  join(home, ".local/bin"), join(home, "bin"), "/opt/homebrew/bin", "/usr/local/bin",
+  "/usr/bin", "/bin", "/usr/sbin", "/sbin", dirname(process.execPath),
+])].join(delimiter);
+
+const secret = randomBytes(24).toString("hex");
+const prefix = `/${secret}/`;
+const api = createApi();
+const mime: Record<string, string> = {
+  html: "text/html; charset=utf-8", js: "text/javascript; charset=utf-8",
+  css: "text/css; charset=utf-8", woff2: "font/woff2", png: "image/png", svg: "image/svg+xml",
+};
+const csp = [
+  "default-src 'none'", "script-src 'self'", "style-src 'self'", "connect-src 'self' ipc: http://ipc.localhost",
+  "img-src 'self'", "font-src 'self'", "base-uri 'none'", "frame-ancestors 'none'", "form-action 'self'",
+].join("; ");
+
+const server = createServer((request, response) => {
+  response.setHeader("Content-Security-Policy", csp);
+  response.setHeader("Referrer-Policy", "no-referrer");
+  response.setHeader("X-Content-Type-Options", "nosniff");
+  response.setHeader("Cache-Control", "no-store");
+  const address = server.address();
+  if (!address || typeof address === "string" ||
+    request.headers.host !== `127.0.0.1:${address.port}` || !request.url?.startsWith(prefix)) {
+    response.writeHead(404).end();
+    return;
+  }
+  request.url = `/${request.url.slice(prefix.length)}`;
+  api.handle(request, response, () => {
+    if (request.method !== "GET" && request.method !== "HEAD") {
+      response.writeHead(405).end();
+      return;
+    }
+    const pathname = request.url!.split("?")[0];
+    const asset = /^\/assets\/([A-Za-z0-9_.-]+\.(js|css|woff2|png|svg))$/.exec(pathname);
+    const route = pathname === "/" || pathname === "/index.html"
+      ? { file: "index.html", type: "html" }
+      : asset && { file: `assets/${asset[1]}`, type: asset[2] };
+    if (!route) {
+      response.writeHead(404).end();
+      return;
+    }
+    void readFile(join(web, route.file)).then(
+      (file) => {
+        response.writeHead(200, { "Content-Type": mime[route.type], "Content-Length": file.length });
+        response.end(request.method === "HEAD" ? undefined : file);
+      },
+      () => response.writeHead(404).end(),
+    );
+  });
+});
+
+function shutdown() {
+  server.close();
+  void api.close().finally(() => {
+    server.closeAllConnections();
+    process.stdin.pause();
+  });
+}
+
+process.stdin.resume();
+process.stdin.once("end", shutdown);
+process.once("SIGTERM", shutdown);
+process.once("SIGINT", shutdown);
+server.listen(0, "127.0.0.1", () => {
+  const address = server.address();
+  if (!address || typeof address === "string") throw new Error("The desktop service did not bind to localhost.");
+  process.stdout.write(JSON.stringify({ port: address.port, secret }) + "\n");
+});

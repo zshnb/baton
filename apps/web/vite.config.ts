@@ -1,0 +1,29 @@
+import { defineConfig, type Plugin } from "vite";
+import { createApi } from "./server/api.ts";
+
+function baton(): Plugin {
+  let service: ReturnType<typeof createApi> | undefined;
+  return {
+    name: "baton-local-api",
+    configureServer(server) {
+      service = createApi();
+      server.middlewares.use(service.handle);
+    },
+    configurePreviewServer(server) {
+      service = createApi();
+      server.middlewares.use(service.handle);
+      server.httpServer.once("close", () => { void service?.close(); });
+    },
+    async closeBundle() {
+      await service?.close();
+    },
+  };
+}
+
+export default defineConfig({
+  base: "./",
+  plugins: [baton()],
+  server: { host: "127.0.0.1", port: 4173, strictPort: true, cors: false },
+  preview: { host: "127.0.0.1", port: 4173, strictPort: true, cors: false },
+  esbuild: { jsx: "automatic" },
+});

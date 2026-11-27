@@ -1,0 +1,54 @@
+[
+  {
+    "expect": {"jsonrpc":"2.0","method":"initialize","params":{"protocolVersion":1}},
+    "send": [{"result":{"protocolVersion":1,"agentCapabilities":{"loadSession":true,"promptCapabilities":{"image":true,"audio":false,"embeddedContext":true}}}}]
+  },
+  {
+    "expect": {"jsonrpc":"2.0","method":"session/new","params":{"mcpServers":[]}},
+    "send": [{"result":{"sessionId":"agy-session","modes":{"currentModeId":"default","availableModes":[{"id":"default","name":"Default"},{"id":"accept-edits","name":"Accept edits"},{"id":"auto","name":"Auto"},{"id":"plan","name":"Plan"}]}}}]
+  },
+  {
+    "expect": {"jsonrpc":"2.0","method":"session/set_model","params":{"sessionId":"agy-session","modelId":"gemini-test-high"}},
+    "send": [{"result":{}}]
+  },
+  {
+    "expect": {"jsonrpc":"2.0","id":4,"method":"session/prompt","params":{"sessionId":"agy-session"}},
+    "includes": ["producer=antigravity"],
+    "excludes": ["Prior turns"],
+    "send": [
+      {"method":"session/update","params":{"sessionId":"other-session","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"irrelevant"}}}},
+      {"method":"session/update","params":{"sessionId":"agy-session","update":{"sessionUpdate":"agent_thought_chunk","content":{"type":"text","text":"Editing the file."}}}},
+      {"id":4,"method":"session/request_permission","params":{"sessionId":"agy-session","toolCall":{"toolCallId":"tool-1","title":"File baton-poc.txt","rawInput":{"Content":"producer=antigravity\n","Overwrite":true,"Path":"/tmp/baton-proof/baton-poc.txt"}},"options":[{"optionId":"once","name":"Allow once","kind":"allow_once"},{"optionId":"never","name":"Deny","kind":"reject_once"}]}}
+    ]
+  },
+  {
+    "expect": {"jsonrpc":"2.0","id":4,"result":{"outcome":{"outcome":"selected","optionId":"once"}}},
+    "append": "producer=antigravity",
+    "send": [
+      {"method":"session/update","params":{"sessionId":"agy-session","update":{"sessionUpdate":"tool_call","kind":"edit","toolCallId":"tool-1","title":"Create baton-poc.txt","status":"completed"}}},
+      {"method":"session/update","params":{"sessionId":"agy-session","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"violet "}}}},
+      {"method":"session/update","params":{"sessionId":"agy-session","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"pine"}}}},
+      {"id":4,"result":{"stopReason":"end_turn"}}
+    ]
+  },
+  {
+    "expect": {"jsonrpc":"2.0","id":5,"method":"session/prompt","params":{"sessionId":"agy-session"}},
+    "includes": ["Prior turns", "reviewer=codex", "silver fern", "Git numstat", "finisher=antigravity"],
+    "excludes": ["producer=antigravity", "irrelevant"],
+    "send": [
+      {"id":"question-2","method":"session/request_permission","params":{"sessionId":"agy-session","toolCall":{"toolCallId":"interaction_2","title":"Continue with this choice?"},"options":[{"optionId":"opaque-answer","name":"Continue","kind":"allow_once"}]}}
+    ]
+  },
+  {
+    "expect": {"jsonrpc":"2.0","id":"question-2","result":{"outcome":{"outcome":"selected","optionId":"opaque-answer"}}},
+    "send": [{"id":"form-2","method":"elicitation/create","params":{"sessionId":"agy-session","mode":"form","message":"One question","requestedSchema":{"type":"object","required":["choice"],"properties":{"choice":{"type":"string","title":"Choose a label","oneOf":[{"const":"ok","title":"Proceed"}]}}}}}]
+  },
+  {
+    "expect": {"jsonrpc":"2.0","id":"form-2","result":{"action":"accept","content":{"choice":"ok"}}},
+    "append": "finisher=antigravity",
+    "send": [
+      {"method":"session/update","params":{"sessionId":"agy-session","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"silver fern"}}}},
+      {"id":5,"result":{"stopReason":"end_turn"}}
+    ]
+  }
+]

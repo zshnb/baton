@@ -1,0 +1,23 @@
+{
+  "name": "baton",
+  "private": true,
+  "type": "module",
+  "engines": { "node": ">=24" },
+  "workspaces": ["apps/*", "packages/*"],
+  "scripts": {
+    "check": "tsc --noEmit",
+    "test": "node --test packages/harness/test/*.test.ts apps/cli/test/*.test.ts apps/web/test/*.test.ts",
+    "dev": "npm run dev -w @baton/web",
+    "build": "npm run build -w @baton/web",
+    "desktop:build": "tauri build --bundles app",
+    "preview": "npm run preview -w @baton/web",
+    "probe": "node apps/cli/src/main.ts probe",
+    "poc": "node apps/cli/src/main.ts"
+  },
+  "devDependencies": {
+    "@tauri-apps/cli": "2.12.3",
+    "@types/node": "24.10.1",
+    "esbuild": "0.28.2",
+    "typescript": "5.9.3"
+  }
+}

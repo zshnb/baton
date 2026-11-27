@@ -1,0 +1,43 @@
+[
+  {
+    "expect": {"method":"initialize","params":{"capabilities":{"experimentalApi":true}}},
+    "send": [{"result":{"userAgent":"Codex Desktop/0.170.0 (baton; 0.1.0)","platformFamily":"unix","platformOs":"macos"}}]
+  },
+  {"expect":{"method":"initialized"}},
+  {
+    "expect": {"method":"thread/start","params":{"sandbox":"workspace-write","approvalPolicy":"on-request","approvalsReviewer":"user"}},
+    "send": [{"result":{"thread":{"id":"codex-thread"}}}]
+  },
+  {
+    "expect": {"method":"thread/inject_items","params":{"threadId":"codex-thread","items":[
+      {"type":"message","role":"user","content":[{"type":"input_text"}]},
+      {"type":"message","role":"assistant","content":[{"type":"output_text","text":"violet pine"}]},
+      {"type":"message","role":"user","content":[{"type":"input_text","text":"Git numstat after the preceding turn:\n1\t0\tbaton-poc.txt"}]}
+    ]}},
+    "send": [{"result":{}}]
+  },
+  {
+    "expect": {"method":"turn/start","params":{"threadId":"codex-thread","model":"codex-test"}},
+    "includes": ["reviewer=codex"],
+    "excludes": ["violet pine", "Prior turns"],
+    "send": [
+      {"result":{"turn":{"id":"turn-codex","status":"inProgress"}}},
+      {"method":"turn/started","params":{"threadId":"codex-thread","turn":{"id":"turn-codex","status":"inProgress"}}},
+      {"id":4,"method":"item/commandExecution/requestApproval","params":{"threadId":"codex-thread","turnId":"turn-codex","itemId":"command","command":"printf reviewer=codex","availableDecisions":["accept","decline","cancel"]}}
+    ]
+  },
+  {
+    "expect": {"id":4,"result":{"decision":"accept"}},
+    "send": [{"id":"question","method":"item/tool/requestUserInput","params":{"threadId":"codex-thread","turnId":"turn-codex","itemId":"question","questions":[{"id":"confirm","question":"Continue?","options":[{"label":"Continue"}]}]}}]
+  },
+  {
+    "expect": {"id":"question","result":{"answers":{"confirm":{"answers":["Continue"]}}}},
+    "append": "reviewer=codex",
+    "send": [
+      {"method":"item/commandExecution/outputDelta","params":{"threadId":"codex-thread","turnId":"turn-codex","itemId":"command","delta":"done"}},
+      {"method":"item/agentMessage/delta","params":{"threadId":"codex-thread","turnId":"turn-codex","itemId":"answer","delta":"violet pine and "}},
+      {"method":"item/agentMessage/delta","params":{"threadId":"codex-thread","turnId":"turn-codex","itemId":"answer","delta":"silver fern"}},
+      {"method":"turn/completed","params":{"threadId":"codex-thread","turn":{"id":"turn-codex","status":"completed"}}}
+    ]
+  }
+]

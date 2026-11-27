@@ -1,0 +1,51 @@
+import assert from "node:assert/strict";
+import { mkdtemp, readFile, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { test } from "node:test";
+import { fileURLToPath } from "node:url";
+import { AntigravityDriver, CodexDriver } from "@baton/harness";
+import { runHandoff } from "../src/handoff.ts";
+
+test("replays bidirectional approvals, questions, native injection and the warm-session delta", { timeout: 5_000 }, async (t) => {
+  const cwd = await mkdtemp(join(tmpdir(), "baton-replay-"));
+  t.after(() => rm(cwd, { recursive: true, force: true }));
+  const fixture = (name: string) => fileURLToPath(new URL(`../../../packages/harness/test/${name}`, import.meta.url));
+  const agy = new AntigravityDriver([process.execPath, fixture("replay.mjs"), fixture("fixtures/antigravity.json")]);
+  const codex = new CodexDriver([process.execPath, fixture("replay.mjs"), fixture("fixtures/codex.json")]);
+  const counts = { approvals: 0, questions: 0, commands: 0, changes: 0 };
+  const nativeIds: string[] = [];
+  const lines = ["producer=antigravity", "reviewer=codex", "finisher=antigravity"];
+  await runHandoff({
+    cwd,
+    drivers: { antigravity: agy, codex },
+    signal: t.signal,
+    models: { antigravity: "gemini-test-high", codex: "codex-test" },
+    onEvent(event, session) {
+      if (event.kind === "approval") {
+        counts.approvals++;
+        assert.ok(event.canAllow);
+        if (session.nativeSessionId === "agy-session") assert.match(event.detail ?? "", /producer=antigravity/);
+        assert.throws(() => session.respondApproval("stale", "allow"), /no longer pending/);
+        session.respondApproval(event.requestId, "allow");
+        assert.throws(() => session.respondApproval(event.requestId, "allow"), /no longer pending/);
+      }
+      if (event.kind === "question") {
+        counts.questions++;
+        const [question] = event.questions;
+        assert.throws(() => session.respondUserInput(event.requestId, { [question.id]: ["invalid"] }), /Invalid answer/);
+        session.respondUserInput(event.requestId, { [question.id]: [question.options![0].id] });
+      }
+      if (event.kind === "assistant_text") assert.ok(!event.text.includes("irrelevant"));
+      if (event.kind === "command") counts.commands++;
+      if (event.kind === "file_change") counts.changes++;
+      if (event.kind === "done") nativeIds.push(session.nativeSessionId);
+    },
+    async checkpoint(index) {
+      assert.equal(await readFile(join(cwd, "baton-poc.txt"), "utf8"), lines.slice(0, index + 1).join("\n") + "\n");
+      return "1\t0\tbaton-poc.txt";
+    },
+  });
+  assert.deepEqual(nativeIds, ["agy-session", "codex-thread", "agy-session"]);
+  assert.deepEqual(counts, { approvals: 2, questions: 3, commands: 1, changes: 1 });
+});
