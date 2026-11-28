@@ -118,15 +118,18 @@ export function Conversation({ turns, selectedDiff, preview, interactions, respo
                   img: ({ alt }) => <span>{alt || "Image"}</span>,
                 }}>{turn.answer}</Markdown></div>}
                 {turn.activities.length > 0 && (
-                  <div className="activities">{turn.activities.map((activity, index) => {
-                    const Icon = activityIcon[activity.kind];
-                    return activity.detail ? (
-                      <details className="activity" key={index}>
-                        <summary><Icon size={14} /><span>{activity.label}</span><ChevronRight className="activity-arrow" size={14} /></summary>
-                        <pre>{activity.detail}</pre>
-                      </details>
-                    ) : <div className="activity" key={index}><Icon size={14} /><span>{activity.label}</span></div>;
-                  })}</div>
+                  <details className="activity activity-group">
+                    <summary><Wrench size={14} /><span>Tool activity ({turn.activities.length})</span><ChevronRight className="activity-arrow" size={14} /></summary>
+                    <div className="activities">{turn.activities.map((activity, index) => {
+                      const Icon = activityIcon[activity.kind];
+                      return activity.detail ? (
+                        <details className="activity" key={index}>
+                          <summary><Icon size={14} /><span>{activity.label}</span><ChevronRight className="activity-arrow" size={14} /></summary>
+                          <pre>{activity.detail}</pre>
+                        </details>
+                      ) : <div className="activity" key={index}><Icon size={14} /><span>{activity.label}</span></div>;
+                    })}</div>
+                  </details>
                 )}
                 {interactions?.turnId === turn.id && interactions.requests.map((request) => (
                   <RequestCard key={request.requestId} request={request} respond={(payload) => respond(turn.id, request.requestId, payload)} />

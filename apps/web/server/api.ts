@@ -4,7 +4,7 @@ import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 import { z } from "zod";
 import { formatTurnPrompt, NativeSessionUnavailableError, type HarnessDriver, type HarnessSession, type HistoryItem } from "@baton/harness";
-import type { Activity, Catalog, Interaction, LoginState, NativeSessionRecord, NativeSyncResult, Project, Provider, ProviderStatus, StreamMessage, Thread, Turn } from "../src/types.ts";
+import type { Catalog, Interaction, LoginState, NativeSessionRecord, NativeSyncResult, Project, Provider, ProviderStatus, StreamMessage, Thread, Turn } from "../src/types.ts";
 import { changesBetween, locateProject, scratchProject, snapshot } from "./git.ts";
 import { configuredDriver, defaultProviderSettings, nativeLink, providerConfig, providerId, providerProfile } from "./providers.ts";
 import { Store } from "./store.ts";
@@ -277,12 +277,10 @@ export function createApi(options: {
           if (!saved || !(error instanceof NativeSessionUnavailableError)) throw error;
           run.signal.signal.throwIfAborted();
           saved = undefined;
-          const activity: Activity = {
+          turn.activities.push({
             kind: "tool", label: "Replaced unavailable native session",
             detail: "Baton will restore recent history into a new session.",
-          };
-          turn.activities.push(activity);
-          run.send({ type: "activity", activity });
+          });
           return harness.openSession(project.path);
         });
         entry = { session, record: saved ?? {
@@ -327,9 +325,7 @@ export function createApi(options: {
           origin.nativeKey = event.nativeTurnId;
         } else if ("label" in event && turn.activities.length < 40 && event.label !== "Command output") {
           const payload = JSON.stringify(event.data);
-          const activity: Activity = { kind: event.kind, label: event.label.slice(0, 160), detail: payload?.slice(0, 2_000) };
-          turn.activities.push(activity);
-          run.send({ type: "activity", activity });
+          turn.activities.push({ kind: event.kind, label: event.label.slice(0, 160), detail: payload?.slice(0, 2_000) });
         }
       }
       if (turn.status === "running") throw new Error("The provider ended without a completed turn.");

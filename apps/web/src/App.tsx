@@ -323,9 +323,6 @@ export function App() {
           case "text":
             update((value) => value.map((turn) => turn.id === turnId ? { ...turn, answer: turn.answer + event.text } : turn));
             break;
-          case "activity":
-            update((value) => value.map((turn) => turn.id === turnId ? { ...turn, activities: [...turn.activities, event.activity] } : turn));
-            break;
           case "interaction":
             setRun((value) => value && { ...value, requests: [...value.requests, event.interaction] });
             break;

@@ -109,7 +109,8 @@ test("imports external turns on focus and before send, then hands them to the ot
     assert.deepEqual((await sync()).turns, final.turns);
     await run("antigravity", "Continue after Codex was deleted");
     const recovered = await run("codex", "Continue in the replacement Codex session");
-    assert.ok(recovered.some((message) => message.type === "activity" && message.activity.label === "Replaced unavailable native session"));
+    assert.ok(recovered.some((message) => message.type === "finished" &&
+      message.turn.activities.some(({ label }) => label === "Replaced unavailable native session")));
     assert.ok(injected.at(-1)?.some(({ text }) => text === "opal leaf"));
     assert.ok(injected.at(-1)?.some(({ text }) => text === "Continue after Codex was deleted"));
     assert.equal((await sync()).changed, 0);

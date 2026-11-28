@@ -58,7 +58,6 @@ export type StreamMessage =
   | { type: "history"; turns: Turn[] }
   | { type: "turn"; turn: Turn }
   | { type: "text"; text: string }
-  | { type: "activity"; activity: Activity }
   | { type: "interaction"; interaction: Interaction }
   | { type: "resolved"; requestId: string }
   | { type: "finished"; turn: Turn };

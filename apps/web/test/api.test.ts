@@ -48,13 +48,16 @@ test("streams edits and resumes both providers after restarting Baton without re
         async setModel() {},
         async *startTurn(input) {
           if (input.inlineContext) inline.push(input.inlineContext);
+          yield { kind: "command", label: "Check workspace", data: { output: "Workspace ready" } };
           if (kind === "antigravity") {
             approval = Promise.withResolvers<boolean>();
             yield { kind: "approval", requestId: "approve", title: "Append test line", canAllow: true };
             if (!await approval.promise) throw new Error("Approval denied");
           }
           await appendFile(join(cwd, "example.txt"), kind + "\n");
-          yield { kind: "assistant_text", text: `${kind} wrote a line` };
+          yield { kind: "assistant_text", text: `${kind} wrote` };
+          yield { kind: "tool", label: "Saved edit", data: { file: "example.txt" } };
+          yield { kind: "assistant_text", text: " a line" };
           yield { kind: "done", status: "completed" };
         },
         respondApproval(id, decision) {
@@ -115,6 +118,7 @@ test("streams edits and resumes both providers after restarting Baton without re
       let id = "";
       let finished: Turn | undefined;
       let pending = "";
+      const events: StreamMessage["type"][] = [];
       try {
         while (true) {
           const { value, done } = await reader.read();
@@ -123,6 +127,7 @@ test("streams edits and resumes both providers after restarting Baton without re
           pending = lines.pop()!;
           for (const line of lines) {
             const event = JSON.parse(line) as StreamMessage;
+            events.push(event.type);
             if (event.type === "turn") id = event.turn.id;
             if (event.type === "interaction") {
               const approval = await request(`/api/turns/${id}/respond`, { requestId: event.interaction.requestId, decision: "allow" });
@@ -135,6 +140,11 @@ test("streams edits and resumes both providers after restarting Baton without re
         await reader.cancel();
       }
       assert.ok(finished);
+      assert.deepEqual(events, ["history", "turn", ...(provider === "antigravity" ? ["interaction", "resolved"] : []), "text", "text", "finished"]);
+      assert.deepEqual(finished.activities, [
+        { kind: "command", label: "Check workspace", detail: '{"output":"Workspace ready"}' },
+        { kind: "tool", label: "Saved edit", detail: '{"file":"example.txt"}' },
+      ]);
       return finished;
     }
 

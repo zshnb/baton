@@ -157,13 +157,14 @@ svg { flex-shrink: 0; stroke-width: 1.7; }
 .markdown pre code { background: transparent; padding: 0; }
 .markdown a { color: var(--brand-dark); }
 .markdown blockquote { border-left: 2px solid var(--line); padding-left: 12px; margin-left: 0; color: var(--muted); }
-.activities { display: flex; flex-direction: column; align-items: flex-start; gap: 4px; margin-top: 11px; }
+.activities { display: flex; flex-direction: column; align-items: flex-start; gap: 4px; padding: 4px 7px 7px; }
 .activity { max-width: 100%; min-height: 26px; display: inline-flex; gap: 6px; align-items: center; flex-wrap: wrap; padding: 4px 7px; border-radius: 6px; border: 1px solid #e9e6e2; background: #f7f6f3; color: #625e68; font-size: 11px; }
+.activity-group { width: fit-content; margin-top: 11px; }
 .activity > span, .activity summary span { min-width: 0; overflow-wrap: anywhere; }
 .activity:has(summary) { padding: 0; display: block; }
 .activity summary { display: flex; align-items: center; gap: 7px; min-height: 25px; padding: 4px 7px; cursor: pointer; list-style: none; }
 .activity summary::-webkit-details-marker { display: none; }
-.activity[open] .activity-arrow { transform: rotate(90deg); }
+.activity[open] > summary .activity-arrow { transform: rotate(90deg); }
 .activity pre { overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; max-height: 200px; border-top: 1px solid var(--line); padding: 8px; margin: 0; font-size: 11px; }
 .turn-state { display: flex; align-items: center; gap: 5px; margin-top: 9px; color: #716d76; font-size: 10.5px; }
 .turn-state svg { color: #599072; }
