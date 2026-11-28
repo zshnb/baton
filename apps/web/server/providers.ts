@@ -1,5 +1,5 @@
 import { homedir } from "node:os";
-import { isAbsolute, join } from "node:path";
+import { isAbsolute, join, resolve } from "node:path";
 import { AntigravityDriver, CodexDriver } from "@baton/harness";
 import { z } from "zod";
 import type { NativeSessionLink, NativeSessionRecord, Provider, ProviderSettings } from "../src/types.ts";
@@ -30,16 +30,19 @@ export function providerProfile(provider: Provider, settings: ProviderSettings):
   return JSON.stringify(location(provider, settings));
 }
 
-export function configuredDriver(provider: Provider, settings: ProviderSettings) {
-  const { home, appDataDir } = location(provider, settings);
+const savedLocation = z.object({ home: z.string().min(1), appDataDir: z.string().min(1).optional() });
+
+export function configuredDriver(provider: Provider, settings: ProviderSettings, profile?: string) {
+  const { home, appDataDir } = profile === undefined ? location(provider, settings) : savedLocation.parse(JSON.parse(profile));
   if (provider === "codex") {
     return new CodexDriver([settings.executable || "codex", "app-server", "--stdio"], home);
   }
+  if (!appDataDir) throw new Error("The Antigravity profile has no app data directory.");
   return new AntigravityDriver([
     settings.executable || "agy", "acp",
-    "--gemini-dir", home, "--app-data-dir", appDataDir!,
+    "--gemini-dir", home, "--app-data-dir", appDataDir,
     "--sandbox",
-  ]);
+  ], join(resolve(homedir(), home), appDataDir));
 }
 
 const shellWord = (value: string) => "'" + value.replaceAll("'", "'\"'\"'") + "'";

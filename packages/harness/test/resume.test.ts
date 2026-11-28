@@ -1,9 +1,65 @@
 import assert from "node:assert/strict";
-import { mkdtemp, realpath, rm, symlink } from "node:fs/promises";
+import { randomUUID } from "node:crypto";
+import { access, mkdir, mkdtemp, realpath, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import { test } from "node:test";
 import { AntigravityDriver, CodexDriver, NativeSessionUnavailableError } from "../src/index.ts";
+
+test("Codex permanently deletes the requested thread and tolerates an already deleted rollout", async () => {
+  const nativeId = randomUUID();
+  const driver = new CodexDriver([process.execPath, "-e", `
+    const assert = require("node:assert/strict");
+    require("node:readline").createInterface({ input: process.stdin }).on("line", (line) => {
+      const { id, method, params } = JSON.parse(line);
+      if (method === "initialized") return;
+      if (method === "initialize") return console.log(JSON.stringify({ id, result: {} }));
+      assert.equal(method, "thread/delete");
+      assert.equal(params.threadId, ${JSON.stringify(nativeId)});
+      console.log(JSON.stringify({ id, error: { code: -32600, message: "no rollout found for thread id " + params.threadId } }));
+    });
+  `]);
+  await driver.deleteNativeSession(process.cwd(), nativeId);
+});
+
+test("Antigravity deletes only the linked local transcript, summary, search index and artifacts", async (t) => {
+  const profile = await mkdtemp(join(tmpdir(), "baton-agy-delete-"));
+  t.after(() => rm(profile, { recursive: true, force: true }));
+  const id = randomUUID();
+  const otherId = randomUUID();
+  const index = join(profile, "conversation_summaries.db");
+  const transcript = (id: string) => join(profile, "conversations", `${id}.db`);
+  const artifact = join(profile, "brain", id);
+  const annotation = join(profile, "annotations", `${id}.pbtxt`);
+  await mkdir(join(profile, "conversations"));
+  await mkdir(artifact, { recursive: true });
+  await mkdir(join(profile, "annotations"));
+  await writeFile(annotation, "title: \"Fixture\"");
+  await writeFile(join(artifact, "artifact.md"), "Fixture");
+  using summaries = new DatabaseSync(index);
+  summaries.exec(`
+    CREATE TABLE conversation_summaries (conversation_id TEXT PRIMARY KEY);
+    CREATE VIRTUAL TABLE conversations_fts USING fts5(conversation_id UNINDEXED);
+    CREATE TABLE conversation_parents (conversation_id TEXT PRIMARY KEY);
+  `);
+  for (const nativeId of [id, otherId]) {
+    using db = new DatabaseSync(transcript(nativeId));
+    db.exec("PRAGMA journal_mode = WAL; CREATE TABLE steps (idx INTEGER PRIMARY KEY);");
+    for (const table of ["conversation_summaries", "conversations_fts", "conversation_parents"]) {
+      summaries.prepare(`INSERT INTO ${table} VALUES (?)`).run(nativeId);
+    }
+  }
+  const driver = new AntigravityDriver([process.execPath], profile);
+  await assert.rejects(driver.deleteNativeSession(profile, "../unrelated"), /valid conversation ID/);
+  await driver.deleteNativeSession(profile, id);
+  await driver.deleteNativeSession(profile, id);
+  for (const path of [transcript(id), artifact, annotation]) await assert.rejects(access(path), { code: "ENOENT" });
+  await access(transcript(otherId));
+  for (const table of ["conversation_summaries", "conversations_fts", "conversation_parents"]) {
+    assert.deepEqual(summaries.prepare(`SELECT conversation_id FROM ${table}`).all().map((row) => row.conversation_id), [otherId]);
+  }
+});
 
 test("Codex creates new Baton threads in the existing project with the same directory", async (t) => {
   const scratch = await mkdtemp(join(tmpdir(), "baton-codex-project-"));

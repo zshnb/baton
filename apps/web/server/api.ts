@@ -94,6 +94,7 @@ export function createApi(options: {
   const warm = new Map<string, SessionEntry>();
   const active = new Map<string, Active>();
   const syncing = new Map<string, { threadId: string; result: Promise<NativeSyncResult> }>();
+  const deleting = new Map<string, Promise<void>>();
   const logins = new Map<Provider, LoginJob>();
   const catalogCache = new Map<string, { expires: number; value: Promise<Catalog> }>();
   let closing: Promise<void> | undefined;
@@ -106,7 +107,8 @@ export function createApi(options: {
   }
 
   const settings = (provider: Provider) => ({ ...defaultProviderSettings, ...store.providerSettings(provider) });
-  const driver = (provider: Provider) => options.drivers?.[provider] ?? configuredDriver(provider, settings(provider));
+  const driver = (provider: Provider, profile?: string) =>
+    options.drivers?.[provider] ?? configuredDriver(provider, settings(provider), profile);
   const login = (provider: Provider): LoginState => logins.get(provider)?.state ?? { status: "idle" };
 
   async function probe(provider: Provider, cwd: string): Promise<ProviderStatus> {
@@ -199,7 +201,41 @@ export function createApi(options: {
     return sessions;
   }
 
+  function requireThreadNotDeleting(id: string): void {
+    if (deleting.has(id)) throw new HttpError(409, "This thread is being deleted.");
+  }
+
+  function deleteThread(id: string): Promise<void> {
+    const existing = deleting.get(id);
+    if (existing) return existing;
+    if ([...active.values()].some((run) => run.threadId === id)) {
+      throw new HttpError(409, "Finish the current turn before deleting this thread.");
+    }
+    const thread = store.thread(id);
+    if (!thread) return Promise.resolve();
+    const pendingSync = syncing.get(thread.projectId);
+    const result = (async () => {
+      if (pendingSync?.threadId === id) await Promise.allSettled([pendingSync.result]);
+      await Promise.all(closeThreadSessions(id));
+      const project = store.project(thread.projectId)!;
+      for (const { provider, profile, nativeSessionId } of store.nativeSessions(id)) {
+        try {
+          const harness = driver(provider, profile);
+          if (!harness.deleteNativeSession) throw new Error("This driver does not support native deletion.");
+          await harness.deleteNativeSession(project.path, nativeSessionId);
+        } catch (error) {
+          if (error instanceof NativeSessionUnavailableError) continue;
+          throw new HttpError(502, `Could not delete the ${provider} conversation. ${errorMessage(error)}`);
+        }
+      }
+      store.deleteThread(id);
+    })().finally(() => deleting.delete(id));
+    deleting.set(id, result);
+    return result;
+  }
+
   function synchronize(thread: Thread, project: Project): Promise<NativeSyncResult> {
+    requireThreadNotDeleting(thread.id);
     const existing = syncing.get(project.id);
     if (existing?.threadId === thread.id) return existing.result;
     if (existing || [...active.values()].some((run) => run.projectId === project.id)) {
@@ -255,6 +291,7 @@ export function createApi(options: {
     await synchronize(thread, project);
     if (closing) throw new HttpError(503, "Baton is closing.");
     if (res.destroyed) return;
+    requireThreadNotDeleting(thread.id);
     if (!store.thread(thread.id)) throw new HttpError(404, "Thread not found.");
     if ([...active.values()].some((run) => run.projectId === project.id)) {
       throw new HttpError(409, "Another turn is running in this repository.");
@@ -475,6 +512,7 @@ export function createApi(options: {
       if (path[1] === "threads") {
         if (path.length === 4 && path[3] === "project") {
           const { thread } = projectsThread(z.uuid().parse(path[2]));
+          requireThreadNotDeleting(thread.id);
           const { projectId } = threadProject.parse(data);
           if (!store.project(projectId)) throw new HttpError(404, "Project not found.");
           if (thread.projectId === projectId) return json(res, thread);
@@ -483,12 +521,7 @@ export function createApi(options: {
           return json(res, moved);
         }
         if (path.length === 4 && path[3] === "delete") {
-          const id = z.uuid().parse(path[2]);
-          if ([...active.values()].some((run) => run.threadId === id)) {
-            throw new HttpError(409, "Finish the current turn before deleting this thread.");
-          }
-          store.deleteThread(id);
-          await Promise.allSettled(closeThreadSessions(id));
+          await deleteThread(z.uuid().parse(path[2]));
           return json(res, {});
         }
         if (path[2] && path[3] === "sync-native") {
@@ -497,6 +530,7 @@ export function createApi(options: {
         }
         if (path[2] && path[3] === "native-sessions") {
           const { thread, project } = projectsThread(path[2]);
+          requireThreadNotDeleting(thread.id);
           if ([...active.values()].some((run) => run.threadId === thread.id)) {
             throw new HttpError(409, "Finish the current turn before opening a native session.");
           }
@@ -507,6 +541,8 @@ export function createApi(options: {
             if (record) links.push(nativeLink(record, config, project.path));
           }
           await Promise.all(closeThreadSessions(thread.id));
+          requireThreadNotDeleting(thread.id);
+          if (!store.thread(thread.id)) throw new HttpError(404, "Thread not found.");
           return json(res, links);
         }
         const { projectId } = threadProject.parse(data);
@@ -552,6 +588,7 @@ export function createApi(options: {
         for (const job of logins.values()) job.controller.abort();
         await Promise.all([...logins.values()].map((job) => job.settled.promise));
         await Promise.allSettled([...syncing.values()].map(({ result }) => result));
+        await Promise.allSettled(deleting.values());
         for (const run of active.values()) stop(run);
         await Promise.all([...active.values()].map((run) => run.done.promise));
         await Promise.all([...warm.values()].map(({ session, timeout }) => {

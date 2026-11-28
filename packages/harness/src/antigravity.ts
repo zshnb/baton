@@ -1,5 +1,7 @@
+import { lstatSync, rmSync } from "node:fs";
 import { homedir } from "node:os";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import { z } from "zod";
 import { JsonlRpc, RpcError, type Command, type Params } from "./rpc.ts";
 import { formatTurnPrompt, NativeSessionUnavailableError, Session, type HarnessDriver, type HarnessSession, type LoginOptions, type NativeTranscriptTurn, type PermissionMode, type Probe, type TurnInput } from "./session.ts";
@@ -55,14 +57,15 @@ const missingSession = (error: unknown) => error instanceof RpcError &&
 export class AntigravityDriver implements HarnessDriver {
   readonly kind = "antigravity";
   #command: Command;
+  #dataDirectory?: string;
 
-  constructor(command?: Command) {
+  constructor(command?: Command, dataDirectory?: string) {
+    const home = process.env.BATON_GEMINI_DIR || join(homedir(), ".gemini");
+    const appDataDir = process.env.BATON_AGY_APP_DATA_DIR || "antigravity-cli";
     this.#command = command ?? [
-      "agy", "acp",
-      "--gemini-dir", process.env.BATON_GEMINI_DIR || join(homedir(), ".gemini"),
-      "--app-data-dir", process.env.BATON_AGY_APP_DATA_DIR || "antigravity-cli",
-      "--sandbox",
+      "agy", "acp", "--gemini-dir", home, "--app-data-dir", appDataDir, "--sandbox",
     ];
+    this.#dataDirectory = dataDirectory ?? (command ? undefined : join(resolve(homedir(), home), appDataDir));
   }
 
   async #initialize(cwd: string, signal?: AbortSignal, permissionMode?: PermissionMode) {
@@ -205,6 +208,50 @@ export class AntigravityDriver implements HarnessDriver {
       throw error;
     } finally {
       await rpc.close();
+    }
+  }
+
+  async deleteNativeSession(_cwd: string, nativeSessionId: string): Promise<void> {
+    if (!this.#dataDirectory || !z.uuid().safeParse(nativeSessionId).success) {
+      throw new Error("Antigravity requires a known local profile and a valid conversation ID.");
+    }
+    const root = this.#dataDirectory;
+    const conversations = join(root, "conversations");
+    if (!lstatSync(conversations, { throwIfNoEntry: false })?.isDirectory()) {
+      throw new Error("The original Antigravity profile is unavailable.");
+    }
+    const transcript = join(conversations, `${nativeSessionId}.db`);
+    const summary = join(root, "conversation_summaries.db");
+    const transcriptFile = lstatSync(transcript, { throwIfNoEntry: false });
+    const summaryFile = lstatSync(summary, { throwIfNoEntry: false });
+    if ((transcriptFile && !transcriptFile.isFile()) || (summaryFile && !summaryFile.isFile())) {
+      throw new Error("Antigravity's conversation storage has an unexpected file type.");
+    }
+    // shortcut: use the local CLI's SQLite layout until ACP supports permanent deletion.
+    const index = summaryFile ? new DatabaseSync(summary, { timeout: 3_000 }) : undefined;
+    try {
+      index?.exec("BEGIN IMMEDIATE");
+      index?.prepare("DELETE FROM conversation_summaries WHERE conversation_id = ?").run(nativeSessionId);
+      for (const table of ["conversations_fts", "conversation_parents"]) {
+        if (index?.prepare("SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = ?").get(table)) {
+          index.prepare(`DELETE FROM ${table} WHERE conversation_id = ?`).run(nativeSessionId);
+        }
+      }
+      if (transcriptFile) {
+        const db = new DatabaseSync(transcript, { timeout: 3_000 });
+        try {
+          // Changing journal mode requires exclusive access and checkpoints a closed session's WAL.
+          if (db.prepare("PRAGMA journal_mode = DELETE").get()?.journal_mode !== "delete") {
+            throw new Error("Close this conversation in Antigravity and try again.");
+          }
+        } finally { db.close(); }
+        rmSync(transcript, { force: true });
+      }
+      rmSync(join(root, "brain", nativeSessionId), { recursive: true, force: true });
+      rmSync(join(root, "annotations", `${nativeSessionId}.pbtxt`), { force: true });
+      index?.exec("COMMIT");
+    } finally {
+      index?.close();
     }
   }
 }

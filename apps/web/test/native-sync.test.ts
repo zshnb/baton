@@ -16,10 +16,16 @@ test("imports external turns on focus and before send, then hands them to the ot
   const inline: string[] = [];
   const resumed: string[] = [];
   let codexDeleted = false;
+  const deletion = { started: Promise.withResolvers<void>(), released: Promise.withResolvers<void>() };
   let pendingRead: { started: PromiseWithResolvers<void>; released: PromiseWithResolvers<void> } | undefined;
   const driver = (kind: Provider): HarnessDriver => ({
     kind,
     async probe() { return { available: true, signedIn: true, models: [] }; },
+    async deleteNativeSession(_cwd, id) {
+      assert.equal(id, kind === "codex" ? "codex-replacement" : "antigravity-native");
+      deletion.started.resolve();
+      await deletion.released.promise;
+    },
     async readNativeHistory(_cwd, id) {
       if (codexDeleted && id === "codex-native") throw new NativeSessionUnavailableError("thread not loaded");
       assert.equal(id, kind === "codex" && codexDeleted ? "codex-replacement" : kind + "-native");
@@ -124,12 +130,16 @@ test("imports external turns on focus and before send, then hands them to the ot
     histories.codex.push({ key: "external", prompt: "External turn during deletion", answer: "Unmerged" });
     const inProgress = sync();
     await pendingRead.started.promise;
-    const deleted = await request(`/threads/${thread.id}/delete`, {});
+    const deleted = request(`/threads/${thread.id}/delete`, {});
     pendingRead.released.resolve();
-    assert.equal(deleted.status, 200);
-    assert.deepEqual(await inProgress, { changed: 0, turns: [] });
+    assert.equal((await inProgress).changed, 1);
+    await deletion.started.promise;
+    assert.equal((await request(`/threads/${thread.id}/sync-native`, {})).status, 409);
+    deletion.released.resolve();
+    assert.equal((await deleted).status, 200);
   } finally {
     pendingRead?.released.resolve();
+    deletion.released.resolve();
     await service.close();
     const closed = once(server, "close");
     server.close();

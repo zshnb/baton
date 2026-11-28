@@ -1,4 +1,6 @@
 import { realpath } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { isAbsolute } from "node:path";
 import { z } from "zod";
 import { JsonlRpc, RpcError, type Command, type Params } from "./rpc.ts";
 import { formatTurnPrompt, NativeSessionUnavailableError, Session, type HarnessDriver, type HarnessSession, type HistoryItem, type LoginOptions, type Model, type NativeTranscriptTurn, type PermissionMode, type Probe, type SessionOpenOptions, type TurnInput } from "./session.ts";
@@ -223,6 +225,19 @@ export class CodexDriver implements HarnessDriver {
     } catch (error) {
       if (missingThread(error)) throw new NativeSessionUnavailableError(String(error));
       throw error;
+    } finally {
+      await rpc.close();
+    }
+  }
+
+  async deleteNativeSession(cwd: string, nativeSessionId: string): Promise<void> {
+    const home = this.#env?.CODEX_HOME ?? process.env.CODEX_HOME;
+    const rpc = await this.#connect(home && !isAbsolute(home) ? cwd : tmpdir());
+    try {
+      await rpc.request("thread/delete", { threadId: nativeSessionId });
+    } catch (error) {
+      if (!(error instanceof RpcError && error.code === -32600 &&
+        error.message === `thread/delete: no rollout found for thread id ${nativeSessionId}`)) throw error;
     } finally {
       await rpc.close();
     }

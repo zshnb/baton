@@ -53,6 +53,7 @@ export interface HarnessDriver {
   probe(cwd: string): Promise<Probe>;
   signIn?(cwd: string, options: LoginOptions): Promise<void>;
   readNativeHistory?(cwd: string, nativeSessionId: string): Promise<NativeTranscriptTurn[]>;
+  deleteNativeSession?(cwd: string, nativeSessionId: string): Promise<void>;
   openSession(cwd: string, resumeNativeId?: string, permissionMode?: PermissionMode, options?: SessionOpenOptions): Promise<HarnessSession>;
 }
 

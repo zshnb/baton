@@ -127,6 +127,11 @@ export class Store {
       .get(threadId, provider, profile) as NativeSessionRecord | undefined;
   }
 
+  nativeSessions(threadId: string): NativeSessionRecord[] {
+    return this.#db.prepare("SELECT * FROM harness_sessions WHERE threadId = ? ORDER BY provider, profile")
+      .all(threadId) as NativeSessionRecord[];
+  }
+
   saveNativeSession(session: NativeSessionRecord): void {
     this.#db.prepare(`
       INSERT INTO harness_sessions (threadId, provider, profile, nativeSessionId, throughTurnId)

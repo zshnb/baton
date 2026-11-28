@@ -31,12 +31,19 @@ test("streams edits and resumes both providers after restarting Baton without re
   const inline: string[] = [];
   const sessions: { provider: Provider; requested?: string; id: string; permissionMode?: PermissionMode }[] = [];
   const closedSessions: { id: string; permissionMode?: PermissionMode }[] = [];
+  const deletedSessions: string[] = [];
+  let deleteCodexError = true;
   const handoffNativeId = randomUUID();
   let handoffError: Error | undefined;
   const loginStarted = Promise.withResolvers<void>();
   const driver = (kind: Provider): HarnessDriver => ({
     kind,
     async probe() { return { available: true, signedIn: true, models: [] }; },
+    async deleteNativeSession(_cwd, id) {
+      if (kind === "codex" && deleteCodexError) throw new Error("Native store is busy");
+      if (deletedSessions.includes(id)) throw new NativeSessionUnavailableError("Already deleted");
+      deletedSessions.push(id);
+    },
     async signIn(_cwd, { signal, publishUrl }) {
       publishUrl("https://auth.openai.com/oauth/authorize?state=test");
       loginStarted.resolve();
@@ -198,14 +205,23 @@ test("streams edits and resumes both providers after restarting Baton without re
     const reopened = new Store(storage);
     assert.deepEqual(reopened.turns(thread.id), [first, second, third, fourth]);
     assert.deepEqual(reopened.providerSettings("codex"), configured);
+    reopened.saveNativeSession({ threadId: thread.id, provider: "antigravity", nativeSessionId: "old-profile-session",
+      profile: JSON.stringify({ home: "/old", appDataDir: "antigravity-cli" }), throughTurnId: null });
     reopened.close();
 
     const keep = await (await request("/api/threads", { projectId: project.id })).json() as Thread;
     const tree = await git("diff");
     const deletion = `/api/threads/${thread.id}/delete`;
     assert.equal((await request(deletion, {}, { Origin: "http://example.test" })).status, 403);
+    const incomplete = await request(deletion, {});
+    assert.equal(incomplete.status, 502);
+    assert.match((await incomplete.json()).error, /Could not delete the codex conversation.*Native store is busy/);
+    assert.equal((await fetch(`${url}/api/threads/${thread.id}`)).status, 200);
+    deleteCodexError = false;
+    const retries = await Promise.all([request(deletion, {}), request(deletion, {})]);
+    assert.deepEqual(retries.map(({ status }) => status), [200, 200]);
     assert.equal((await request(deletion, {})).status, 200);
-    assert.equal((await request(deletion, {})).status, 200);
+    assert.deepEqual(deletedSessions.sort(), ["antigravity-1", "codex-2", "old-profile-session"]);
     assert.equal((await fetch(`${url}/api/threads/${thread.id}`)).status, 404);
     const workspace = await (await fetch(`${url}/api`)).json() as Workspace;
     assert.deepEqual(workspace, { projects: [project], threads: [keep] });

@@ -129,7 +129,8 @@ function Sidebar({ workspace, current, collapsed, overlay, toggle, pick, open, n
                 <span>{thread.title}</span>
               </button>
               {project.id !== "preview" && <button type="button" className="icon-button thread-delete"
-                aria-label={`Delete thread “${thread.title}”`} title="Delete thread"
+                aria-label={`Permanently delete “${thread.title}” and its linked native conversations`}
+                title="Permanently delete this thread and its linked native conversations"
                 disabled={deleting !== null || sending === thread.id} onClick={() => deleteThread(thread)}>
                 <Trash2 size={15} aria-hidden="true" />
               </button>}
@@ -213,7 +214,7 @@ export function App() {
   }, [current.id, preview, records]);
 
   useEffect(() => {
-    if (preview) return;
+    if (preview || deleting === current.id) return;
     let cancelled = false;
     let pending = false;
     let timer: ReturnType<typeof setTimeout> | undefined;
@@ -244,7 +245,7 @@ export function App() {
       window.removeEventListener("baton:focus", check);
       document.removeEventListener("visibilitychange", check);
     };
-  }, [current.id, preview]);
+  }, [current.id, preview, deleting]);
 
   useEffect(() => {
     if (preview || sending === current.id || !records[current.id]?.some(({ status }) => status === "running")) return;
