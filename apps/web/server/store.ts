@@ -1,10 +1,35 @@
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { chmodSync, mkdirSync } from "node:fs";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
-import type { Activity, Change, Opened, Project, Provider, ProviderSettings, Thread, Turn, Workspace } from "../src/types.ts";
+import type { NativeTranscriptTurn } from "@baton/harness";
+import type { Activity, Change, NativeSessionRecord, Opened, Project, Provider, ProviderSettings, Thread, Turn, Workspace } from "../src/types.ts";
 
-type TurnRow = Omit<Turn, "activities" | "changes"> & { activities: string; changes: string };
+type TurnRow = Omit<Turn, "activities" | "changes" | "external"> & {
+  activities: string;
+  changes: string;
+  external: number | null;
+};
+type NativeOrigin = {
+  id: string;
+  prompt: string;
+  answer: string;
+  sessionId: string | null;
+  nativeKey: string | null;
+  promptHash: string | null;
+  answerHash: string | null;
+  external: number | null;
+};
+
+const normalize = (text: string) => text.trim().replace(/\s+/g, " ");
+const fingerprint = (text: string) => createHash("sha256").update(normalize(text)).digest("hex");
+
+function legacyPrompt(prompt: string): string {
+  const separator = "\n\nCurrent request:\n";
+  const split = prompt.lastIndexOf(separator);
+  return prompt.startsWith("Prior turns from the same thread (JSON):\n") && split >= 0
+    ? prompt.slice(split + separator.length) : prompt;
+}
 
 export class Store {
   #db: DatabaseSync;
@@ -31,6 +56,16 @@ export class Store {
       );
       CREATE INDEX IF NOT EXISTS turns_thread ON turns(threadId, createdAt);
       CREATE TABLE IF NOT EXISTS provider_settings (provider TEXT PRIMARY KEY, settings TEXT NOT NULL);
+      CREATE TABLE IF NOT EXISTS harness_sessions (
+        threadId TEXT NOT NULL REFERENCES threads(id), provider TEXT NOT NULL, profile TEXT NOT NULL,
+        nativeSessionId TEXT NOT NULL, throughTurnId TEXT REFERENCES turns(id),
+        PRIMARY KEY (threadId, provider, profile)
+      );
+      CREATE TABLE IF NOT EXISTS native_turn_origins (
+        turnId TEXT PRIMARY KEY REFERENCES turns(id), sessionId TEXT NOT NULL, nativeKey TEXT,
+        promptHash TEXT NOT NULL, answerHash TEXT NOT NULL, external INTEGER NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS native_turn_origins_session ON native_turn_origins(sessionId);
     `);
   }
 
@@ -62,13 +97,127 @@ export class Store {
   }
 
   turns(threadId: string): Turn[] {
-    const rows = this.#db.prepare("SELECT * FROM turns WHERE threadId = ? ORDER BY createdAt, rowid")
+    const rows = this.#db.prepare(`
+      SELECT turns.*, native_turn_origins.external FROM turns
+      LEFT JOIN native_turn_origins ON native_turn_origins.turnId = turns.id
+      WHERE threadId = ? ORDER BY turns.rowid
+    `)
       .all(threadId) as TurnRow[];
-    return rows.map((row) => ({
+    return rows.map(({ external, ...row }) => ({
       ...row,
       activities: JSON.parse(row.activities) as Activity[],
       changes: JSON.parse(row.changes) as Change[],
+      ...(external ? { external: true as const } : {}),
     }));
+  }
+
+  nativeSession(threadId: string, provider: Provider, profile: string): NativeSessionRecord | undefined {
+    return this.#db.prepare("SELECT * FROM harness_sessions WHERE threadId = ? AND provider = ? AND profile = ?")
+      .get(threadId, provider, profile) as NativeSessionRecord | undefined;
+  }
+
+  saveNativeSession(session: NativeSessionRecord): void {
+    this.#db.prepare(`
+      INSERT INTO harness_sessions (threadId, provider, profile, nativeSessionId, throughTurnId)
+      VALUES (?, ?, ?, ?, ?)
+      ON CONFLICT(threadId, provider, profile) DO UPDATE SET
+        nativeSessionId = excluded.nativeSessionId, throughTurnId = excluded.throughTurnId
+    `).run(session.threadId, session.provider, session.profile, session.nativeSessionId, session.throughTurnId);
+  }
+
+  nativeTurnIds(session: NativeSessionRecord): Set<string> {
+    const rows = this.#db.prepare(`
+      SELECT turns.id FROM turns JOIN native_turn_origins ON native_turn_origins.turnId = turns.id
+      WHERE turns.threadId = ? AND turns.provider = ? AND native_turn_origins.sessionId = ?
+    `).all(session.threadId, session.provider, session.nativeSessionId);
+    return new Set(rows.map(({ id }) => String(id)));
+  }
+
+  mergeNativeHistory(session: NativeSessionRecord, transcript: NativeTranscriptTurn[]): number {
+    this.#db.exec("BEGIN IMMEDIATE");
+    try {
+      const rows = this.#db.prepare(`
+        SELECT turns.id, turns.prompt, turns.answer, origin.sessionId, origin.nativeKey, origin.promptHash, origin.answerHash, origin.external
+        FROM turns LEFT JOIN native_turn_origins AS origin ON origin.turnId = turns.id
+        WHERE turns.threadId = ? AND turns.provider = ? AND turns.status = 'completed'
+          AND (origin.sessionId IS NULL OR origin.sessionId = ?)
+        ORDER BY turns.rowid
+      `).all(session.threadId, session.provider, session.nativeSessionId) as NativeOrigin[];
+      const linked = new Map(rows.filter(({ nativeKey }) => nativeKey).map((row) => [row.nativeKey, row]));
+      const unlinked = rows.filter(({ nativeKey }) => !nativeKey);
+      const observed = new Set(transcript.map(({ key }) => key));
+      if (observed.size !== transcript.length) throw new Error("The provider returned duplicate native turn identifiers.");
+      if (session.provider === "antigravity" && [...linked.keys()].some((key) => key && !observed.has(key))) {
+        throw new Error("Antigravity history was shortened. Baton kept the existing conversation.");
+      }
+      let parent = this.#db.prepare("SELECT id FROM turns WHERE threadId = ? ORDER BY rowid DESC LIMIT 1").get(session.threadId)?.id ?? null;
+      let changed = 0;
+      for (const native of transcript) {
+        const promptHash = fingerprint(native.prompt);
+        const answerHash = fingerprint(native.answer);
+        const existing = linked.get(native.key);
+        if (existing) {
+          if (session.provider === "antigravity" && (existing.promptHash !== promptHash ||
+            (!existing.external && existing.answerHash !== answerHash))) {
+            throw new Error("Antigravity history changed before its last synced message. Baton kept the existing conversation.");
+          }
+          if (existing.external && existing.answerHash !== answerHash) {
+            if (!normalize(native.answer).startsWith(normalize(existing.answer))) {
+              throw new Error("A synced native reply was rewritten. Baton kept the existing conversation.");
+            }
+            this.#db.prepare("UPDATE turns SET answer = ?, completedAt = COALESCE(?, completedAt) WHERE id = ?")
+              .run(native.answer, native.completedAt ?? null, existing.id);
+            this.#db.prepare("UPDATE native_turn_origins SET answerHash = ? WHERE turnId = ?").run(answerHash, existing.id);
+            this.#db.prepare(`
+              UPDATE harness_sessions SET throughTurnId = (
+                SELECT id FROM turns WHERE threadId = ? AND status = 'completed'
+                  AND rowid < (SELECT rowid FROM turns WHERE id = ?) ORDER BY rowid DESC LIMIT 1
+              )
+              WHERE threadId = ? AND nativeSessionId != ? AND throughTurnId IN (
+                SELECT id FROM turns WHERE threadId = ? AND rowid >= (SELECT rowid FROM turns WHERE id = ?)
+              )
+            `).run(session.threadId, existing.id, session.threadId, session.nativeSessionId, session.threadId, existing.id);
+            changed++;
+          }
+          continue;
+        }
+        const match = unlinked.findIndex((row) => {
+          const promptMatches = row.promptHash ? row.promptHash === promptHash
+            : fingerprint(row.prompt) === fingerprint(session.provider === "antigravity" ? legacyPrompt(native.prompt) : native.prompt);
+          return promptMatches && normalize(row.answer) === normalize(native.answer);
+        });
+        if (match >= 0) {
+          const [row] = unlinked.splice(match, 1);
+          this.#saveOrigin(row.id, session.nativeSessionId, native.key, promptHash, answerHash, 0);
+          continue;
+        }
+        const id = randomUUID();
+        const now = Date.now();
+        this.#db.prepare(`
+          INSERT INTO turns (id, parentId, threadId, provider, model, modelLabel, prompt, answer, activities,
+            changes, status, error, createdAt, completedAt)
+          VALUES (?, ?, ?, ?, '', 'Synced from native client', ?, ?, '[]', '[]', 'completed', NULL, ?, ?)
+        `).run(id, parent, session.threadId, session.provider, native.prompt, native.answer,
+          native.createdAt ?? now, native.completedAt ?? null);
+        this.#saveOrigin(id, session.nativeSessionId, native.key, promptHash, answerHash, 1);
+        parent = id;
+        changed++;
+      }
+      this.#db.exec("COMMIT");
+      return changed;
+    } catch (error) {
+      this.#db.exec("ROLLBACK");
+      throw error;
+    }
+  }
+
+  #saveOrigin(turnId: string, sessionId: string, nativeKey: string | null, promptHash: string, answerHash: string, external: number): void {
+    this.#db.prepare(`
+      INSERT INTO native_turn_origins (turnId, sessionId, nativeKey, promptHash, answerHash, external)
+      VALUES (?, ?, ?, ?, ?, ?)
+      ON CONFLICT(turnId) DO UPDATE SET sessionId = excluded.sessionId, nativeKey = excluded.nativeKey,
+        promptHash = excluded.promptHash, answerHash = excluded.answerHash
+    `).run(turnId, sessionId, nativeKey, promptHash, answerHash, external);
   }
 
   openProject(fields: Omit<Project, "id">): Opened {
@@ -117,11 +266,23 @@ export class Store {
     }
   }
 
-  finish(turn: Turn): void {
-    this.#db.prepare(`
-      UPDATE turns SET answer = ?, activities = ?, changes = ?, status = ?, error = ?, completedAt = ? WHERE id = ?
-    `).run(turn.answer, JSON.stringify(turn.activities), JSON.stringify(turn.changes), turn.status,
-      turn.error, turn.completedAt, turn.id);
+  finish(turn: Turn, session?: NativeSessionRecord, origin?: { wirePrompt: string; nativeKey?: string }): void {
+    this.#db.exec("BEGIN IMMEDIATE");
+    try {
+      this.#db.prepare(`
+        UPDATE turns SET answer = ?, activities = ?, changes = ?, status = ?, error = ?, completedAt = ? WHERE id = ?
+      `).run(turn.answer, JSON.stringify(turn.activities), JSON.stringify(turn.changes), turn.status,
+        turn.error, turn.completedAt, turn.id);
+      if (session && turn.status === "completed") {
+        this.saveNativeSession({ ...session, throughTurnId: turn.id });
+        if (origin) this.#saveOrigin(turn.id, session.nativeSessionId, origin.nativeKey ?? null,
+          fingerprint(origin.wirePrompt), fingerprint(turn.answer), 0);
+      }
+      this.#db.exec("COMMIT");
+    } catch (error) {
+      this.#db.exec("ROLLBACK");
+      throw error;
+    }
   }
 
   close(): void {

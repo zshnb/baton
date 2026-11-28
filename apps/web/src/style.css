@@ -277,6 +277,14 @@ svg { flex-shrink: 0; stroke-width: 1.7; }
 .button.primary { border-color: var(--brand); background: var(--brand); color: white; }
 .button.primary:hover { background: var(--brand-dark); }
 .button:disabled { opacity: 0.6; }
+.native-dialog { width: min(570px, 100% - 28px); }
+.native-session { border: 1px solid #eae3f1; background: #fbf9fe; margin-top: 10px; border-radius: 8px; padding: 10px; min-width: 0; }
+.native-session header { display: flex; align-items: center; gap: 6px; font-size: 12px; }
+.native-session header strong { margin-right: auto; }
+.native-session header a.button { text-decoration: none; color: inherit; }
+.native-id { margin: 7px 0 5px; color: var(--muted); font: 11px var(--mono); overflow-wrap: anywhere; }
+.native-session code { display: block; overflow-wrap: anywhere; padding: 7px; background: #f3eef9; border-radius: 4px; font: 11.5px/1.5 var(--mono); user-select: all; }
+.native-session p { margin: 6px 0 0; font-size: 11px; }
 .settings-dialog { width: min(740px, 100% - 28px); max-height: min(700px, 100% - 28px); padding: 0; overflow: auto; border: 1px solid #ded8e4; border-radius: 15px; color: var(--text); box-shadow: 0 20px 75px #2c203d39; }
 .settings-dialog::backdrop { background: #24203250; }
 .settings-header { display: flex; justify-content: space-between; align-items: center; padding: 12px 15px 12px 20px; border-bottom: 1px solid var(--line); }

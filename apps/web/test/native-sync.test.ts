@@ -1,0 +1,124 @@
+import assert from "node:assert/strict";
+import { once } from "node:events";
+import { mkdtemp, rm } from "node:fs/promises";
+import { createServer } from "node:http";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { test } from "node:test";
+import { formatTurnPrompt, NativeSessionUnavailableError, type HarnessDriver, type HistoryItem, type NativeTranscriptTurn } from "@baton/harness";
+import type { NativeSyncResult, Opened, Provider, StreamMessage } from "../src/types.ts";
+import { createApi } from "../server/api.ts";
+
+test("imports external turns on focus and before send, then hands them to the other agent once", { timeout: 15_000 }, async () => {
+  const storage = await mkdtemp(join(tmpdir(), "baton-sync-test-"));
+  const histories: Record<Provider, NativeTranscriptTurn[]> = { codex: [], antigravity: [] };
+  const injected: HistoryItem[][] = [];
+  const inline: string[] = [];
+  const resumed: string[] = [];
+  let codexDeleted = false;
+  const driver = (kind: Provider): HarnessDriver => ({
+    kind,
+    async probe() { return { available: true, signedIn: true, models: [] }; },
+    async readNativeHistory(_cwd, id) {
+      if (codexDeleted && id === "codex-native") throw new NativeSessionUnavailableError("thread not loaded");
+      assert.equal(id, kind === "codex" && codexDeleted ? "codex-replacement" : kind + "-native");
+      return structuredClone(histories[kind]);
+    },
+    async openSession(_cwd, id) {
+      if (id) resumed.push(id);
+      if (codexDeleted && id === "codex-native") throw new NativeSessionUnavailableError("no rollout found for thread id");
+      const replacing = kind === "codex" && codexDeleted;
+      if (replacing && !id) histories.codex = [];
+      return {
+        nativeSessionId: replacing ? "codex-replacement" : kind + "-native",
+        async setModel() {},
+        injectHistory: kind === "codex" ? async (items) => { injected.push(items); } : undefined,
+        async *startTurn(input) {
+          if (input.inlineContext) inline.push(input.inlineContext);
+          const key = String(histories[kind].length + 1);
+          const answer = "Reply to " + input.prompt;
+          histories[kind].push({ key, prompt: formatTurnPrompt(input), answer });
+          yield { kind: "assistant_text", text: answer };
+          yield { kind: "done", status: "completed", nativeTurnId: kind === "codex" ? key : undefined };
+        },
+        respondApproval() {},
+        respondUserInput() {},
+        async interrupt() {},
+        async close() {},
+      };
+    },
+  });
+  const service = createApi({ directory: storage, drivers: { codex: driver("codex"), antigravity: driver("antigravity") } });
+  const server = createServer((req, res) => service.handle(req, res, () => res.writeHead(404).end()));
+  server.listen(0, "127.0.0.1");
+  await once(server, "listening");
+  const addr = server.address();
+  assert.ok(addr && typeof addr !== "string");
+  const request = (path: string, payload: unknown) => fetch(`http://127.0.0.1:${addr.port}/api${path}`, {
+    method: "POST", headers: { "content-type": "application/json", "x-baton": "1" }, body: JSON.stringify(payload),
+  });
+  let cwd: string | undefined;
+  try {
+    const { thread, project } = await (await request("/scratch", {})).json() as Opened;
+    cwd = project.path;
+    const sync = async () => {
+      const response = await request(`/threads/${thread.id}/sync-native`, {});
+      assert.equal(response.status, 200);
+      return response.json() as Promise<NativeSyncResult>;
+    };
+    async function run(provider: Provider, prompt: string) {
+      const response = await request("/turns", { threadId: thread.id, provider, modelLabel: "Fixture", prompt });
+      const body = await response.text();
+      assert.equal(response.status, 200, body);
+      const messages = body.trim().split("\n").map((line) => JSON.parse(line) as StreamMessage);
+      assert.ok(messages.some((item) => item.type === "finished" && item.turn.status === "completed"));
+      return messages;
+    }
+    await run("codex", "Baton Codex");
+    await run("antigravity", "Baton Antigravity");
+    histories.codex.push({ key: "2", prompt: "External Codex prompt", answer: "opal leaf" });
+    const focused = await sync();
+    assert.equal(focused.changed, 1);
+    assert.equal(focused.turns.filter((turn) => turn.external).length, 1);
+    assert.equal((await sync()).changed, 0);
+    await run("codex", "Codex after focus");
+    assert.ok(resumed.includes("codex-native"));
+    assert.ok(injected[0].some(({ text }) => text.includes("Baton Antigravity")));
+    assert.ok(!injected[0].some(({ text }) => text.includes("opal leaf")));
+
+    for (const key of ["2", "3"]) histories.antigravity.push({ key, prompt: "Same external prompt", answer: "crystal lake" });
+    const messages = await run("codex", "Switch from the external agent");
+    const preflight = messages.find((item) => item.type === "history");
+    assert.ok(preflight?.type === "history");
+    assert.equal(preflight.turns.filter((turn) => turn.external).length, 3);
+    assert.equal(injected.at(-1)?.filter(({ text }) => text === "crystal lake").length, 2);
+    assert.equal((await sync()).changed, 0);
+
+    histories.antigravity[2].answer += " at dusk";
+    assert.equal((await sync()).changed, 1);
+    await run("codex", "Use the updated reply");
+    assert.ok(injected.at(-1)?.some(({ text }) => text === "crystal lake at dusk"));
+    await run("antigravity", "Switch to Antigravity");
+    assert.ok(inline.at(-1)?.includes("opal leaf"));
+    assert.ok(!inline.at(-1)?.includes("crystal lake"));
+    const final = await sync();
+    assert.equal(final.changed, 0);
+    assert.equal(final.turns.filter((turn) => turn.external).length, 3);
+
+    codexDeleted = true;
+    assert.deepEqual((await sync()).turns, final.turns);
+    await run("antigravity", "Continue after Codex was deleted");
+    const recovered = await run("codex", "Continue in the replacement Codex session");
+    assert.ok(recovered.some((message) => message.type === "activity" && message.activity.label === "Replaced unavailable native session"));
+    assert.ok(injected.at(-1)?.some(({ text }) => text === "opal leaf"));
+    assert.ok(injected.at(-1)?.some(({ text }) => text === "Continue after Codex was deleted"));
+    assert.equal((await sync()).changed, 0);
+  } finally {
+    await service.close();
+    const closed = once(server, "close");
+    server.close();
+    await closed;
+    if (cwd) await rm(cwd, { recursive: true, force: true });
+    await rm(storage, { recursive: true, force: true });
+  }
+});

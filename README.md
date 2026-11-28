@@ -15,6 +15,12 @@ PATH="$HOME/.cargo/bin:$PATH" npm run desktop:build
 
 在侧栏底部的 **Settings → Providers** 启用 Codex 或 Antigravity，配置 CLI 的绝对路径及配置目录，或者检查当前连接。支持 ChatGPT、个人 Google 账号和 Gemini Enterprise 的浏览器登录。Baton 保存 provider 设置，各 CLI 管理自己的认证凭据。
 
+每条 Baton 对话会保存两个 provider 各自的原生会话 ID。重启后，Baton 会恢复原生会话，并补入该 provider 错过的 Baton 轮次。对话右上方的 **Native sessions → Open in Codex** 可以打开同一条原生会话，也可以复制 `codex resume` 或 `agy --conversation` 命令。在另一个客户端完成后再回到 Baton，避免同时向同一个原生会话发消息。完整的跨模型对话和 Diff 记录保留在 Baton。
+
+新建 Codex 会话时，Baton 按实际目录匹配 Codex 原生接口中的项目，找到唯一匹配时会关联该项目。完成第一轮后，可以在 Codex 桌面端的 **Search chats** 里按标题查找。桌面侧栏的项目列表由 Codex 自己管理。Antigravity 会话保存在配置的 CLI 历史里，在同一目录启动 `agy` 后输入 `/resume` 即可浏览。
+
+回到 Baton 窗口时会检查当前对话的原生历史，发送下一条消息前还会再检查一次。从外部客户端同步的用户消息和助手回复会标记为 **Synced from native client**，也会参与 Agent 交接。逐轮 Git Diff 来自 Baton 内执行时记录的快照。
+
 ## 本地界面
 
 需要 Node.js 24、Git，以及可在终端运行且已登录的 `codex` 和 `agy`。

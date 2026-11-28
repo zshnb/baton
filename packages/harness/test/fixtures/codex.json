@@ -4,8 +4,9 @@
     "send": [{"result":{"userAgent":"Codex Desktop/0.170.0 (baton; 0.1.0)","platformFamily":"unix","platformOs":"macos"}}]
   },
   {"expect":{"method":"initialized"}},
+  {"expect":{"method":"project/list"},"send":[{"error":{"code":-32601,"message":"Method not found"}}]},
   {
-    "expect": {"method":"thread/start","params":{"sandbox":"workspace-write","approvalPolicy":"on-request","approvalsReviewer":"user"}},
+    "expect": {"method":"thread/start","params":{"sandbox":"workspace-write","approvalPolicy":"on-request","approvalsReviewer":"user","ephemeral":false}},
     "send": [{"result":{"thread":{"id":"codex-thread"}}}]
   },
   {

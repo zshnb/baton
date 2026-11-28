@@ -10,13 +10,13 @@ import { promisify } from "node:util";
 import type { HarnessDriver, HarnessSession, HistoryItem } from "@baton/harness";
 import { createApi } from "../server/api.ts";
 import { Store } from "../server/store.ts";
-import type { LoginState, Opened, Provider, ProviderSettings, ProvidersResponse, StreamMessage, Turn } from "../src/types.ts";
+import type { LoginState, NativeSessionLink, Opened, Provider, ProviderSettings, ProvidersResponse, StreamMessage, Turn } from "../src/types.ts";
 
 const exec = promisify(execFile);
 
-test("opens a repository, streams approval and an edit, hands context to the next provider and persists the diff", { timeout: 15_000 }, async () => {
+test("streams edits and resumes both providers after restarting Baton without replaying their own turns", { timeout: 15_000 }, async () => {
   const directory = await mkdtemp(join(tmpdir(), "baton-web-test-"));
-  const repo = join(directory, "repo with a trailing space ");
+  const repo = join(directory, "repo's trailing space ");
   const storage = join(directory, "data");
   await mkdir(repo);
   const git = async (...args: string[]) => (await exec("git", args, { cwd: repo })).stdout;
@@ -25,8 +25,9 @@ test("opens a repository, streams approval and an edit, hands context to the nex
   await git("add", "example.txt");
   const staged = await git("ls-files", "--stage");
   await appendFile(join(repo, "example.txt"), "unstaged user work\n");
-  const seen: HistoryItem[] = [];
+  const seen: HistoryItem[][] = [];
   const inline: string[] = [];
+  const sessions: { provider: Provider; requested?: string; id: string }[] = [];
   const loginStarted = Promise.withResolvers<void>();
   const driver = (kind: Provider): HarnessDriver => ({
     kind,
@@ -38,10 +39,12 @@ test("opens a repository, streams approval and an edit, hands context to the nex
         signal.addEventListener("abort", () => reject(signal.reason), { once: true });
       });
     },
-    async openSession(cwd) {
+    async openSession(cwd, requested) {
+      const id = requested ?? `${kind}-${sessions.length + 1}`;
+      sessions.push({ provider: kind, requested, id });
       let approval = Promise.withResolvers<boolean>();
       const session: HarnessSession = {
-        nativeSessionId: kind,
+        nativeSessionId: id,
         async setModel() {},
         async *startTurn(input) {
           if (input.inlineContext) inline.push(input.inlineContext);
@@ -62,11 +65,12 @@ test("opens a repository, streams approval and an edit, hands context to the nex
         async interrupt() { approval.resolve(false); },
         async close() { approval.resolve(false); },
       };
-      if (kind === "codex") session.injectHistory = async (items) => { seen.push(...items); };
+      if (kind === "codex") session.injectHistory = async (items) => { seen.push(items); };
       return session;
     },
   });
-  const service = createApi({ directory: storage, drivers: { codex: driver("codex"), antigravity: driver("antigravity") } });
+  const options = { directory: storage, drivers: { codex: driver("codex"), antigravity: driver("antigravity") } };
+  let service = createApi(options);
   const server = createServer((request, response) => service.handle(request, response, () => { response.writeHead(404).end(); }));
   server.listen(0, "127.0.0.1");
   await once(server, "listening");
@@ -136,7 +140,10 @@ test("opens a repository, streams approval and an edit, hands context to the nex
 
     const first = await run("antigravity");
     const second = await run("codex");
+    await service.close();
+    service = createApi(options);
     const third = await run("antigravity");
+    const fourth = await run("codex");
     assert.equal(first.status, "completed");
     assert.equal(second.status, "completed");
     assert.equal(second.parentId, first.id);
@@ -146,12 +153,30 @@ test("opens a repository, streams approval and an edit, hands context to the nex
     assert.match(second.changes[0].patch, /^\+codex$/m);
     assert.doesNotMatch(first.changes[0].patch, /^\+unstaged user work$/m);
     assert.equal(await git("ls-files", "--stage"), staged);
-    assert.ok(seen.some(({ role, text }) => role === "assistant" && text === "antigravity wrote a line"));
+    assert.equal(seen.length, 2);
+    for (const batch of seen) {
+      assert.deepEqual(batch.filter(({ role }) => role === "assistant"), [
+        { role: "assistant", text: "antigravity wrote a line" },
+      ]);
+    }
     assert.equal(inline.length, 1);
     assert.match(inline[0], /codex wrote a line/);
     assert.doesNotMatch(inline[0], /antigravity wrote a line/);
+    assert.deepEqual(sessions, [
+      { provider: "antigravity", requested: undefined, id: "antigravity-1" },
+      { provider: "codex", requested: undefined, id: "codex-2" },
+      { provider: "antigravity", requested: "antigravity-1", id: "antigravity-1" },
+      { provider: "codex", requested: "codex-2", id: "codex-2" },
+    ]);
+    const responseLinks = await request(`/api/threads/${thread.id}/native-sessions`, {});
+    assert.equal(responseLinks.status, 200);
+    const links = await responseLinks.json() as NativeSessionLink[];
+    assert.equal(links[0].nativeSessionId, "codex-2");
+    assert.ok(links[0].resumeCommand.includes(`repo'"'"'s trailing space `));
+    assert.match(links[0].resumeCommand, /codex resume 'codex-2'$/);
+    assert.match(links[1].resumeCommand, /agy --conversation='antigravity-1'$/);
     const reopened = new Store(storage);
-    assert.deepEqual(reopened.turns(thread.id), [first, second, third]);
+    assert.deepEqual(reopened.turns(thread.id), [first, second, third, fourth]);
     assert.deepEqual(reopened.providerSettings("codex"), configured);
     reopened.close();
   } finally {

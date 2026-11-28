@@ -2,10 +2,10 @@ import { homedir } from "node:os";
 import { join } from "node:path";
 import { z } from "zod";
 import { JsonlRpc, RpcError, type Command, type Params } from "./rpc.ts";
-import { Session, type HarnessDriver, type HarnessSession, type LoginOptions, type Probe, type TurnInput } from "./session.ts";
+import { formatTurnPrompt, NativeSessionUnavailableError, Session, type HarnessDriver, type HarnessSession, type LoginOptions, type NativeTranscriptTurn, type Probe, type TurnInput } from "./session.ts";
 
-const opened = z.object({
-  sessionId: z.string().min(1),
+const sessionState = z.object({
+  sessionId: z.string().min(1).optional(),
   models: z.object({
     currentModelId: z.string(),
     availableModels: z.array(z.object({ modelId: z.string(), name: z.string() })),
@@ -15,6 +15,14 @@ const opened = z.object({
     availableModes: z.array(z.object({ id: z.string() })),
   }).nullish(),
   _meta: z.object({ antigravity: z.object({ tier: z.unknown().optional() }).optional() }).optional(),
+});
+const opened = sessionState.required({ sessionId: true });
+const handshake = z.object({
+  protocolVersion: z.literal(1),
+  agentCapabilities: z.object({
+    loadSession: z.boolean().optional(),
+    sessionCapabilities: z.object({ resume: z.object({}).optional() }).optional(),
+  }).optional(),
 });
 const permission = z.object({
   toolCall: z.object({ toolCallId: z.string(), title: z.string().optional(), rawInput: z.unknown() }),
@@ -36,6 +44,13 @@ const form = z.object({
 });
 const cancelled = { outcome: { outcome: "cancelled" } };
 const selected = (optionId: string) => ({ outcome: { outcome: "selected", optionId } });
+const replayChunk = z.object({
+  sessionUpdate: z.enum(["user_message_chunk", "agent_message_chunk"]),
+  messageId: z.string().optional(),
+  content: z.object({ type: z.literal("text"), text: z.string() }),
+});
+const missingSession = (error: unknown) => error instanceof RpcError &&
+  error.code === -32002 && error.message.includes("Session not found");
 
 export class AntigravityDriver implements HarnessDriver {
   readonly kind = "antigravity";
@@ -53,26 +68,44 @@ export class AntigravityDriver implements HarnessDriver {
   async #initialize(cwd: string, signal?: AbortSignal) {
     const rpc = new JsonlRpc(this.#command, cwd, true, { signal });
     try {
-      const version = z.object({ protocolVersion: z.literal(1) });
-      version.parse(await rpc.request("initialize", {
+      const { agentCapabilities } = handshake.parse(await rpc.request("initialize", {
         protocolVersion: 1,
         clientInfo: { name: "baton", version: "0.1.0" },
         clientCapabilities: { elicitation: { form: {} } },
       }));
-      return rpc;
+      return { rpc, agentCapabilities };
     } catch (error) {
       await rpc.close();
       throw error;
     }
   }
 
-  async #connect(cwd: string) {
-    const rpc = await this.#initialize(cwd);
+  async #connect(cwd: string, resumeNativeId?: string) {
+    const { rpc, agentCapabilities } = await this.#initialize(cwd);
     try {
-      const session = opened.parse(await rpc.request("session/new", { cwd, mcpServers: [] }));
-      return { rpc, session };
+      if (!resumeNativeId) {
+        const session = opened.parse(await rpc.request("session/new", { cwd, mcpServers: [] }));
+        return { rpc, session };
+      }
+      const method = agentCapabilities?.sessionCapabilities?.resume ? "session/resume"
+        : agentCapabilities?.loadSession ? "session/load" : undefined;
+      if (!method) throw new Error("This Antigravity CLI does not support resuming sessions.");
+      const params = { sessionId: resumeNativeId, cwd, mcpServers: [] };
+      const result = await rpc.request(method, params).catch((error: unknown) => {
+        if (method === "session/resume" && agentCapabilities?.loadSession && error instanceof RpcError &&
+          error.code === -32603 && error.message.includes("load it with session/load")) {
+          return rpc.request("session/load", params);
+        }
+        throw error;
+      });
+      const state = sessionState.parse(result);
+      if (state.sessionId && state.sessionId !== resumeNativeId) {
+        throw new Error("Antigravity resumed a different session than requested.");
+      }
+      return { rpc, session: { ...state, sessionId: resumeNativeId } };
     } catch (error) {
       await rpc.close();
+      if (resumeNativeId && missingSession(error)) throw new NativeSessionUnavailableError(String(error));
       throw error;
     }
   }
@@ -102,7 +135,7 @@ export class AntigravityDriver implements HarnessDriver {
   }
 
   async signIn(cwd: string, { signal, googleMethod = "oauth-personal" }: LoginOptions): Promise<void> {
-    const rpc = await this.#initialize(cwd, signal);
+    const { rpc } = await this.#initialize(cwd, signal);
     try {
       await rpc.request("authenticate", { methodId: googleMethod }, 0);
       opened.parse(await rpc.request("session/new", { cwd, mcpServers: [] }));
@@ -113,11 +146,11 @@ export class AntigravityDriver implements HarnessDriver {
     }
   }
 
-  async openSession(cwd: string): Promise<HarnessSession> {
-    const { rpc, session } = await this.#connect(cwd);
+  async openSession(cwd: string, resumeNativeId?: string): Promise<HarnessSession> {
+    const { rpc, session } = await this.#connect(cwd, resumeNativeId);
     try {
-      if (session.modes && session.modes.currentModeId !== "default") {
-        if (!session.modes.availableModes.some(({ id }) => id === "default")) {
+      if ((resumeNativeId || session.modes) && session.modes?.currentModeId !== "default") {
+        if (session.modes && !session.modes.availableModes.some(({ id }) => id === "default")) {
           throw new Error("Antigravity did not offer its supervised default mode");
         }
         await rpc.request("session/set_mode", { sessionId: session.sessionId, modeId: "default" });
@@ -126,6 +159,46 @@ export class AntigravityDriver implements HarnessDriver {
     } catch (error) {
       await rpc.close();
       throw error;
+    }
+  }
+
+  async readNativeHistory(cwd: string, nativeSessionId: string): Promise<NativeTranscriptTurn[]> {
+    const { rpc, agentCapabilities } = await this.#initialize(cwd);
+    const turns: NativeTranscriptTurn[] = [];
+    let current: NativeTranscriptTurn | undefined;
+    let previousUserChunk = false;
+    let previousMessageId: string | undefined;
+    let length = 0;
+    try {
+      if (!agentCapabilities?.loadSession) throw new Error("Antigravity does not support loading session history.");
+      rpc.onNotification = (method, params) => {
+        if (method !== "session/update" || params.sessionId !== nativeSessionId) return;
+        const chunk = replayChunk.safeParse(params.update);
+        if (!chunk.success) return;
+        const { sessionUpdate, content, messageId } = chunk.data;
+        length += content.text.length;
+        // shortcut: bound full ACP replays until the vendor exposes a history cursor.
+        if (length > 16_000_000) throw new Error("Antigravity session history is too large to sync.");
+        if (sessionUpdate === "user_message_chunk") {
+          if (!current || !previousUserChunk || previousMessageId !== messageId) {
+            current = { key: `position-${turns.length + 1}`, prompt: "", answer: "" };
+            turns.push(current);
+          }
+          current.prompt += content.text;
+          previousUserChunk = true;
+          previousMessageId = messageId;
+        } else {
+          previousUserChunk = false;
+          if (current) current.answer += content.text;
+        }
+      };
+      await rpc.request("session/load", { sessionId: nativeSessionId, cwd, mcpServers: [] }, 45_000);
+      return turns.filter(({ prompt, answer }) => prompt.trim() && answer.trim());
+    } catch (error) {
+      if (missingSession(error)) throw new NativeSessionUnavailableError(String(error));
+      throw error;
+    } finally {
+      await rpc.close();
     }
   }
 }
@@ -144,8 +217,8 @@ class AntigravitySession extends Session {
     await this.rpc.request("session/set_model", { sessionId: this.nativeSessionId, modelId: id });
   }
 
-  protected async begin({ prompt, inlineContext }: TurnInput): Promise<void> {
-    const text = inlineContext ? `${inlineContext}\n\nCurrent request:\n${prompt}` : prompt;
+  protected async begin(input: TurnInput): Promise<void> {
+    const text = formatTurnPrompt(input);
     const result = z.object({ stopReason: z.string() }).parse(await this.rpc.request("session/prompt", {
       sessionId: this.nativeSessionId,
       prompt: [{ type: "text", text }],

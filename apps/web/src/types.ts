@@ -3,6 +3,20 @@ import type { HarnessDriver, Probe, TurnEvent } from "@baton/harness";
 export type Provider = HarnessDriver["kind"];
 export type Project = { id: string; name: string; path: string; branch: string };
 export type Thread = { id: string; projectId: string; title: string };
+export type NativeSessionRecord = {
+  threadId: string;
+  provider: Provider;
+  profile: string;
+  nativeSessionId: string;
+  throughTurnId: string | null;
+};
+export type NativeSessionLink = {
+  provider: Provider;
+  nativeSessionId: string;
+  resumeCommand: string;
+  desktopUrl?: string;
+  profileNote?: string;
+};
 export type Change = { path: string; additions: number; deletions: number; patch: string; binary: boolean };
 export type Activity = { label: string; kind: "command" | "file_change" | "tool" | "plan"; detail?: string };
 export type Interaction = Extract<TurnEvent, { kind: "approval" | "question" }>;
@@ -21,6 +35,7 @@ export type Turn = {
   error: string | null;
   createdAt: number;
   completedAt: number | null;
+  external?: true;
 };
 
 export type Workspace = { projects: Project[]; threads: Thread[] };
@@ -40,9 +55,11 @@ export type LoginState =
   | { status: "failed"; error: string };
 export type ProvidersResponse = Record<Provider, { settings: ProviderSettings; login: LoginState }>;
 export type StreamMessage =
+  | { type: "history"; turns: Turn[] }
   | { type: "turn"; turn: Turn }
   | { type: "text"; text: string }
   | { type: "activity"; activity: Activity }
   | { type: "interaction"; interaction: Interaction }
   | { type: "resolved"; requestId: string }
   | { type: "finished"; turn: Turn };
+export type NativeSyncResult = { changed: number; turns: Turn[] };

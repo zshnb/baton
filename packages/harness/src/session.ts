@@ -13,7 +13,17 @@ export type LoginOptions = {
   googleMethod?: "oauth-personal" | "oauth-business";
 };
 export type HistoryItem = { role: "user" | "assistant"; text: string };
+export class NativeSessionUnavailableError extends Error {}
+export type NativeTranscriptTurn = {
+  key: string;
+  prompt: string;
+  answer: string;
+  createdAt?: number;
+  completedAt?: number;
+};
 export type TurnInput = { prompt: string; inlineContext?: string };
+export const formatTurnPrompt = ({ prompt, inlineContext }: TurnInput): string =>
+  inlineContext ? `${inlineContext}\n\nCurrent request:\n${prompt}` : prompt;
 export type ApprovalDecision = "allow" | "deny" | "cancel";
 type Answers = Record<string, string[]>;
 export type Question = {
@@ -40,7 +50,8 @@ export interface HarnessDriver {
   readonly kind: "codex" | "antigravity";
   probe(cwd: string): Promise<Probe>;
   signIn?(cwd: string, options: LoginOptions): Promise<void>;
-  openSession(cwd: string): Promise<HarnessSession>;
+  readNativeHistory?(cwd: string, nativeSessionId: string): Promise<NativeTranscriptTurn[]>;
+  openSession(cwd: string, resumeNativeId?: string): Promise<HarnessSession>;
 }
 
 export interface HarnessSession {

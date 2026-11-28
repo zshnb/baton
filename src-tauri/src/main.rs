@@ -11,7 +11,7 @@ use std::{
 
 use serde::Deserialize;
 use tauri::{
-    ipc::CapabilityBuilder, path::BaseDirectory, webview::NewWindowResponse, Manager, RunEvent, WebviewUrl,
+    ipc::CapabilityBuilder, path::BaseDirectory, webview::NewWindowResponse, Manager, RunEvent, Url, WebviewUrl,
     WebviewWindowBuilder, WindowEvent,
 };
 
@@ -43,6 +43,32 @@ impl Service {
 impl Drop for Service {
     fn drop(&mut self) {
         self.stop();
+    }
+}
+
+fn is_codex_thread_link(url: &Url) -> bool {
+    url.scheme() == "codex"
+        && url.host_str() == Some("threads")
+        && url.username().is_empty()
+        && url.password().is_none()
+        && url.port().is_none()
+        && url.query().is_none()
+        && url.fragment().is_none()
+        && url.path().strip_prefix('/').is_some_and(|id| {
+            id.len() == 36
+                && id.bytes().enumerate().all(|(index, byte)| match index {
+                    8 | 13 | 18 | 23 => byte == b'-',
+                    _ => byte.is_ascii_hexdigit(),
+                })
+        })
+}
+
+#[test]
+fn allows_only_codex_thread_links() {
+    let thread = "codex://threads/01912345-1234-7890-8123-456789abcdef";
+    assert!(is_codex_thread_link(&thread.parse().unwrap()));
+    for url in ["codex://threads/new", "codex://settings", &format!("{thread}?prompt=hello")] {
+        assert!(!is_codex_thread_link(&url.parse().unwrap()));
     }
 }
 
@@ -99,11 +125,11 @@ fn setup(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
                 && url.path().starts_with(&prefix)
         })
         .on_new_window(|url, _| {
-            if matches!(url.scheme(), "http" | "https")
+            if is_codex_thread_link(&url) || (matches!(url.scheme(), "http" | "https")
                 && url.host_str().is_some_and(|host| {
                     host.trim_end_matches('.') != "localhost"
                         && !host.trim_matches(['[', ']']).parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback())
-                })
+                }))
             {
                 let _ = Command::new("/usr/bin/open").arg(url.as_str()).spawn();
             }
@@ -119,8 +145,17 @@ fn main() {
         .plugin(tauri_plugin_dialog::init())
         .setup(setup)
         .on_window_event(|window, event| {
-            if matches!(event, WindowEvent::CloseRequested { .. }) && window.label() == "main" {
-                window.app_handle().exit(0);
+            if window.label() != "main" {
+                return;
+            }
+            match event {
+                WindowEvent::CloseRequested { .. } => window.app_handle().exit(0),
+                WindowEvent::Focused(true) => {
+                    if let Some(view) = window.get_webview_window("main") {
+                        let _ = view.eval("window.dispatchEvent(new Event('baton:focus'))");
+                    }
+                }
+                _ => {}
             }
         })
         .build(tauri::generate_context!())

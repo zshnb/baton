@@ -1,14 +1,15 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { isTauri } from "@tauri-apps/api/core";
 import { open as pickFolder } from "@tauri-apps/plugin-dialog";
-import { ChevronDown, ChevronRight, FolderGit2, FolderOpen, GitBranch, GitCompareArrows, LoaderCircle, MessageSquare, PanelLeftClose, PanelLeftOpen, Plus, Settings2, X } from "lucide-react";
+import { ChevronDown, ChevronRight, FolderGit2, FolderOpen, GitBranch, GitCompareArrows, History, LoaderCircle, MessageSquare, PanelLeftClose, PanelLeftOpen, Plus, Settings2, X } from "lucide-react";
 import { api, streamTurn } from "./client.ts";
 import { Composer, selectedModel, type ModelSelection } from "./Composer.tsx";
 import { Conversation } from "./Conversation.tsx";
 import { Diff } from "./Diff.tsx";
+import { NativeSessions } from "./NativeSessions.tsx";
 import { Settings } from "./Settings.tsx";
 import { exampleModels, exampleProject, exampleThreads, exampleTurns } from "./example.ts";
-import type { Catalog, Interaction, Opened, Thread, Turn, Workspace } from "./types.ts";
+import type { Catalog, Interaction, NativeSyncResult, Opened, Thread, Turn, Workspace } from "./types.ts";
 
 const empty: Workspace = { projects: [], threads: [] };
 const lastThread = "baton.lastThread";
@@ -137,6 +138,7 @@ export function App() {
   const [drawer, setDrawer] = useState<string | null>(() => window.innerWidth >= 1100 ? "latest" : null);
   const [dialog, setDialog] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
+  const [nativeThread, setNativeThread] = useState<string | null>(null);
   const [error, setError] = useState("");
   const [sending, setSending] = useState<string | null>(null);
   const [run, setRun] = useState<{ threadId: string; turnId: string; requests: Interaction[] } | null>(null);
@@ -181,6 +183,40 @@ export function App() {
     });
     return () => { cancelled = true; };
   }, [current.id, preview, records]);
+
+  useEffect(() => {
+    if (preview) return;
+    let cancelled = false;
+    let pending = false;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    function check() {
+      if (document.visibilityState !== "visible" || inFlight.current || pending) return;
+      clearTimeout(timer);
+      timer = setTimeout(async () => {
+        if (inFlight.current || cancelled) return;
+        pending = true;
+        try {
+          const result = await api<NativeSyncResult>(`/threads/${current.id}/sync-native`, {});
+          if (!cancelled && !inFlight.current && result.changed) {
+            setRecords((state) => ({ ...state, [current.id]: result.turns }));
+          }
+        } catch (failure) {
+          if (!cancelled && !inFlight.current) setError(message(failure));
+        } finally { pending = false; }
+      }, 250);
+    }
+    window.addEventListener("focus", check);
+    window.addEventListener("baton:focus", check);
+    document.addEventListener("visibilitychange", check);
+    check();
+    return () => {
+      cancelled = true;
+      clearTimeout(timer);
+      window.removeEventListener("focus", check);
+      window.removeEventListener("baton:focus", check);
+      document.removeEventListener("visibilitychange", check);
+    };
+  }, [current.id, preview]);
 
   useEffect(() => {
     if (preview || sending === current.id || !records[current.id]?.some(({ status }) => status === "running")) return;
@@ -276,6 +312,9 @@ export function App() {
         modelLabel: chosen?.label ?? "Default model", reasoning: selection.reasoning,
       }, (event) => {
         switch (event.type) {
+          case "history":
+            update(() => event.turns);
+            break;
           case "turn":
             turnId = event.turn.id;
             setRun({ threadId: current.id, turnId, requests: [] });
@@ -325,6 +364,8 @@ export function App() {
         </div>
         <div className="top-actions">
           <span className="branch" title={project.branch}><GitBranch size={15} /> <span>{project.branch}</span></span>
+          {!preview && <button type="button" className="icon-button" aria-label="Native sessions" title="Native sessions"
+            disabled={sending === current.id} onClick={() => setNativeThread(current.id)}><History size={17} /></button>}
           <button type="button" className="changes-button" aria-label="Toggle changes" aria-expanded={!!drawer}
             onClick={() => setDrawer(drawer ? null : "latest")}>
             <GitCompareArrows size={16} /><span>Changes</span>{!!latest?.changes.length && <span className="top-count">{latest.changes.length}</span>}
@@ -344,6 +385,7 @@ export function App() {
     </main>
     {drawer && <Diff key={viewed?.id ?? current.id} changes={viewed?.changes ?? []} close={() => setDrawer(null)} />}
     {dialog && <OpenProject close={() => setDialog(false)} onOpen={openProject} />}
+    {nativeThread && <NativeSessions threadId={nativeThread} close={() => setNativeThread(null)} />}
     {settingsOpen && <Settings close={() => { setSettingsOpen(false); refreshModels(); }} onChanged={refreshModels} />}
   </div>;
 }

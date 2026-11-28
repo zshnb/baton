@@ -133,7 +133,7 @@ export function Conversation({ turns, selectedDiff, preview, interactions, respo
                 ))}
                 {turn.status === "running" && <div className="turn-state" role="status"><LoaderCircle size={14} className="spin" /> Working…</div>}
                 {turn.status !== "running" && turn.error && <div className="turn-error">{turn.error}</div>}
-                {turn.status === "completed" && turn.completedAt && !turn.error && (
+                {turn.status === "completed" && turn.completedAt && !turn.error && !turn.external && (
                   <div className="turn-state"><Check size={14} /> Completed in {Math.max(1, Math.round((turn.completedAt - turn.createdAt) / 1_000))}s</div>
                 )}
               </div>
