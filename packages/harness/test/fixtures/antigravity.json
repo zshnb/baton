@@ -5,7 +5,7 @@
   },
   {
     "expect": {"jsonrpc":"2.0","method":"session/new","params":{"mcpServers":[]}},
-    "send": [{"result":{"sessionId":"agy-session","modes":{"currentModeId":"default","availableModes":[{"id":"default","name":"Default"},{"id":"accept-edits","name":"Accept edits"},{"id":"auto","name":"Auto"},{"id":"plan","name":"Plan"}]}}}]
+    "send": [{"result":{"sessionId":"agy-session","modes":{"currentModeId":"auto","availableModes":[{"id":"default","name":"Default"},{"id":"accept-edits","name":"Accept edits"},{"id":"auto","name":"Auto"},{"id":"plan","name":"Plan"}]}}}]
   },
   {
     "expect": {"jsonrpc":"2.0","method":"session/set_model","params":{"sessionId":"agy-session","modelId":"gemini-test-high"}},

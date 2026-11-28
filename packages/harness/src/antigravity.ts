@@ -2,7 +2,7 @@ import { homedir } from "node:os";
 import { join } from "node:path";
 import { z } from "zod";
 import { JsonlRpc, RpcError, type Command, type Params } from "./rpc.ts";
-import { formatTurnPrompt, NativeSessionUnavailableError, Session, type HarnessDriver, type HarnessSession, type LoginOptions, type NativeTranscriptTurn, type Probe, type TurnInput } from "./session.ts";
+import { formatTurnPrompt, NativeSessionUnavailableError, Session, type HarnessDriver, type HarnessSession, type LoginOptions, type NativeTranscriptTurn, type PermissionMode, type Probe, type TurnInput } from "./session.ts";
 
 const sessionState = z.object({
   sessionId: z.string().min(1).optional(),
@@ -65,8 +65,12 @@ export class AntigravityDriver implements HarnessDriver {
     ];
   }
 
-  async #initialize(cwd: string, signal?: AbortSignal) {
-    const rpc = new JsonlRpc(this.#command, cwd, true, { signal });
+  async #initialize(cwd: string, signal?: AbortSignal, permissionMode?: PermissionMode) {
+    const [executable, ...args] = this.#command;
+    const command: Command = permissionMode === "full-access"
+      ? [executable, ...args.filter((arg) => arg !== "--sandbox"), "--dangerously-skip-permissions"]
+      : this.#command;
+    const rpc = new JsonlRpc(command, cwd, true, { signal });
     try {
       const { agentCapabilities } = handshake.parse(await rpc.request("initialize", {
         protocolVersion: 1,
@@ -80,8 +84,8 @@ export class AntigravityDriver implements HarnessDriver {
     }
   }
 
-  async #connect(cwd: string, resumeNativeId?: string) {
-    const { rpc, agentCapabilities } = await this.#initialize(cwd);
+  async #connect(cwd: string, resumeNativeId?: string, permissionMode?: PermissionMode) {
+    const { rpc, agentCapabilities } = await this.#initialize(cwd, undefined, permissionMode);
     try {
       if (!resumeNativeId) {
         const session = opened.parse(await rpc.request("session/new", { cwd, mcpServers: [] }));
@@ -146,14 +150,16 @@ export class AntigravityDriver implements HarnessDriver {
     }
   }
 
-  async openSession(cwd: string, resumeNativeId?: string): Promise<HarnessSession> {
-    const { rpc, session } = await this.#connect(cwd, resumeNativeId);
+  async openSession(cwd: string, resumeNativeId?: string, permissionMode: PermissionMode = "auto"): Promise<HarnessSession> {
+    const { rpc, session } = await this.#connect(cwd, resumeNativeId, permissionMode);
     try {
-      if ((resumeNativeId || session.modes) && session.modes?.currentModeId !== "default") {
-        if (session.modes && !session.modes.availableModes.some(({ id }) => id === "default")) {
-          throw new Error("Antigravity did not offer its supervised default mode");
+      const modes = session.modes;
+      const modeId = permissionMode === "auto" && modes?.availableModes.some(({ id }) => id === "auto") ? "auto" : "default";
+      if ((resumeNativeId || modes) && modes?.currentModeId !== modeId) {
+        if (modes && !modes.availableModes.some(({ id }) => id === modeId)) {
+          throw new Error(`Antigravity did not offer its ${modeId} mode`);
         }
-        await rpc.request("session/set_mode", { sessionId: session.sessionId, modeId: "default" });
+        await rpc.request("session/set_mode", { sessionId: session.sessionId, modeId });
       }
       return new AntigravitySession(rpc, session.sessionId);
     } catch (error) {
@@ -285,12 +291,11 @@ class AntigravitySession extends Session {
       }
       const allow = options.find(({ kind }) => kind === "allow_once");
       const deny = options.find(({ kind }) => kind === "reject_once");
-      const detail = JSON.stringify(toolCall.rawInput);
       return this.ask({
         kind: "approval",
         title: toolCall.title || "Antigravity tool permission",
-        detail: detail && detail.length > 8_000 ? "Tool input is too long to review in the CLI." : detail,
-        canAllow: !!allow && (detail?.length ?? 0) <= 8_000,
+        detail: JSON.stringify(toolCall.rawInput, null, 2),
+        canAllow: !!allow,
         respond: (decision) => {
           const option = decision === "allow" ? allow : decision === "deny" ? deny : undefined;
           return option ? selected(option.optionId) : cancelled;

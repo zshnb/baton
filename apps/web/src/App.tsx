@@ -1,7 +1,8 @@
 import { useCallback, useEffect, useRef, useState } from "react";
+import type { PermissionMode } from "@baton/harness";
 import { isTauri } from "@tauri-apps/api/core";
 import { open as pickFolder } from "@tauri-apps/plugin-dialog";
-import { ChevronDown, ChevronRight, FolderGit2, FolderOpen, GitBranch, GitCompareArrows, History, LoaderCircle, MessageSquare, PanelLeftClose, PanelLeftOpen, Plus, Settings2, X } from "lucide-react";
+import { ChevronDown, ChevronRight, FolderGit2, FolderOpen, GitBranch, GitCompareArrows, History, LoaderCircle, MessageSquare, PanelLeftClose, PanelLeftOpen, Plus, Settings2, Trash2, X } from "lucide-react";
 import { api, streamTurn } from "./client.ts";
 import { Composer, selectedModel, type ModelSelection } from "./Composer.tsx";
 import { Conversation } from "./Conversation.tsx";
@@ -13,6 +14,7 @@ import type { Catalog, Interaction, NativeSyncResult, Opened, Thread, Turn, Work
 
 const empty: Workspace = { projects: [], threads: [] };
 const lastThread = "baton.lastThread";
+const lastProject = "baton.lastProject";
 const noTurns: Turn[] = [];
 const message = (error: unknown) => error instanceof Error ? error.message : String(error);
 
@@ -71,18 +73,23 @@ function OpenProject({ close, onOpen }: { close: () => void; onOpen: (folder?: s
   </dialog>;
 }
 
-function Sidebar({ workspace, current, collapsed, toggle, pick, open, newThread, sending, openSettings }: {
+function Sidebar({ workspace, current, collapsed, toggle, pick, open, newThread, sending, deleting, deleteThread, openSettings }: {
   workspace: Workspace;
   current: Thread;
   collapsed: boolean;
   toggle: () => void;
-  pick: (id: string) => void;
+  pick: (thread: Thread) => void;
   open: () => void;
   newThread: () => void;
   sending: string | null;
+  deleting: string | null;
+  deleteThread: (thread: Thread) => void;
   openSettings: () => void;
 }) {
   const [closedGroups, setClosedGroups] = useState<string[]>([]);
+  useEffect(() => {
+    setClosedGroups((groups) => groups.includes(current.projectId) ? groups.filter((id) => id !== current.projectId) : groups);
+  }, [current.id, current.projectId]);
   return <nav className="sidebar" aria-label="Projects and threads">
     <div className="brand-row">
       <div className="brand"><div className="brand-mark" aria-hidden="true"><i></i><i></i></div><strong>Baton</strong></div>
@@ -109,11 +116,18 @@ function Sidebar({ workspace, current, collapsed, toggle, pick, open, newThread,
             {project.id === "preview" && <span className="preview-label">Sample</span>}
           </button>
           {expanded && <div className="thread-list">
-            {threads.map((thread) => <button className="thread-button" key={thread.id} onClick={() => pick(thread.id)}
-              aria-current={current.id === thread.id ? "page" : undefined} title={thread.title}>
-              {sending === thread.id ? <LoaderCircle className="spin" size={15} /> : <MessageSquare size={15} />}
-              <span>{thread.title}</span>
-            </button>)}
+            {threads.map((thread) => <div className="thread-row" key={thread.id}>
+              <button type="button" className="thread-button" onClick={() => pick(thread)}
+                aria-current={current.id === thread.id ? "page" : undefined} title={thread.title}>
+                {sending === thread.id ? <LoaderCircle className="spin" size={15} /> : <MessageSquare size={15} />}
+                <span>{thread.title}</span>
+              </button>
+              {project.id !== "preview" && <button type="button" className="icon-button thread-delete"
+                aria-label={`Delete thread “${thread.title}”`} title="Delete thread"
+                disabled={deleting !== null || sending === thread.id} onClick={() => deleteThread(thread)}>
+                <Trash2 size={15} aria-hidden="true" />
+              </button>}
+            </div>)}
           </div>}
         </div>;
       })}
@@ -132,6 +146,7 @@ export function App() {
   const [records, setRecords] = useState<Record<string, Turn[]>>({});
   const [draft, setDraft] = useState("");
   const [model, setModel] = useState<ModelSelection>({ provider: "codex", model: "" });
+  const [permissionMode, setPermissionMode] = useState<PermissionMode>("auto");
   const [catalog, setCatalog] = useState<{ id: string; value: Catalog }>();
   const [modelRevision, setModelRevision] = useState(0);
   const [collapsed, setCollapsed] = useState(() => window.innerWidth < 660);
@@ -141,9 +156,12 @@ export function App() {
   const [nativeThread, setNativeThread] = useState<string | null>(null);
   const [error, setError] = useState("");
   const [sending, setSending] = useState<string | null>(null);
+  const [deleting, setDeleting] = useState<string | null>(null);
+  const [moving, setMoving] = useState<string | null>(null);
   const [run, setRun] = useState<{ threadId: string; turnId: string; requests: Interaction[] } | null>(null);
   const inFlight = useRef(false);
   const creatingThread = useRef(false);
+  const selectedThread = useRef(selected);
   const current = [...workspace.threads, ...exampleThreads].find(({ id }) => id === selected) ?? exampleThreads[0];
   const project = workspace.projects.find(({ id }) => id === current.projectId) ?? exampleProject;
   const preview = project.id === "preview";
@@ -156,9 +174,12 @@ export function App() {
     setModelRevision((value) => value + 1);
   }, []);
 
-  function setThread(id: string) {
-    setSelected(id);
-    localStorage.setItem(lastThread, id);
+  function setThread(thread: Thread) {
+    if (selectedThread.current !== thread.id) setPermissionMode("auto");
+    selectedThread.current = thread.id;
+    setSelected(thread.id);
+    localStorage.setItem(lastThread, thread.id);
+    if (thread.projectId !== exampleProject.id) localStorage.setItem(lastProject, thread.projectId);
   }
 
   useEffect(() => {
@@ -167,8 +188,8 @@ export function App() {
       if (cancelled) return;
       setWorkspace(data);
       const id = localStorage.getItem(lastThread);
-      if (id && [...data.threads, ...exampleThreads].some((thread) => thread.id === id)) setThread(id);
-      else if (data.threads[0]) setThread(data.threads[0].id);
+      const thread = [...data.threads, ...exampleThreads].find((thread) => thread.id === id) ?? data.threads[0];
+      if (thread) setThread(thread);
     }).catch((failure) => { if (!cancelled) setError(message(failure)); });
     return () => { cancelled = true; };
   }, []);
@@ -243,12 +264,12 @@ export function App() {
     return () => { cancelled = true; };
   }, [preview, project.id, modelRevision]);
 
-  function pick(id: string) {
+  function pick(thread: Thread) {
     setError("");
     setDrawer((value) => value ? "latest" : null);
-    if (id !== current.id) setDraft("");
+    if (thread.id !== selectedThread.current) setDraft("");
     if (window.innerWidth < 660) setCollapsed(true);
-    setThread(id);
+    setThread(thread);
   }
 
   function add(result: Opened) {
@@ -258,7 +279,7 @@ export function App() {
     }));
     setDrawer(null);
     setModel((value) => ({ provider: value.provider, model: "" }));
-    setThread(result.thread.id);
+    setThread(result.thread);
   }
 
   async function openProject(folder?: string) {
@@ -269,47 +290,84 @@ export function App() {
   }
 
   async function newThread() {
-    if (preview) { setDialog(true); return; }
     if (creatingThread.current) return;
+    const preferred = localStorage.getItem(lastProject);
+    const target = preview ? workspace.projects.find(({ id }) => id === preferred) ?? workspace.projects[0] : project;
+    if (!target) { setDialog(true); return; }
     creatingThread.current = true;
     try {
-      const thread = await api<Thread>("/threads", { projectId: project.id });
+      const thread = await api<Thread>("/threads", { projectId: target.id });
       setRecords((state) => ({ ...state, [thread.id]: [] }));
       setWorkspace((state) => ({ ...state, threads: [thread, ...state.threads] }));
       setDrawer(null);
       setDraft("");
       setError("");
-      setThread(thread.id);
+      setThread(thread);
     } catch (failure) { setError(message(failure)); }
     finally { creatingThread.current = false; }
   }
 
-  async function send() {
-    if (inFlight.current || !draft.trim()) return;
+  async function deleteThread(thread: Thread) {
+    if (deleting || sending === thread.id) return;
+    setDeleting(thread.id);
+    setError("");
+    try {
+      await api(`/threads/${thread.id}/delete`, {});
+      setWorkspace((state) => ({ ...state, threads: state.threads.filter(({ id }) => id !== thread.id) }));
+      setRecords(({ [thread.id]: removed, ...state }) => state);
+      if (selectedThread.current === thread.id) {
+        const remaining = workspace.threads.filter(({ id }) => id !== thread.id);
+        const next = remaining.find(({ projectId }) => projectId === thread.projectId) ?? remaining[0] ?? exampleThreads[0];
+        pick(next);
+      }
+    } catch (failure) { setError(message(failure)); }
+    finally { setDeleting(null); }
+  }
+
+  async function moveThread(projectId: string) {
+    if (moving || sending === current.id || deleting === current.id || projectId === project.id) return;
+    setMoving(current.id);
+    setError("");
+    try {
+      const thread = await api<Thread>(`/threads/${current.id}/project`, { projectId });
+      setWorkspace((state) => ({ ...state, threads: state.threads.map((entry) => entry.id === thread.id ? thread : entry) }));
+      if (selectedThread.current === thread.id) {
+        setThread(thread);
+        setModel((value) => ({ provider: value.provider, model: "" }));
+      }
+    } catch (failure) { setError(message(failure)); }
+    finally { setMoving(null); }
+  }
+
+  async function send(retry?: { turn: Turn; nativeSessionId: string }) {
+    const text = retry?.turn.prompt ?? draft.trim();
+    if (inFlight.current || deleting === current.id || moving === current.id || !text) return;
     if (preview) { setDialog(true); return; }
     if (!records[current.id]) return;
-    const prefix = /^@(codex|agy)\s+/i.exec(draft.trim());
-    const provider = prefix ? prefix[1].toLowerCase() === "codex" ? "codex" : "antigravity" : model.provider;
+    const prefix = retry ? null : /^@(codex|agy)\s+/i.exec(text);
+    const provider = retry ? "codex" : prefix ? prefix[1].toLowerCase() === "codex" ? "codex" : "antigravity" : model.provider;
     if (models?.[provider].enabled === false) {
       setError("Enable this provider in Settings before sending a message.");
       return;
     }
-    const selection = provider === model.provider ? model : { provider, model: "" };
-    const chosen = selectedModel(models, selection);
-    const prompt = prefix ? draft.trim().slice(prefix[0].length).trim() : draft.trim();
+    const selection: ModelSelection = retry ? { provider, model: retry.turn.model }
+      : provider === model.provider ? model : { provider, model: "" };
+    const chosen = retry ? undefined : selectedModel(models, selection);
+    const prompt = prefix ? text.slice(prefix[0].length).trim() : text;
     if (!prompt) return;
     inFlight.current = true;
     setModel(selection);
     setSending(current.id);
     setError("");
-    setDraft("");
+    if (!retry) setDraft("");
     let turnId = "";
     const update = (produce: (turns: Turn[]) => Turn[]) =>
       setRecords((state) => ({ ...state, [current.id]: produce(state[current.id] ?? []) }));
     try {
       await streamTurn({
-        threadId: current.id, provider, prompt, model: chosen?.id ?? selection.model,
-        modelLabel: chosen?.label ?? "Default model", reasoning: selection.reasoning,
+        threadId: current.id, projectId: project.id, provider, prompt, model: chosen?.id ?? selection.model,
+        modelLabel: retry?.turn.modelLabel ?? chosen?.label ?? "Default model", reasoning: selection.reasoning, permissionMode,
+        resumeCodexThread: retry?.nativeSessionId,
       }, (event) => {
         switch (event.type) {
           case "history":
@@ -334,14 +392,16 @@ export function App() {
             break;
         }
       });
-      setWorkspace(await api<Workspace>(""));
+      const updated = (await api<Workspace>("")).threads.find(({ id }) => id === current.id);
+      if (updated) setWorkspace((state) => ({
+        ...state, threads: state.threads.map((thread) => thread.id === updated.id ? updated : thread),
+      }));
     } catch (failure) {
       setError(message(failure));
-      if (!turnId) setDraft((value) => value || prompt);
-      else {
+      if (turnId) {
         try { const latest = await api<Turn[]>(`/threads/${current.id}`); update(() => latest); }
         catch { /* Preserve the output already streamed when the local service is gone. */ }
-      }
+      } else if (!retry) setDraft((value) => value || prompt);
     } finally {
       inFlight.current = false;
       setSending(null);
@@ -351,6 +411,7 @@ export function App() {
 
   return <div className={`app ${collapsed ? "sidebar-collapsed" : ""} ${drawer ? "with-diff" : ""}`}>
     <Sidebar workspace={workspace} current={current} collapsed={collapsed} sending={sending} pick={pick}
+      deleting={deleting} deleteThread={(thread) => void deleteThread(thread)}
       open={() => setDialog(true)} newThread={() => void newThread()} toggle={() => setCollapsed(!collapsed)}
       openSettings={() => setSettingsOpen(true)} />
     <main className="workspace" aria-label="Baton conversation">
@@ -362,7 +423,7 @@ export function App() {
         <div className="top-actions">
           <span className="branch" title={project.branch}><GitBranch size={15} /> <span>{project.branch}</span></span>
           {!preview && <button type="button" className="icon-button" aria-label="Native sessions" title="Native sessions"
-            disabled={sending === current.id} onClick={() => setNativeThread(current.id)}><History size={17} /></button>}
+            disabled={sending === current.id || deleting === current.id} onClick={() => setNativeThread(current.id)}><History size={17} /></button>}
           <button type="button" className="changes-button" aria-label="Toggle changes" aria-expanded={!!drawer}
             onClick={() => setDrawer(drawer ? null : "latest")}>
             <GitCompareArrows size={16} /><span>Changes</span>{!!latest?.changes.length && <span className="top-count">{latest.changes.length}</span>}
@@ -371,11 +432,18 @@ export function App() {
       </header>
       <Conversation key={current.id} turns={turns} preview={preview} opening={!preview && !records[current.id]}
         selectedDiff={drawer ? viewed?.id ?? null : null} interactions={run?.threadId === current.id ? run : null}
+        retryCodex={sending || deleting === current.id ? undefined : (turn, nativeSessionId) => void send({ turn, nativeSessionId })}
         showDiff={(id) => setDrawer(viewed?.id === id ? null : id)}
         respond={async (turnId, requestId, payload) => { await api(`/turns/${turnId}/respond`, { requestId, ...payload }); }} />
       {error && <div role="alert" className="error-banner">{error}<button className="icon-button" aria-label="Dismiss error" onClick={() => setError("")}><X size={15} /></button></div>}
       <Composer draft={draft} setDraft={setDraft} selection={model} setSelection={setModel} catalog={models}
-        loadingModels={!preview && !models} sending={!!sending || (!preview && !records[current.id])}
+        permissionMode={permissionMode} setPermissionMode={setPermissionMode}
+        projectPicker={!preview && records[current.id]?.length === 0 ? {
+          project, projects: workspace.projects, disabled: !!moving || sending === current.id || deleting === current.id,
+          onChange: (id) => void moveThread(id),
+        } : undefined}
+        loadingModels={!preview && !models}
+        sending={!!sending || deleting === current.id || moving === current.id || (!preview && !records[current.id])}
         stopTurn={run?.threadId === current.id ? () => {
           void api(`/turns/${run.turnId}/stop`, {}).catch((failure) => setError(message(failure)));
         } : undefined} preview={preview} submit={() => void send()} />

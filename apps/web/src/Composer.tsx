@@ -1,7 +1,8 @@
 import { useEffect, useRef, useState } from "react";
-import { ArrowUp, Check, ChevronDown, CircleStop, LoaderCircle, ShieldCheck } from "lucide-react";
+import type { PermissionMode } from "@baton/harness";
+import { ArrowUp, Check, ChevronDown, CircleStop, FolderGit2, LoaderCircle, ShieldCheck } from "lucide-react";
 import { ProviderMark, providerName } from "./Conversation.tsx";
-import type { Catalog, Provider } from "./types.ts";
+import type { Catalog, Project, Provider } from "./types.ts";
 
 export type ModelSelection = { provider: Provider; model: string; reasoning?: string };
 
@@ -10,17 +11,20 @@ export function selectedModel(catalog: Catalog | undefined, selection: ModelSele
   return models.find(({ id }) => id === selection.model) ?? models.find(({ isDefault }) => isDefault) ?? models[0];
 }
 
-export function Composer({ draft, setDraft, selection, setSelection, catalog, loadingModels, sending, stopTurn, submit, preview }: {
+export function Composer({ draft, setDraft, selection, setSelection, projectPicker, catalog, loadingModels, sending, stopTurn, submit, preview, permissionMode, setPermissionMode }: {
   draft: string;
   setDraft: (value: string) => void;
   selection: ModelSelection;
   setSelection: (value: ModelSelection) => void;
+  projectPicker?: { project: Project; projects: Project[]; disabled: boolean; onChange: (id: string) => void };
   catalog?: Catalog;
   loadingModels: boolean;
   sending: boolean;
   stopTurn?: () => void;
   submit: () => void;
   preview: boolean;
+  permissionMode: PermissionMode;
+  setPermissionMode: (mode: PermissionMode) => void;
 }) {
   const [open, setOpen] = useState(false);
   const picker = useRef<HTMLDivElement>(null);
@@ -56,6 +60,15 @@ export function Composer({ draft, setDraft, selection, setSelection, catalog, lo
             }
           }} />
         <div className="composer-controls">
+          {projectPicker && <label className="composer-project" title={projectPicker.project.path}>
+            <FolderGit2 size={14} aria-hidden="true" />
+            <select aria-label="Choose a project" value={projectPicker.project.id} disabled={projectPicker.disabled}
+              onChange={(event) => projectPicker.onChange(event.target.value)}>
+              {projectPicker.projects.map((option) => <option key={option.id} value={option.id}>
+                {projectPicker.projects.some((other) => other.id !== option.id && other.name === option.name) ? option.path : option.name}
+              </option>)}
+            </select>
+          </label>}
           <div className="model-picker" ref={picker}>
             <button className="model-trigger" type="button" aria-expanded={open} aria-label="Choose a model" ref={trigger}
               disabled={sending} onClick={() => setOpen(!open)}>
@@ -99,7 +112,15 @@ export function Composer({ draft, setDraft, selection, setSelection, catalog, lo
             </div>}
           </div>
           <div className="send-controls">
-            <span className="permission-mode" title="Provider approval requests appear in the conversation"><ShieldCheck size={15} /> Supervised</span>
+            <label className="permission-mode" data-mode={permissionMode}
+              title={permissionMode === "full-access" ? "Runs with your account access and skips tool approvals" : "Runs with sandboxing and shows requested approvals"}>
+              <ShieldCheck size={15} aria-hidden="true" />
+              <select aria-label="Permission mode" value={permissionMode} disabled={sending || preview}
+                onChange={(event) => setPermissionMode(event.target.value === "full-access" ? "full-access" : "auto")}>
+                <option value="auto">Auto</option>
+                <option value="full-access">Full Access</option>
+              </select>
+            </label>
             {stopTurn ? (
               <button className="send-button stop" type="button" title="Stop turn" aria-label="Stop turn" onClick={stopTurn}><CircleStop size={19} /></button>
             ) : (

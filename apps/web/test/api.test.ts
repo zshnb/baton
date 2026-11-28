@@ -1,16 +1,18 @@
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
+import { randomUUID } from "node:crypto";
 import { once } from "node:events";
-import { mkdtemp, mkdir, writeFile, appendFile, realpath, rm } from "node:fs/promises";
+import { mkdtemp, mkdir, readFile, writeFile, appendFile, realpath, rm } from "node:fs/promises";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import { promisify } from "node:util";
-import type { HarnessDriver, HarnessSession, HistoryItem } from "@baton/harness";
+import type { HarnessDriver, HarnessSession, HistoryItem, PermissionMode } from "@baton/harness";
+import { NativeSessionUnavailableError } from "@baton/harness";
 import { createApi } from "../server/api.ts";
 import { Store } from "../server/store.ts";
-import type { LoginState, NativeSessionLink, Opened, Provider, ProviderSettings, ProvidersResponse, StreamMessage, Turn } from "../src/types.ts";
+import type { LoginState, NativeSessionLink, Opened, Provider, ProviderSettings, ProvidersResponse, StreamMessage, Thread, Turn, Workspace } from "../src/types.ts";
 
 const exec = promisify(execFile);
 
@@ -27,7 +29,10 @@ test("streams edits and resumes both providers after restarting Baton without re
   await appendFile(join(repo, "example.txt"), "unstaged user work\n");
   const seen: HistoryItem[][] = [];
   const inline: string[] = [];
-  const sessions: { provider: Provider; requested?: string; id: string }[] = [];
+  const sessions: { provider: Provider; requested?: string; id: string; permissionMode?: PermissionMode }[] = [];
+  const closedSessions: { id: string; permissionMode?: PermissionMode }[] = [];
+  const handoffNativeId = randomUUID();
+  let handoffError: Error | undefined;
   const loginStarted = Promise.withResolvers<void>();
   const driver = (kind: Provider): HarnessDriver => ({
     kind,
@@ -39,9 +44,13 @@ test("streams edits and resumes both providers after restarting Baton without re
         signal.addEventListener("abort", () => reject(signal.reason), { once: true });
       });
     },
-    async openSession(cwd, requested) {
-      const id = requested ?? `${kind}-${sessions.length + 1}`;
-      sessions.push({ provider: kind, requested, id });
+    async openSession(cwd, requested, permissionMode, options) {
+      if (requested === handoffNativeId && handoffError) {
+        if (!options?.restoreArchived || !handoffError.message.includes("is archived.")) throw handoffError;
+        handoffError = undefined;
+      }
+      const id = requested ?? (kind === "codex" && cwd.endsWith("/alternate repo") ? handoffNativeId : `${kind}-${sessions.length + 1}`);
+      sessions.push({ provider: kind, requested, id, permissionMode });
       let approval = Promise.withResolvers<boolean>();
       const session: HarnessSession = {
         nativeSessionId: id,
@@ -66,7 +75,7 @@ test("streams edits and resumes both providers after restarting Baton without re
         },
         respondUserInput() {},
         async interrupt() { approval.resolve(false); },
-        async close() { approval.resolve(false); },
+        async close() { closedSessions.push({ id, permissionMode }); approval.resolve(false); },
       };
       if (kind === "codex") session.injectHistory = async (items) => { seen.push(items); };
       return session;
@@ -130,6 +139,7 @@ test("streams edits and resumes both providers after restarting Baton without re
             events.push(event.type);
             if (event.type === "turn") id = event.turn.id;
             if (event.type === "interaction") {
+              assert.equal((await request(`/api/threads/${thread.id}/delete`, {})).status, 409);
               const approval = await request(`/api/turns/${id}/respond`, { requestId: event.interaction.requestId, decision: "allow" });
               assert.equal(approval.status, 200);
             }
@@ -173,10 +183,10 @@ test("streams edits and resumes both providers after restarting Baton without re
     assert.match(inline[0], /codex wrote a line/);
     assert.doesNotMatch(inline[0], /antigravity wrote a line/);
     assert.deepEqual(sessions, [
-      { provider: "antigravity", requested: undefined, id: "antigravity-1" },
-      { provider: "codex", requested: undefined, id: "codex-2" },
-      { provider: "antigravity", requested: "antigravity-1", id: "antigravity-1" },
-      { provider: "codex", requested: "codex-2", id: "codex-2" },
+      { provider: "antigravity", requested: undefined, id: "antigravity-1", permissionMode: "auto" },
+      { provider: "codex", requested: undefined, id: "codex-2", permissionMode: "auto" },
+      { provider: "antigravity", requested: "antigravity-1", id: "antigravity-1", permissionMode: "auto" },
+      { provider: "codex", requested: "codex-2", id: "codex-2", permissionMode: "auto" },
     ]);
     const responseLinks = await request(`/api/threads/${thread.id}/native-sessions`, {});
     assert.equal(responseLinks.status, 200);
@@ -189,6 +199,74 @@ test("streams edits and resumes both providers after restarting Baton without re
     assert.deepEqual(reopened.turns(thread.id), [first, second, third, fourth]);
     assert.deepEqual(reopened.providerSettings("codex"), configured);
     reopened.close();
+
+    const keep = await (await request("/api/threads", { projectId: project.id })).json() as Thread;
+    const tree = await git("diff");
+    const deletion = `/api/threads/${thread.id}/delete`;
+    assert.equal((await request(deletion, {}, { Origin: "http://example.test" })).status, 403);
+    assert.equal((await request(deletion, {})).status, 200);
+    assert.equal((await request(deletion, {})).status, 200);
+    assert.equal((await fetch(`${url}/api/threads/${thread.id}`)).status, 404);
+    const workspace = await (await fetch(`${url}/api`)).json() as Workspace;
+    assert.deepEqual(workspace, { projects: [project], threads: [keep] });
+    assert.equal(await git("diff"), tree);
+
+    const alternateRepo = join(directory, "alternate repo");
+    await mkdir(alternateRepo);
+    await exec("git", ["init", "--quiet", "--template=", "-b", "main"], { cwd: alternateRepo });
+    const alternate = await (await request("/api/projects", { folder: alternateRepo })).json() as Opened;
+    const switchProject = `/api/threads/${keep.id}/project`;
+    const moved = await request(switchProject, { projectId: alternate.project.id });
+    assert.equal(moved.status, 200);
+    assert.deepEqual(await moved.json(), { ...keep, projectId: alternate.project.id });
+    const created = await request("/api/threads", { projectId: project.id });
+    assert.equal(created.status, 200);
+    assert.equal((await created.json() as Thread).projectId, project.id);
+
+    const next = { threadId: keep.id, provider: "codex", modelLabel: "Test", prompt: "Check the new project" };
+    assert.equal((await request("/api/turns", { ...next, projectId: project.id })).status, 409);
+    const sent = await request("/api/turns", { ...next, projectId: alternate.project.id });
+    assert.equal(sent.status, 200);
+    assert.match(await sent.text(), /"status":"completed"/);
+    assert.equal(await readFile(join(alternateRepo, "example.txt"), "utf8"), "codex\n");
+    assert.equal((await request(switchProject, { projectId: project.id })).status, 409);
+
+    const { id: nativeId } = sessions.at(-1)!;
+    for (const permissionMode of ["full-access", "auto"] as const) {
+      const reply = await request("/api/turns", { ...next, projectId: alternate.project.id, permissionMode });
+      assert.equal(reply.status, 200);
+      assert.match(await reply.text(), /"status":"completed"/);
+    }
+    assert.deepEqual(sessions.slice(-2), [
+      { provider: "codex", requested: nativeId, id: nativeId, permissionMode: "full-access" },
+      { provider: "codex", requested: nativeId, id: nativeId, permissionMode: "auto" },
+    ]);
+    assert.deepEqual(closedSessions.slice(-2), [
+      { id: nativeId, permissionMode: "auto" }, { id: nativeId, permissionMode: "full-access" },
+    ]);
+
+    const handoffPrompt = { ...next, projectId: alternate.project.id };
+    assert.equal((await request(`/api/threads/${keep.id}/native-sessions`, {})).status, 200);
+    handoffError = new Error(`thread/resume: thread ${handoffNativeId} already has an active writer`);
+    const blockedHandoff = await request("/api/turns", handoffPrompt);
+    assert.match(await blockedHandoff.text(), /already has an active writer/);
+
+    const retry = { ...handoffPrompt, resumeCodexThread: handoffNativeId };
+    assert.equal((await request("/api/turns", { ...retry, resumeCodexThread: randomUUID() })).status, 409);
+    const openedBeforeRestore = sessions.length;
+    handoffError = new NativeSessionUnavailableError("Native thread is archived");
+    const archived = await request("/api/turns", retry);
+    assert.match(await archived.text(), /is still unavailable for retry/);
+    assert.equal(sessions.length, openedBeforeRestore);
+
+    handoffError = new Error(`thread/resume: session ${handoffNativeId} is archived.`);
+    const providerArchived = await request("/api/turns", handoffPrompt);
+    assert.match(await providerArchived.text(), /is archived/);
+    assert.equal(sessions.length, openedBeforeRestore);
+
+    const resumed = await request("/api/turns", retry);
+    assert.match(await resumed.text(), /"status":"completed"/);
+    assert.deepEqual(sessions.at(-1), { provider: "codex", requested: handoffNativeId, id: handoffNativeId, permissionMode: "auto" });
   } finally {
     await service.close();
     const closed = once(server, "close");

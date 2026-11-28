@@ -3,7 +3,7 @@ import type { IncomingMessage, ServerResponse } from "node:http";
 import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 import { z } from "zod";
-import { formatTurnPrompt, NativeSessionUnavailableError, type HarnessDriver, type HarnessSession, type HistoryItem } from "@baton/harness";
+import { formatTurnPrompt, NativeSessionUnavailableError, type HarnessDriver, type HarnessSession, type HistoryItem, type PermissionMode } from "@baton/harness";
 import type { Catalog, Interaction, LoginState, NativeSessionRecord, NativeSyncResult, Project, Provider, ProviderStatus, StreamMessage, Thread, Turn } from "../src/types.ts";
 import { changesBetween, locateProject, scratchProject, snapshot } from "./git.ts";
 import { configuredDriver, defaultProviderSettings, nativeLink, providerConfig, providerId, providerProfile } from "./providers.ts";
@@ -11,19 +11,23 @@ import { Store } from "./store.ts";
 
 const newTurn = z.object({
   threadId: z.string().uuid(),
+  projectId: z.uuid().optional(),
   provider: z.enum(["codex", "antigravity"]),
   model: z.string().max(250).default(""),
   modelLabel: z.string().trim().min(1).max(250),
   reasoning: z.string().max(40).optional(),
+  permissionMode: z.enum(["auto", "full-access"]).default("auto"),
+  resumeCodexThread: z.uuid().optional(),
   prompt: z.string().trim().min(1).max(25_000),
 });
+const threadProject = z.object({ projectId: z.uuid() });
 const response = z.object({
   requestId: z.string().min(1).max(100),
   decision: z.enum(["allow", "deny", "cancel"]).optional(),
   answers: z.record(z.string(), z.array(z.string().max(4_000)).max(12)).optional(),
 });
 
-type SessionEntry = { session: HarnessSession; record: NativeSessionRecord; timeout?: ReturnType<typeof setTimeout> };
+type SessionEntry = { session: HarnessSession; record: NativeSessionRecord; permissionMode: PermissionMode; timeout?: ReturnType<typeof setTimeout> };
 type Active = {
   projectId: string;
   threadId: string;
@@ -181,6 +185,19 @@ export function createApi(options: {
     void run.session?.close();
   }
 
+  function closeThreadSessions(threadId: string): Promise<void>[] {
+    const sessions: Promise<void>[] = [];
+    for (const provider of providerId.options) {
+      const key = `${threadId}:${provider}`;
+      const entry = warm.get(key);
+      if (!entry) continue;
+      clearTimeout(entry.timeout);
+      warm.delete(key);
+      sessions.push(entry.session.close());
+    }
+    return sessions;
+  }
+
   function synchronize(thread: Thread, project: Project): Promise<NativeSyncResult> {
     const existing = syncing.get(project.id);
     if (existing?.threadId === thread.id) return existing.result;
@@ -202,6 +219,7 @@ export function createApi(options: {
             if (error instanceof NativeSessionUnavailableError) return null;
             throw error;
           });
+          if (!store.thread(thread.id)) return { changed: 0, turns: [] };
           const imported = transcript ? store.mergeNativeHistory(record, transcript) : 0;
           changed += imported;
           if (!transcript || imported) {
@@ -225,6 +243,9 @@ export function createApi(options: {
 
   async function serveTurn(input: z.infer<typeof newTurn>, res: ServerResponse): Promise<void> {
     const { thread, project } = projectsThread(input.threadId);
+    if (input.projectId && input.projectId !== project.id) {
+      throw new HttpError(409, "This thread changed projects. Reopen it before sending a message.");
+    }
     if (!settings(input.provider).enabled) throw new HttpError(409, "This provider is disabled in Settings.");
     if (login(input.provider).status === "waiting") throw new HttpError(409, "Finish signing in before starting a turn.");
     if ([...active.values()].some((run) => run.projectId === project.id)) {
@@ -233,8 +254,15 @@ export function createApi(options: {
     await synchronize(thread, project);
     if (closing) throw new HttpError(503, "Baton is closing.");
     if (res.destroyed) return;
+    if (!store.thread(thread.id)) throw new HttpError(404, "Thread not found.");
     if ([...active.values()].some((run) => run.projectId === project.id)) {
       throw new HttpError(409, "Another turn is running in this repository.");
+    }
+    const profile = providerProfile(input.provider, settings(input.provider));
+    const linkedSession = store.nativeSession(thread.id, input.provider, profile);
+    if (input.resumeCodexThread && (input.provider !== "codex"
+      || linkedSession?.nativeSessionId !== input.resumeCodexThread)) {
+      throw new HttpError(409, "This Baton thread is no longer linked to the Codex conversation you are retrying.");
     }
     const chain = store.turns(thread.id);
     const previous = chain.filter(({ status }) => status === "completed");
@@ -251,7 +279,7 @@ export function createApi(options: {
         if (!res.destroyed && !res.writableEnded) res.write(JSON.stringify(event) + "\n");
       },
     };
-    store.start(turn);
+    if (!store.start(turn, project.id)) throw new HttpError(409, "This thread changed while the turn was starting.");
     active.set(turn.id, run);
     res.writeHead(200, {
       "Content-Type": "application/x-ndjson; charset=utf-8",
@@ -269,11 +297,23 @@ export function createApi(options: {
     try {
       before = await snapshot(project.path);
       run.signal.signal.throwIfAborted();
+      if (entry && (entry.permissionMode !== input.permissionMode
+        || (input.resumeCodexThread && entry.session.nativeSessionId !== input.resumeCodexThread))) {
+        const previousSession = entry.session;
+        entry = undefined;
+        warm.delete(key);
+        await previousSession.close();
+        run.signal.signal.throwIfAborted();
+      }
       if (!entry) {
-        const profile = providerProfile(input.provider, settings(input.provider));
-        let saved = store.nativeSession(thread.id, input.provider, profile);
+        let saved = linkedSession;
         const harness = driver(input.provider);
-        const session = await harness.openSession(project.path, saved?.nativeSessionId).catch((error: unknown) => {
+        const session = await harness.openSession(project.path, saved?.nativeSessionId, input.permissionMode, {
+          restoreArchived: !!input.resumeCodexThread,
+        }).catch((error: unknown) => {
+          if (input.resumeCodexThread) {
+            throw new Error(`thread/resume: thread ${input.resumeCodexThread} is still unavailable for retry. ${errorMessage(error)}`, { cause: error });
+          }
           if (!saved || !(error instanceof NativeSessionUnavailableError)) throw error;
           run.signal.signal.throwIfAborted();
           saved = undefined;
@@ -281,9 +321,9 @@ export function createApi(options: {
             kind: "tool", label: "Replaced unavailable native session",
             detail: "Baton will restore recent history into a new session.",
           });
-          return harness.openSession(project.path);
+          return harness.openSession(project.path, undefined, input.permissionMode);
         });
-        entry = { session, record: saved ?? {
+        entry = { session, permissionMode: input.permissionMode, record: saved ?? {
           threadId: thread.id, provider: input.provider, profile,
           nativeSessionId: session.nativeSessionId, throughTurnId: null,
         } };
@@ -427,6 +467,24 @@ export function createApi(options: {
       }
       if (path[1] === "scratch") return json(res, store.openProject(await scratchProject()));
       if (path[1] === "threads") {
+        if (path.length === 4 && path[3] === "project") {
+          const { thread } = projectsThread(z.uuid().parse(path[2]));
+          const { projectId } = threadProject.parse(data);
+          if (!store.project(projectId)) throw new HttpError(404, "Project not found.");
+          if (thread.projectId === projectId) return json(res, thread);
+          const moved = store.moveEmptyThread(thread.id, projectId);
+          if (!moved) throw new HttpError(409, "The project can only be changed before the first turn.");
+          return json(res, moved);
+        }
+        if (path.length === 4 && path[3] === "delete") {
+          const id = z.uuid().parse(path[2]);
+          if ([...active.values()].some((run) => run.threadId === id)) {
+            throw new HttpError(409, "Finish the current turn before deleting this thread.");
+          }
+          store.deleteThread(id);
+          await Promise.allSettled(closeThreadSessions(id));
+          return json(res, {});
+        }
         if (path[2] && path[3] === "sync-native") {
           const { thread, project } = projectsThread(path[2]);
           return json(res, await synchronize(thread, project));
@@ -437,24 +495,15 @@ export function createApi(options: {
             throw new HttpError(409, "Finish the current turn before opening a native session.");
           }
           const links = [];
-          const sessions: Promise<void>[] = [];
           for (const provider of providerId.options) {
             const config = settings(provider);
             const record = store.nativeSession(thread.id, provider, providerProfile(provider, config));
-            if (!record) continue;
-            links.push(nativeLink(record, config, project.path));
-            const key = `${thread.id}:${provider}`;
-            const entry = warm.get(key);
-            if (entry) {
-              clearTimeout(entry.timeout);
-              warm.delete(key);
-              sessions.push(entry.session.close());
-            }
+            if (record) links.push(nativeLink(record, config, project.path));
           }
-          await Promise.all(sessions);
+          await Promise.all(closeThreadSessions(thread.id));
           return json(res, links);
         }
-        const { projectId } = z.object({ projectId: z.string().uuid() }).parse(data);
+        const { projectId } = threadProject.parse(data);
         if (!store.project(projectId)) throw new HttpError(404, "Project not found.");
         return json(res, store.createThread(projectId));
       }

@@ -25,6 +25,8 @@ export type TurnInput = { prompt: string; inlineContext?: string };
 export const formatTurnPrompt = ({ prompt, inlineContext }: TurnInput): string =>
   inlineContext ? `${inlineContext}\n\nCurrent request:\n${prompt}` : prompt;
 export type ApprovalDecision = "allow" | "deny" | "cancel";
+export type PermissionMode = "auto" | "full-access";
+export type SessionOpenOptions = { restoreArchived?: boolean };
 type Answers = Record<string, string[]>;
 export type Question = {
   id: string;
@@ -51,7 +53,7 @@ export interface HarnessDriver {
   probe(cwd: string): Promise<Probe>;
   signIn?(cwd: string, options: LoginOptions): Promise<void>;
   readNativeHistory?(cwd: string, nativeSessionId: string): Promise<NativeTranscriptTurn[]>;
-  openSession(cwd: string, resumeNativeId?: string): Promise<HarnessSession>;
+  openSession(cwd: string, resumeNativeId?: string, permissionMode?: PermissionMode, options?: SessionOpenOptions): Promise<HarnessSession>;
 }
 
 export interface HarnessSession {

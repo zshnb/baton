@@ -245,9 +245,36 @@ export class Store {
     return thread;
   }
 
-  start(turn: Turn): void {
+  moveEmptyThread(id: string, projectId: string): Thread | undefined {
+    return this.#db.prepare(`
+      UPDATE threads SET projectId = ? WHERE id = ?
+        AND NOT EXISTS (SELECT 1 FROM turns WHERE threadId = threads.id)
+        AND NOT EXISTS (SELECT 1 FROM harness_sessions WHERE threadId = threads.id)
+      RETURNING *
+    `).get(projectId, id) as Thread | undefined;
+  }
+
+  deleteThread(id: string): void {
     this.#db.exec("BEGIN IMMEDIATE");
     try {
+      this.#db.prepare("DELETE FROM native_turn_origins WHERE turnId IN (SELECT id FROM turns WHERE threadId = ?)").run(id);
+      this.#db.prepare("DELETE FROM harness_sessions WHERE threadId = ?").run(id);
+      this.#db.prepare("DELETE FROM turns WHERE threadId = ?").run(id);
+      this.#db.prepare("DELETE FROM threads WHERE id = ?").run(id);
+      this.#db.exec("COMMIT");
+    } catch (error) {
+      this.#db.exec("ROLLBACK");
+      throw error;
+    }
+  }
+
+  start(turn: Turn, projectId: string): boolean {
+    this.#db.exec("BEGIN IMMEDIATE");
+    try {
+      if (this.thread(turn.threadId)?.projectId !== projectId) {
+        this.#db.exec("ROLLBACK");
+        return false;
+      }
       const parent = this.#db.prepare("SELECT id FROM turns WHERE threadId = ? ORDER BY rowid DESC LIMIT 1").get(turn.threadId);
       if (!parent) {
         const title = turn.prompt.replace(/\s+/g, " ").trim();
@@ -260,6 +287,7 @@ export class Store {
       `).run(turn.id, turn.parentId, turn.threadId, turn.provider, turn.model, turn.modelLabel,
         turn.prompt, turn.status, turn.createdAt);
       this.#db.exec("COMMIT");
+      return true;
     } catch (error) {
       this.#db.exec("ROLLBACK");
       throw error;

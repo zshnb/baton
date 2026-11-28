@@ -1,7 +1,7 @@
 import { realpath } from "node:fs/promises";
 import { z } from "zod";
 import { JsonlRpc, RpcError, type Command, type Params } from "./rpc.ts";
-import { formatTurnPrompt, NativeSessionUnavailableError, Session, type HarnessDriver, type HarnessSession, type HistoryItem, type LoginOptions, type Model, type NativeTranscriptTurn, type Probe, type TurnInput } from "./session.ts";
+import { formatTurnPrompt, NativeSessionUnavailableError, Session, type HarnessDriver, type HarnessSession, type HistoryItem, type LoginOptions, type Model, type NativeTranscriptTurn, type PermissionMode, type Probe, type SessionOpenOptions, type TurnInput } from "./session.ts";
 
 const thread = z.object({ thread: z.object({ id: z.string().min(1) }) });
 const status = z.object({
@@ -135,14 +135,27 @@ export class CodexDriver implements HarnessDriver {
     }
   }
 
-  async openSession(cwd: string, resumeNativeId?: string): Promise<HarnessSession> {
+  async openSession(cwd: string, resumeNativeId?: string, permissionMode: PermissionMode = "auto", options?: SessionOpenOptions): Promise<HarnessSession> {
     const rpc = await this.#connect(cwd);
     try {
       const workdir = resumeNativeId ? cwd : await realpath(cwd);
-      const policy = { cwd: workdir, sandbox: "workspace-write", approvalPolicy: "on-request", approvalsReviewer: "user" };
+      const policy = permissionMode === "full-access"
+        ? { cwd: workdir, sandbox: "danger-full-access", approvalPolicy: "never" }
+        : { cwd: workdir, sandbox: "workspace-write", approvalPolicy: "on-request", approvalsReviewer: "user" };
       const projectId = resumeNativeId ? undefined : await this.#projectId(rpc, workdir);
+      const resume = () => rpc.request("thread/resume", { ...policy, threadId: resumeNativeId, excludeTurns: true });
       const opened = thread.parse(resumeNativeId
-        ? await rpc.request("thread/resume", { ...policy, threadId: resumeNativeId, excludeTurns: true })
+        ? await resume().catch(async (error: unknown) => {
+          if (!options?.restoreArchived || !(error instanceof RpcError) || error.code !== -32600
+            || !error.message.startsWith(`thread/resume: session ${resumeNativeId} is archived.`)) throw error;
+          const restored = await rpc.request("thread/unarchive", { threadId: resumeNativeId }).catch((failure: unknown) => {
+            if (failure instanceof RpcError && failure.code === -32600
+              && failure.message.includes(`no archived rollout found for thread id ${resumeNativeId}`)) return null;
+            throw failure;
+          });
+          if (restored && thread.parse(restored).thread.id !== resumeNativeId) throw new Error("Codex restored a different thread than requested.");
+          return resume();
+        })
         : await rpc.request("thread/start", { ...policy, projectId, ephemeral: false }));
       if (resumeNativeId && opened.thread.id !== resumeNativeId) {
         throw new Error("Codex resumed a different thread than requested.");

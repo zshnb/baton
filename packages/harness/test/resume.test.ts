@@ -36,24 +36,50 @@ test("Codex creates new Baton threads in the existing project with the same dire
   finally { await session.close(); }
 });
 
-test("Codex reopens the requested native thread with Baton approval policy", async () => {
-  const driver = new CodexDriver([process.execPath, "-e", `
-    const assert = require("node:assert/strict");
-    require("node:readline").createInterface({ input: process.stdin }).on("line", (line) => {
-      const { id, method, params } = JSON.parse(line);
-      if (method === "initialize") console.log(JSON.stringify({ id, result: {} }));
-      if (method === "initialized") return;
-      if (method !== "initialize") {
+test("Codex resumes the same native thread with the chosen permission mode", async () => {
+  for (const mode of ["auto", "full-access"] as const) {
+    const driver = new CodexDriver([process.execPath, "-e", `
+      const assert = require("node:assert/strict");
+      const full = ${mode === "full-access"};
+      require("node:readline").createInterface({ input: process.stdin }).on("line", (line) => {
+        const { id, method, params } = JSON.parse(line);
+        if (method === "initialized") return;
+        if (method === "initialize") return console.log(JSON.stringify({ id, result: {} }));
         assert.equal(method, "thread/resume");
         assert.equal(params.threadId, "native-codex-thread");
         assert.equal(params.excludeTurns, true);
-        assert.equal(params.approvalsReviewer, "user");
+        assert.equal(params.sandbox, full ? "danger-full-access" : "workspace-write");
+        assert.equal(params.approvalPolicy, full ? "never" : "on-request");
+        assert.equal(params.approvalsReviewer, full ? undefined : "user");
         console.log(JSON.stringify({ id, result: { thread: { id: params.threadId } } }));
+      });
+    `]);
+    const session = await driver.openSession(process.cwd(), "native-codex-thread", mode);
+    try { assert.equal(session.nativeSessionId, "native-codex-thread"); }
+    finally { await session.close(); }
+  }
+});
+
+test("Codex restores an archived thread only on explicit retry", async () => {
+  const driver = new CodexDriver([process.execPath, "-e", `
+    const assert = require("node:assert/strict");
+    let archived = true;
+    require("node:readline").createInterface({ input: process.stdin }).on("line", (line) => {
+      const { id, method, params } = JSON.parse(line);
+      if (method === "initialized") return;
+      if (method === "initialize") return console.log(JSON.stringify({ id, result: {} }));
+      assert.equal(params.threadId, "original");
+      if (method === "thread/resume" && archived) {
+        return console.log(JSON.stringify({ id, error: { code: -32600, message: "session original is archived. Restore it first." } }));
       }
+      assert.equal(method, archived ? "thread/unarchive" : "thread/resume");
+      archived = false;
+      console.log(JSON.stringify({ id, result: { thread: { id: "original" } } }));
     });
   `]);
-  const session = await driver.openSession(process.cwd(), "native-codex-thread");
-  try { assert.equal(session.nativeSessionId, "native-codex-thread"); }
+  await assert.rejects(driver.openSession(process.cwd(), "original"), /is archived/);
+  const session = await driver.openSession(process.cwd(), "original", "auto", { restoreArchived: true });
+  try { assert.equal(session.nativeSessionId, "original"); }
   finally { await session.close(); }
 });
 
@@ -97,5 +123,57 @@ test("Antigravity resumes through ACP and uses load only when needed", async () 
       try { assert.equal(session.nativeSessionId, "native-agy-session"); }
       finally { await session.close(); }
     }
+  }
+});
+
+test("Antigravity keeps long approvals manual in Auto and opens Full Access with native flags", { timeout: 5_000 }, async () => {
+  const rawInput = { Path: "style.css", Content: "x".repeat(9_000) };
+  for (const mode of ["auto", "full-access"] as const) {
+    const driver = new AntigravityDriver([process.execPath, "-e", `
+      const assert = require("node:assert/strict");
+      const full = ${mode === "full-access"};
+      assert.equal(process.argv.includes("--sandbox"), !full);
+      assert.equal(process.argv.includes("--dangerously-skip-permissions"), full);
+      const send = (frame) => console.log(JSON.stringify({ jsonrpc: "2.0", ...frame }));
+      let turnId;
+      let currentModeId = full ? "auto" : "default";
+      require("node:readline").createInterface({ input: process.stdin }).on("line", (line) => {
+        const { id, method, params, result } = JSON.parse(line);
+        if (method === "initialize") send({ id, result: { protocolVersion: 1 } });
+        if (method === "session/new") send({ id, result: { sessionId: "test", modes: {
+          currentModeId, availableModes: [{ id: "default" }, { id: "auto" }],
+        } } });
+        if (method === "session/set_mode") {
+          currentModeId = params.modeId;
+          send({ id, result: {} });
+        }
+        if (method === "session/prompt") {
+          assert.equal(currentModeId, full ? "default" : "auto");
+          if (full) return send({ id, result: { stopReason: "end_turn" } });
+          turnId = id;
+          for (const offered of [true, false]) send({ id: offered ? 100 : 101, method: "session/request_permission", params: {
+            sessionId: "test", toolCall: { toolCallId: String(offered), rawInput: ${JSON.stringify(rawInput)} },
+            options: [{ kind: "reject_once", name: "Deny", optionId: "deny" },
+              ...(offered ? [{ kind: "allow_once", name: "Allow once", optionId: "once" }] : [])],
+          } });
+        }
+        if (id === 100 || id === 101) {
+          assert.equal(result.outcome.optionId, id === 100 ? "once" : "deny");
+          if (id === 101) send({ id: turnId, result: { stopReason: "end_turn" } });
+        }
+      });
+    `, "--", "--sandbox"]);
+    const session = await driver.openSession(process.cwd(), undefined, mode);
+    const approvals: boolean[] = [];
+    try {
+      for await (const event of session.startTurn({ prompt: "Update styling" })) {
+        if (event.kind !== "approval") continue;
+        assert.deepEqual(JSON.parse(event.detail!), rawInput);
+        approvals.push(event.canAllow);
+        if (!event.canAllow) assert.throws(() => session.respondApproval(event.requestId, "allow"), /unavailable/);
+        session.respondApproval(event.requestId, event.canAllow ? "allow" : "deny");
+      }
+      assert.deepEqual(approvals, mode === "auto" ? [true, false] : []);
+    } finally { await session.close(); }
   }
 });

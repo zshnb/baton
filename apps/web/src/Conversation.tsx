@@ -33,7 +33,12 @@ function RequestCard({ request, respond }: {
       <div className="request-title">{request.kind === "approval" ? <ShieldAlert size={16} /> : <CircleHelp size={16} />}
         {request.kind === "approval" ? request.title : "Input requested"}</div>
       {request.kind === "approval" ? <>
-        {request.detail && <pre>{request.detail}</pre>}
+        {request.detail && (request.detail.length > 8_000
+          ? <details className="approval-detail">
+            <summary>View full tool input</summary>
+            <pre tabIndex={0} aria-label="Full tool input">{request.detail}</pre>
+          </details>
+          : <pre>{request.detail}</pre>)}
         <div className="request-actions">
           <button className="button" disabled={busy} onClick={() => void send({ decision: "deny" })}>Deny</button>
           {request.canAllow && <button className="button primary" disabled={busy} onClick={() => void send({ decision: "allow" })}>Allow once</button>}
@@ -66,7 +71,7 @@ function RequestCard({ request, respond }: {
 const activityIcon = { tool: Wrench, command: Terminal, file_change: FileCode2, plan: ListChecks };
 const clock = new Intl.DateTimeFormat(undefined, { hour: "numeric", minute: "2-digit" });
 
-export function Conversation({ turns, selectedDiff, preview, interactions, respond, showDiff, opening }: {
+export function Conversation({ turns, selectedDiff, preview, interactions, respond, showDiff, opening, retryCodex }: {
   turns: Turn[];
   selectedDiff: string | null;
   preview: boolean;
@@ -74,9 +79,15 @@ export function Conversation({ turns, selectedDiff, preview, interactions, respo
   respond: (turnId: string, requestId: string, payload: ResponsePayload) => Promise<void>;
   showDiff: (turnId: string) => void;
   opening: boolean;
+  retryCodex?: (turn: Turn, nativeSessionId: string) => void;
 }) {
   const scroll = useRef<HTMLDivElement>(null);
   const stick = useRef(true);
+  const latestLocalTurn = turns.findLast(({ external }) => !external);
+  const retryId = latestLocalTurn?.provider === "codex" && latestLocalTurn.status === "failed"
+    ? /^thread\/resume: (?:thread|session) ([0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}) (?:already has an active writer|is archived|is still unavailable for retry)\b/i
+      .exec(latestLocalTurn.error ?? "")?.[1]
+    : undefined;
   useEffect(() => {
     if (!preview && scroll.current && stick.current) scroll.current.scrollTop = scroll.current.scrollHeight;
   }, [turns, interactions, preview]);
@@ -135,7 +146,13 @@ export function Conversation({ turns, selectedDiff, preview, interactions, respo
                   <RequestCard key={request.requestId} request={request} respond={(payload) => respond(turn.id, request.requestId, payload)} />
                 ))}
                 {turn.status === "running" && <div className="turn-state" role="status"><LoaderCircle size={14} className="spin" /> Working…</div>}
-                {turn.status !== "running" && turn.error && <div className="turn-error">{turn.error}</div>}
+                {turn === latestLocalTurn && retryId ? <div className="request-card">
+                  <div className="request-title">Codex couldn't resume this conversation</div>
+                  <p className="handoff-note">Finish any running turn in Codex Desktop and archive that chat. Baton can restore it and retry your message.</p>
+                  <div className="request-actions">
+                    <button className="button" type="button" disabled={!retryCodex} onClick={() => retryCodex?.(turn, retryId)}>Restore and retry in Baton</button>
+                  </div>
+                </div> : turn.status !== "running" && turn.error && <div className="turn-error">{turn.error}</div>}
                 {turn.status === "completed" && turn.completedAt && !turn.error && !turn.external && (
                   <div className="turn-state"><Check size={14} /> Completed in {Math.max(1, Math.round((turn.completedAt - turn.createdAt) / 1_000))}s</div>
                 )}
