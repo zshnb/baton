@@ -56,6 +56,7 @@ export class Store {
       );
       CREATE INDEX IF NOT EXISTS turns_thread ON turns(threadId, createdAt);
       CREATE TABLE IF NOT EXISTS provider_settings (provider TEXT PRIMARY KEY, settings TEXT NOT NULL);
+      CREATE TABLE IF NOT EXISTS appearance (id INTEGER PRIMARY KEY CHECK (id = 1), theme TEXT NOT NULL CHECK (theme IN ('light', 'dark')));
       CREATE TABLE IF NOT EXISTS harness_sessions (
         threadId TEXT NOT NULL REFERENCES threads(id), provider TEXT NOT NULL, profile TEXT NOT NULL,
         nativeSessionId TEXT NOT NULL, throughTurnId TEXT REFERENCES turns(id),
@@ -67,6 +68,16 @@ export class Store {
       );
       CREATE INDEX IF NOT EXISTS native_turn_origins_session ON native_turn_origins(sessionId);
     `);
+  }
+
+  theme(): "light" | "dark" | null {
+    const theme = this.#db.prepare("SELECT theme FROM appearance WHERE id = 1").get()?.theme;
+    return theme === "light" || theme === "dark" ? theme : null;
+  }
+
+  saveTheme(theme: "system" | "light" | "dark"): void {
+    if (theme === "system") this.#db.exec("DELETE FROM appearance WHERE id = 1");
+    else this.#db.prepare("INSERT OR REPLACE INTO appearance VALUES (1, ?)").run(theme);
   }
 
   providerSettings(provider: Provider): Partial<ProviderSettings> {

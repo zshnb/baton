@@ -12,7 +12,7 @@ export function Stat({ additions, deletions }: { additions: number; deletions: n
   return <span className="stat"><span className="added">+{additions}</span><span className="deleted">−{deletions}</span></span>;
 }
 
-export function Diff({ changes, close }: { changes: Change[]; close: () => void }) {
+export function Diff({ changes, close, overlay }: { changes: Change[]; close: () => void; overlay: boolean }) {
   const [path, setPath] = useState(changes[0]?.path);
   const [changedOnly, setChangedOnly] = useState(false);
   const [copy, setCopy] = useState("Copy patch");
@@ -22,7 +22,7 @@ export function Diff({ changes, close }: { changes: Change[]; close: () => void 
   let newLine = 0;
   return (
     <aside className="diff-panel" aria-label="Git changes">
-      <header className="diff-header">
+      <header className="diff-header" data-tauri-drag-region={overlay ? "deep" : undefined}>
         <div className="diff-title"><GitCompareArrows size={17} /><h2>Changes</h2><span className="count">{changes.length}</span></div>
         <button className="icon-button" onClick={close} title="Close changes" aria-label="Close changes"><PanelRightClose size={17} /></button>
       </header>
@@ -43,7 +43,7 @@ export function Diff({ changes, close }: { changes: Change[]; close: () => void 
           })}
         </div>
         {!!chosen.patch && <div className="diff-toolbar">
-          {hasHunks && <div className="segments" aria-label="Lines to show">
+          {hasHunks && <div className="segments" role="group" aria-label="Lines to show">
             <button aria-pressed={!changedOnly} onClick={() => setChangedOnly(false)}>Unified</button>
             <button aria-pressed={changedOnly} onClick={() => setChangedOnly(true)}>Changed only</button>
           </div>}

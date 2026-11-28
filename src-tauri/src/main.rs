@@ -19,6 +19,7 @@ use tauri::{
 struct Endpoint {
     port: u16,
     secret: String,
+    theme: Option<tauri::Theme>,
 }
 
 struct Service(Mutex<Child>);
@@ -105,19 +106,27 @@ fn setup(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
     let prefix = format!("/{}/", endpoint.secret);
     let page = format!("http://127.0.0.1:{}{}", endpoint.port, prefix).parse()?;
     let port = endpoint.port;
-    app.add_capability(
-        CapabilityBuilder::new("project-folder")
-            .local(false)
-            .remote(format!("http://127.0.0.1:{port}/*"))
-            .webview("main")
-            .permission("dialog:allow-open"),
-    )?;
+    let capability = CapabilityBuilder::new("desktop-workspace")
+        .local(false)
+        .remote(format!("http://127.0.0.1:{port}/*"))
+        .webview("main")
+        .permission("dialog:allow-open")
+        .permission("core:window:allow-set-theme");
+    #[cfg(target_os = "macos")]
+    let capability = capability
+        .permission("core:window:allow-start-dragging")
+        .permission("core:window:allow-internal-toggle-maximize");
+    app.add_capability(capability)?;
 
-    WebviewWindowBuilder::new(app, "main", WebviewUrl::External(page))
+    let window = WebviewWindowBuilder::new(app, "main", WebviewUrl::External(page))
         .title("Baton")
+        .theme(endpoint.theme)
         .inner_size(1380.0, 880.0)
         .min_inner_size(760.0, 530.0)
-        .center()
+        .center();
+    #[cfg(target_os = "macos")]
+    let window = window.title_bar_style(tauri::TitleBarStyle::Overlay).hidden_title(true);
+    window
         .on_navigation(move |url| {
             url.scheme() == "http"
                 && url.host_str() == Some("127.0.0.1")

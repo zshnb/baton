@@ -1,10 +1,15 @@
 import { useEffect, useRef, useState } from "react";
 import Markdown from "react-markdown";
-import { Check, ChevronRight, CircleHelp, FileCode2, GitCompareArrows, ListChecks, LoaderCircle, ShieldAlert, Sparkles, Terminal, Wrench } from "lucide-react";
+import type { Components } from "react-markdown";
+import { Check, ChevronRight, CircleHelp, Copy, FileCode2, GitCompareArrows, ListChecks, LoaderCircle, ShieldAlert, Sparkles, Terminal, Wrench } from "lucide-react";
 import type { Interaction, Provider, Turn } from "./types.ts";
 import { Stat, totals } from "./Diff.tsx";
 
 export const providerName: Record<Provider, string> = { codex: "Codex", antigravity: "Antigravity" };
+
+export function BatonMark() {
+  return <span className="brand-mark" aria-hidden="true"><i></i><i></i></span>;
+}
 
 export function ProviderMark({ provider, small = false }: { provider: Provider; small?: boolean }) {
   return <span aria-hidden="true" className={`provider-mark ${provider} ${small ? "small" : ""}`}>
@@ -71,6 +76,42 @@ function RequestCard({ request, respond }: {
 const activityIcon = { tool: Wrench, command: Terminal, file_change: FileCode2, plan: ListChecks };
 const clock = new Intl.DateTimeFormat(undefined, { hour: "numeric", minute: "2-digit" });
 
+function CopyButton({ text, label, showLabel = false }: { text: string; label: string; showLabel?: boolean }) {
+  const [result, setResult] = useState("");
+  useEffect(() => { setResult(""); }, [text]);
+  useEffect(() => {
+    if (!result) return;
+    const timer = setTimeout(() => setResult(""), 2000);
+    return () => clearTimeout(timer);
+  }, [result]);
+  return <>
+    <button type="button" className={showLabel ? "copy-code" : "icon-button"} aria-label={label} title={result || label}
+      onClick={async () => {
+        try { await navigator.clipboard.writeText(text); setResult("Copied"); }
+        catch { setResult("Could not copy"); }
+      }}>
+      {result === "Copied" ? <Check size={14} /> : <Copy size={14} />}
+      {showLabel && (result || "Copy")}
+    </button>
+    <span className="sr-only" role="status">{result}</span>
+  </>;
+}
+
+const markdownComponents: Components = {
+  a: ({ children, href }) => <a href={href} target="_blank" rel="noreferrer">{children}</a>,
+  img: ({ alt }) => <span>{alt || "Image"}</span>,
+  pre: ({ children, node }) => {
+    const code = node?.children[0];
+    if (code?.type !== "element" || code.tagName !== "code") return <pre>{children}</pre>;
+    const language = String(code.properties.className ?? "").match(/language-([^\s,]+)/)?.[1] ?? "Code";
+    const source = code.children.map((child) => child.type === "text" ? child.value : "").join("");
+    return <div className="code-card">
+      <div className="code-heading"><span>{language}</span><CopyButton text={source} label="Copy code" showLabel /></div>
+      <pre tabIndex={0} aria-label={`${language} code`}>{children}</pre>
+    </div>;
+  },
+};
+
 export function Conversation({ turns, selectedDiff, preview, interactions, respond, showDiff, opening, retryCodex }: {
   turns: Turn[];
   selectedDiff: string | null;
@@ -91,8 +132,6 @@ export function Conversation({ turns, selectedDiff, preview, interactions, respo
   useEffect(() => {
     if (!preview && scroll.current && stick.current) scroll.current.scrollTop = scroll.current.scrollHeight;
   }, [turns, interactions, preview]);
-  const time = turns[0]?.createdAt;
-  const date = time && new Intl.DateTimeFormat(undefined, { month: "short", day: "numeric" }).format(time);
 
   return (
     <div className="conversation" ref={scroll} onScroll={() => {
@@ -100,37 +139,32 @@ export function Conversation({ turns, selectedDiff, preview, interactions, respo
     }}>
       {!turns.length ? (
         <div className="empty-thread">
-          {opening ? <LoaderCircle className="spin" size={30} /> : <div className="empty-icon"><Terminal size={27} /></div>}
-          <h1>{opening ? "Opening thread…" : "Start a thread"}</h1>
-          {!opening && <p>Ask a question about the repository or describe a change to make.</p>}
+          {opening ? <LoaderCircle className="spin" size={24} /> : <BatonMark />}
+          <h2>{opening ? "Opening thread…" : "What are we working on?"}</h2>
+          {!opening && <p className="route-hints">Route a message with <code>@codex</code> or <code>@agy</code></p>}
         </div>
       ) : <div className="timeline">
-        {date && <div className="date-rule"><span></span><time dateTime={new Date(time!).toISOString()}>
-          {new Date(time!).toDateString() === new Date().toDateString() ? "Today" : date}
-        </time><span></span></div>}
         {turns.map((turn) => (
           <article className="turn" key={turn.id} aria-label={`${providerName[turn.provider]} turn`}>
             <div className="message-user">
-              <div className="user-meta"><b>You</b><time dateTime={new Date(turn.createdAt).toISOString()}>{clock.format(turn.createdAt)}</time></div>
               <div className="bubble">{turn.prompt}</div>
+              <div className="user-meta"><time dateTime={new Date(turn.createdAt).toISOString()}>{clock.format(turn.createdAt)}</time>
+                <CopyButton text={turn.prompt} label="Copy message" /></div>
             </div>
             <div className="message-assistant">
-              <ProviderMark provider={turn.provider} />
               <div className="assistant-content">
                 <div className="assistant-header">
-                  <div className="identity"><strong>{providerName[turn.provider]}</strong><span>{turn.modelLabel}</span></div>
+                  <div className="identity"><ProviderMark provider={turn.provider} /><strong>{providerName[turn.provider]}</strong>
+                    <span className="identity-model">{turn.modelLabel}</span>
+                    {turn.external && <span className="synced" title="Synced from native client">Synced from native client</span>}</div>
                   {!!turn.changes.length && <button className="inline-diff" onClick={() => showDiff(turn.id)}
                     aria-label={`View changes from ${providerName[turn.provider]}`} aria-pressed={selectedDiff === turn.id}>
                     <GitCompareArrows size={14} /><Stat {...totals(turn.changes)} />
                   </button>}
                 </div>
-                {turn.answer && <div className="markdown"><Markdown skipHtml components={{
-                  a: ({ children, href }) => <a href={href} target="_blank" rel="noreferrer">{children}</a>,
-                  img: ({ alt }) => <span>{alt || "Image"}</span>,
-                }}>{turn.answer}</Markdown></div>}
                 {turn.activities.length > 0 && (
                   <details className="activity activity-group">
-                    <summary><Wrench size={14} /><span>Tool activity ({turn.activities.length})</span><ChevronRight className="activity-arrow" size={14} /></summary>
+                    <summary><Wrench size={14} /><span>Worked on {turn.activities.length} {turn.activities.length === 1 ? "step" : "steps"}</span><ChevronRight className="activity-arrow" size={14} /></summary>
                     <div className="activities">{turn.activities.map((activity, index) => {
                       const Icon = activityIcon[activity.kind];
                       return activity.detail ? (
@@ -142,10 +176,11 @@ export function Conversation({ turns, selectedDiff, preview, interactions, respo
                     })}</div>
                   </details>
                 )}
+                {turn.answer && <div className="markdown"><Markdown skipHtml components={markdownComponents}>{turn.answer}</Markdown></div>}
                 {interactions?.turnId === turn.id && interactions.requests.map((request) => (
                   <RequestCard key={request.requestId} request={request} respond={(payload) => respond(turn.id, request.requestId, payload)} />
                 ))}
-                {turn.status === "running" && <div className="turn-state" role="status"><LoaderCircle size={14} className="spin" /> Working…</div>}
+                {turn.status === "running" && <div className="turn-state" role="status"><span className="working-dot" /> Working…</div>}
                 {turn === latestLocalTurn && retryId ? <div className="request-card">
                   <div className="request-title">Codex couldn't resume this conversation</div>
                   <p className="handoff-note">Finish any running turn in Codex Desktop and archive that chat. Baton can restore it and retry your message.</p>
@@ -153,9 +188,14 @@ export function Conversation({ turns, selectedDiff, preview, interactions, respo
                     <button className="button" type="button" disabled={!retryCodex} onClick={() => retryCodex?.(turn, retryId)}>Restore and retry in Baton</button>
                   </div>
                 </div> : turn.status !== "running" && turn.error && <div className="turn-error">{turn.error}</div>}
-                {turn.status === "completed" && turn.completedAt && !turn.error && !turn.external && (
-                  <div className="turn-state"><Check size={14} /> Completed in {Math.max(1, Math.round((turn.completedAt - turn.createdAt) / 1_000))}s</div>
-                )}
+                {turn.status === "completed" && <div className="turn-actions">
+                  {turn.answer && <CopyButton text={turn.answer} label="Copy reply" />}
+                  {!!turn.changes.length && <button type="button" className="icon-button" onClick={() => showDiff(turn.id)}
+                    aria-label="Toggle changes for this turn" title="View changes" aria-pressed={selectedDiff === turn.id}><GitCompareArrows size={15} /></button>}
+                  {turn.completedAt && !turn.error && !turn.external && <span title="Turn duration">
+                    {Math.max(1, Math.round((turn.completedAt - turn.createdAt) / 1_000))}s
+                  </span>}
+                </div>}
               </div>
             </div>
           </article>

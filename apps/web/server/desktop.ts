@@ -16,7 +16,7 @@ process.env.PATH = [...new Set([
 
 const secret = randomBytes(24).toString("hex");
 const prefix = `/${secret}/`;
-const api = createApi();
+const api = createApi({ desktop: true });
 const mime: Record<string, string> = {
   html: "text/html; charset=utf-8", js: "text/javascript; charset=utf-8",
   css: "text/css; charset=utf-8", woff2: "font/woff2", png: "image/png", svg: "image/svg+xml",
@@ -53,7 +53,11 @@ const server = createServer((request, response) => {
       return;
     }
     void readFile(join(web, route.file)).then(
-      (file) => {
+      (content) => {
+        const file = route.type === "html" ? Buffer.from(content.toString("utf8").replace(
+          '<meta name="color-scheme" content="light dark" />',
+          `<meta name="color-scheme" content="${api.theme() ?? "light dark"}" data-desktop />`,
+        )) : content;
         response.writeHead(200, { "Content-Type": mime[route.type], "Content-Length": file.length });
         response.end(request.method === "HEAD" ? undefined : file);
       },
@@ -77,5 +81,5 @@ process.once("SIGINT", shutdown);
 server.listen(0, "127.0.0.1", () => {
   const address = server.address();
   if (!address || typeof address === "string") throw new Error("The desktop service did not bind to localhost.");
-  process.stdout.write(JSON.stringify({ port: address.port, secret }) + "\n");
+  process.stdout.write(JSON.stringify({ port: address.port, secret, theme: api.theme() }) + "\n");
 });

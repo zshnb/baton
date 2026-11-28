@@ -1,17 +1,17 @@
-import { useEffect, useRef, useState } from "react";
-import { ArrowUpRight, Check, Copy, History, X } from "lucide-react";
+import { useEffect, useState } from "react";
+import { ArrowUpRight, Check, Copy, X } from "lucide-react";
 import { api } from "./client.ts";
 import { ProviderMark, providerName } from "./Conversation.tsx";
+import { useModal } from "./dialog.ts";
 import type { NativeSessionLink } from "./types.ts";
 
 export function NativeSessions({ threadId, close }: { threadId: string; close: () => void }) {
-  const dialog = useRef<HTMLDialogElement>(null);
+  const dialog = useModal(close);
   const [links, setLinks] = useState<NativeSessionLink[]>();
   const [copied, setCopied] = useState("");
   const [error, setError] = useState("");
 
   useEffect(() => {
-    dialog.current?.showModal();
     let cancelled = false;
     void api<NativeSessionLink[]>(`/threads/${threadId}/native-sessions`, {}).then((result) => {
       if (!cancelled) setLinks(result);
@@ -21,11 +21,11 @@ export function NativeSessions({ threadId, close }: { threadId: string; close: (
     return () => { cancelled = true; };
   }, [threadId]);
 
-  return <dialog className="open-dialog native-dialog" ref={dialog} aria-labelledby="native-title" onClose={close}>
-    <div className="dialog-header"><div className="dialog-icon"><History size={21} /></div>
-      <button type="button" className="icon-button" aria-label="Close native sessions" onClick={close}><X size={18} /></button>
+  return <dialog className="open-dialog native-dialog" aria-labelledby="native-title" {...dialog}>
+    <div className="dialog-header">
+      <h2 id="native-title">Native sessions</h2>
+      <button type="button" className="icon-button" aria-label="Close native sessions" onClick={() => dialog.ref.current?.close()}><X size={18} /></button>
     </div>
-    <h2 id="native-title">Native sessions</h2>
     {links?.length ? <>
       <p>Continue in the native client and finish there before returning to Baton.</p>
       {links.map((link) => <section className="native-session" key={link.provider}>

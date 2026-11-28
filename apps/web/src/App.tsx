@@ -2,11 +2,12 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import type { PermissionMode } from "@baton/harness";
 import { isTauri } from "@tauri-apps/api/core";
 import { open as pickFolder } from "@tauri-apps/plugin-dialog";
-import { ChevronDown, ChevronRight, FolderGit2, FolderOpen, GitBranch, GitCompareArrows, History, LoaderCircle, MessageSquare, PanelLeftClose, PanelLeftOpen, Plus, Settings2, Trash2, X } from "lucide-react";
+import { ChevronDown, ChevronRight, FolderGit2, FolderOpen, GitBranch, GitCompareArrows, History, LoaderCircle, PanelLeftClose, PanelLeftOpen, Plus, Settings2, Trash2, X } from "lucide-react";
 import { api, streamTurn } from "./client.ts";
 import { Composer, selectedModel, type ModelSelection } from "./Composer.tsx";
-import { Conversation } from "./Conversation.tsx";
-import { Diff } from "./Diff.tsx";
+import { BatonMark, Conversation } from "./Conversation.tsx";
+import { Diff, Stat, totals } from "./Diff.tsx";
+import { useModal } from "./dialog.ts";
 import { NativeSessions } from "./NativeSessions.tsx";
 import { Settings } from "./Settings.tsx";
 import { exampleModels, exampleProject, exampleThreads, exampleTurns } from "./example.ts";
@@ -17,15 +18,16 @@ const lastThread = "baton.lastThread";
 const lastProject = "baton.lastProject";
 const noTurns: Turn[] = [];
 const message = (error: unknown) => error instanceof Error ? error.message : String(error);
+const mac = /Mac/.test(navigator.platform);
+const modifier = mac ? "⌘" : "Ctrl+";
 
 function OpenProject({ close, onOpen }: { close: () => void; onOpen: (folder?: string) => Promise<void> }) {
-  const dialog = useRef<HTMLDialogElement>(null);
   const desktop = isTauri();
   const [folder, setFolder] = useState("");
   const [pending, setPending] = useState<"open" | "pick">();
+  const dialog = useModal(close, !!pending);
   const [error, setError] = useState("");
   const path = desktop ? folder : folder.trim();
-  useEffect(() => { dialog.current?.showModal(); }, []);
   async function open(path?: string) {
     setPending("open");
     setError("");
@@ -44,12 +46,11 @@ function OpenProject({ close, onOpen }: { close: () => void; onOpen: (folder?: s
     finally { setPending(undefined); }
   }
 
-  return <dialog ref={dialog} className="open-dialog" aria-labelledby="open-title" onClose={close}
-    onCancel={(event) => { if (pending) event.preventDefault(); }}>
-    <div className="dialog-header"><div className="dialog-icon"><FolderOpen size={21} /></div>
-      <button type="button" className="icon-button" aria-label="Close dialog" onClick={close} disabled={!!pending}><X size={18} /></button>
+  return <dialog className="open-dialog" aria-labelledby="open-title" {...dialog}>
+    <div className="dialog-header">
+      <h2 id="open-title">Open a project</h2>
+      <button type="button" className="icon-button" aria-label="Close dialog" onClick={() => dialog.ref.current?.close()} disabled={!!pending}><X size={18} /></button>
     </div>
-    <h2 id="open-title">Open a project</h2>
     <p>{desktop ? "Choose a local Git repository." : "Enter the path to a local Git repository."}</p>
     <form onSubmit={(event) => { event.preventDefault(); if (path && !pending) void open(path); }}>
       {desktop ? <>
@@ -73,14 +74,15 @@ function OpenProject({ close, onOpen }: { close: () => void; onOpen: (folder?: s
   </dialog>;
 }
 
-function Sidebar({ workspace, current, collapsed, toggle, pick, open, newThread, sending, deleting, deleteThread, openSettings }: {
+function Sidebar({ workspace, current, collapsed, overlay, toggle, pick, open, newThread, sending, deleting, deleteThread, openSettings }: {
   workspace: Workspace;
   current: Thread;
   collapsed: boolean;
+  overlay: boolean;
   toggle: () => void;
   pick: (thread: Thread) => void;
   open: () => void;
-  newThread: () => void;
+  newThread: (projectId?: string) => void;
   sending: string | null;
   deleting: string | null;
   deleteThread: (thread: Thread) => void;
@@ -90,36 +92,40 @@ function Sidebar({ workspace, current, collapsed, toggle, pick, open, newThread,
   useEffect(() => {
     setClosedGroups((groups) => groups.includes(current.projectId) ? groups.filter((id) => id !== current.projectId) : groups);
   }, [current.id, current.projectId]);
-  return <nav className="sidebar" aria-label="Projects and threads">
-    <div className="brand-row">
-      <div className="brand"><div className="brand-mark" aria-hidden="true"><i></i><i></i></div><strong>Baton</strong></div>
-      <button className="icon-button sidebar-toggle" aria-label={collapsed ? "Expand sidebar" : "Collapse sidebar"}
-        title={collapsed ? "Expand sidebar" : "Collapse sidebar"} onClick={toggle}>
-        {collapsed ? <PanelLeftOpen size={17} /> : <PanelLeftClose size={17} />}
-      </button>
+  return <nav className="sidebar" aria-label="Projects and threads" inert={collapsed}>
+    <div className="brand-row" data-tauri-drag-region={overlay ? "deep" : undefined}>
+      {!overlay && <div className="brand"><BatonMark /><strong>Baton</strong></div>}
+      <button className="icon-button sidebar-toggle" aria-label="Collapse sidebar"
+        title="Collapse sidebar" onClick={toggle}><PanelLeftClose size={17} /></button>
+      <button className="icon-button" aria-label="New thread"
+        title="New thread" onClick={() => newThread()}><Plus size={18} /></button>
     </div>
     <div className="sidebar-start">
-      <button className="new-thread" onClick={newThread} title="New thread"><Plus size={18} /><span>New thread</span></button>
+      <button className="sidebar-action" onClick={() => newThread()}><Plus size={17} /><span>New thread</span><kbd>{modifier}N</kbd></button>
+      <button className="sidebar-action" onClick={open}><FolderOpen size={17} /><span>Open project</span><kbd>{modifier}O</kbd></button>
     </div>
     <div className="project-list">
-      <div className="sidebar-heading"><span>Projects</span>
-        <button className="icon-button" onClick={open} title="Add project" aria-label="Add project"><Plus size={16} /></button>
-      </div>
+      <div className="sidebar-heading">Projects</div>
       {[...workspace.projects, exampleProject].map((project) => {
         const threads = (project.id === "preview" ? exampleThreads : workspace.threads).filter((thread) => thread.projectId === project.id);
         const expanded = !closedGroups.includes(project.id);
         return <div className="project" key={project.id}>
-          <button className="project-heading" type="button" aria-expanded={expanded} title={project.path || "Example project"} onClick={() =>
-            setClosedGroups(expanded ? [...closedGroups, project.id] : closedGroups.filter((id) => id !== project.id))}>
-            {expanded ? <ChevronDown size={14} /> : <ChevronRight size={14} />}
-            <FolderGit2 size={16} /><strong>{project.name}</strong>
-            {project.id === "preview" && <span className="preview-label">Sample</span>}
-          </button>
+          <div className="project-row">
+            <button className="project-heading" type="button" aria-expanded={expanded} title={project.path || "Example project"} onClick={() =>
+              setClosedGroups(expanded ? [...closedGroups, project.id] : closedGroups.filter((id) => id !== project.id))}>
+              {expanded ? <ChevronDown size={13} /> : <ChevronRight size={13} />}
+              <FolderGit2 size={15} /><strong>{project.name}</strong>
+              {project.id === "preview" && <span className="preview-label">Sample</span>}
+            </button>
+            {project.id !== "preview" && <button type="button" className="icon-button project-new"
+              aria-label={`New thread in ${project.name}`} title="New thread in this project"
+              onClick={() => newThread(project.id)}><Plus size={15} /></button>}
+          </div>
           {expanded && <div className="thread-list">
             {threads.map((thread) => <div className="thread-row" key={thread.id}>
               <button type="button" className="thread-button" onClick={() => pick(thread)}
                 aria-current={current.id === thread.id ? "page" : undefined} title={thread.title}>
-                {sending === thread.id ? <LoaderCircle className="spin" size={15} /> : <MessageSquare size={15} />}
+                {sending === thread.id && <LoaderCircle className="spin" size={14} />}
                 <span>{thread.title}</span>
               </button>
               {project.id !== "preview" && <button type="button" className="icon-button thread-delete"
@@ -133,9 +139,9 @@ function Sidebar({ workspace, current, collapsed, toggle, pick, open, newThread,
       })}
     </div>
     <div className="sidebar-footer">
-      <button className="open-project-button" onClick={open} title="Open project"><FolderOpen size={17} /><span>Open project</span></button>
-      <button className="open-project-button" onClick={openSettings} title="Settings"><Settings2 size={17} /><span>Settings</span></button>
-      <div className="local-state"><span className="local-dot"></span> Local workspace</div>
+      <button className="sidebar-action local-state" onClick={openSettings} title="Settings" aria-label="Open settings">
+        <span className="local-dot" aria-hidden="true"></span><span>Local workspace</span><Settings2 size={16} />
+      </button>
     </div>
   </nav>;
 }
@@ -149,8 +155,8 @@ export function App() {
   const [permissionMode, setPermissionMode] = useState<PermissionMode>("auto");
   const [catalog, setCatalog] = useState<{ id: string; value: Catalog }>();
   const [modelRevision, setModelRevision] = useState(0);
-  const [collapsed, setCollapsed] = useState(() => window.innerWidth < 660);
-  const [drawer, setDrawer] = useState<string | null>(() => window.innerWidth >= 1100 ? "latest" : null);
+  const [collapsed, setCollapsed] = useState(() => window.innerWidth < 720);
+  const [drawer, setDrawer] = useState<string | null>(null);
   const [dialog, setDialog] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [nativeThread, setNativeThread] = useState<string | null>(null);
@@ -169,6 +175,7 @@ export function App() {
   const turns = preview ? exampleTurns[current.id] : records[current.id] ?? noTurns;
   const latest = turns.findLast((turn) => turn.changes.length) ?? turns.at(-1);
   const viewed = drawer === "latest" ? latest : turns.find(({ id }) => id === drawer);
+  const overlay = mac && isTauri();
   const refreshModels = useCallback(() => {
     setCatalog(undefined);
     setModelRevision((value) => value + 1);
@@ -268,7 +275,7 @@ export function App() {
     setError("");
     setDrawer((value) => value ? "latest" : null);
     if (thread.id !== selectedThread.current) setDraft("");
-    if (window.innerWidth < 660) setCollapsed(true);
+    if (window.innerWidth < 720) setCollapsed(true);
     setThread(thread);
   }
 
@@ -280,6 +287,7 @@ export function App() {
     setDrawer(null);
     setModel((value) => ({ provider: value.provider, model: "" }));
     setThread(result.thread);
+    if (window.innerWidth < 720) setCollapsed(true);
   }
 
   async function openProject(folder?: string) {
@@ -289,10 +297,11 @@ export function App() {
     setDialog(false);
   }
 
-  async function newThread() {
+  async function newThread(projectId?: string) {
     if (creatingThread.current) return;
     const preferred = localStorage.getItem(lastProject);
-    const target = preview ? workspace.projects.find(({ id }) => id === preferred) ?? workspace.projects[0] : project;
+    const target = projectId ? workspace.projects.find(({ id }) => id === projectId)
+      : preview ? workspace.projects.find(({ id }) => id === preferred) ?? workspace.projects[0] : project;
     if (!target) { setDialog(true); return; }
     creatingThread.current = true;
     try {
@@ -303,9 +312,35 @@ export function App() {
       setDraft("");
       setError("");
       setThread(thread);
+      if (window.innerWidth < 720) setCollapsed(true);
     } catch (failure) { setError(message(failure)); }
     finally { creatingThread.current = false; }
   }
+
+  function toggleSidebar() {
+    setCollapsed(!collapsed);
+    requestAnimationFrame(() => document.querySelector<HTMLButtonElement>(
+      collapsed ? ".sidebar-toggle" : ".sidebar-restore",
+    )?.focus());
+  }
+
+  useEffect(() => {
+    function shortcut(event: KeyboardEvent) {
+      if (event.defaultPrevented || event.repeat || event.isComposing || event.altKey ||
+        !(mac ? event.metaKey && !event.ctrlKey : event.ctrlKey && !event.metaKey) ||
+        dialog || settingsOpen || nativeThread) return;
+      switch (event.code) {
+        case "KeyN": if (event.shiftKey) return; void newThread(); break;
+        case "KeyO": if (event.shiftKey) return; setDialog(true); break;
+        case "KeyS": if (!event.shiftKey) return; toggleSidebar(); break;
+        case "Comma": if (event.shiftKey) return; setSettingsOpen(true); break;
+        default: return;
+      }
+      event.preventDefault();
+    }
+    window.addEventListener("keydown", shortcut);
+    return () => window.removeEventListener("keydown", shortcut);
+  });
 
   async function deleteThread(thread: Thread) {
     if (deleting || sending === thread.id) return;
@@ -409,13 +444,18 @@ export function App() {
     }
   }
 
-  return <div className={`app ${collapsed ? "sidebar-collapsed" : ""} ${drawer ? "with-diff" : ""}`}>
-    <Sidebar workspace={workspace} current={current} collapsed={collapsed} sending={sending} pick={pick}
+  return <div className={`app ${collapsed ? "sidebar-collapsed" : ""} ${drawer ? "with-diff" : ""} ${overlay ? "mac-overlay" : ""}`}>
+    {!collapsed && <button type="button" tabIndex={-1} className="sidebar-scrim" aria-label="Close sidebar" onClick={toggleSidebar} />}
+    <Sidebar workspace={workspace} current={current} collapsed={collapsed} overlay={overlay} sending={sending} pick={pick}
       deleting={deleting} deleteThread={(thread) => void deleteThread(thread)}
-      open={() => setDialog(true)} newThread={() => void newThread()} toggle={() => setCollapsed(!collapsed)}
+      open={() => setDialog(true)} newThread={(id) => void newThread(id)} toggle={toggleSidebar}
       openSettings={() => setSettingsOpen(true)} />
     <main className="workspace" aria-label="Baton conversation">
-      <header className="topbar">
+      <header className="topbar" data-tauri-drag-region={overlay ? "deep" : undefined}>
+        {collapsed && <div className="workspace-actions">
+          <button type="button" className="icon-button sidebar-restore" aria-label="Expand sidebar" title="Expand sidebar" onClick={toggleSidebar}><PanelLeftOpen size={17} /></button>
+          <button type="button" className="icon-button" aria-label="New thread" title="New thread" onClick={() => void newThread()}><Plus size={18} /></button>
+        </div>}
         <div className="breadcrumbs">
           <FolderGit2 size={17} /><span className="repo-name" title={project.path || "Example project"}>{project.name}</span>
           <ChevronRight size={14} className="breadcrumb-divider" /><h1>{current.title}</h1>
@@ -426,7 +466,7 @@ export function App() {
             disabled={sending === current.id || deleting === current.id} onClick={() => setNativeThread(current.id)}><History size={17} /></button>}
           <button type="button" className="changes-button" aria-label="Toggle changes" aria-expanded={!!drawer}
             onClick={() => setDrawer(drawer ? null : "latest")}>
-            <GitCompareArrows size={16} /><span>Changes</span>{!!latest?.changes.length && <span className="top-count">{latest.changes.length}</span>}
+            <GitCompareArrows size={16} /><span>Changes</span>{!!latest?.changes.length && <Stat {...totals(latest.changes)} />}
           </button>
         </div>
       </header>
@@ -448,9 +488,9 @@ export function App() {
           void api(`/turns/${run.turnId}/stop`, {}).catch((failure) => setError(message(failure)));
         } : undefined} preview={preview} submit={() => void send()} />
     </main>
-    {drawer && <Diff key={viewed?.id ?? current.id} changes={viewed?.changes ?? []} close={() => setDrawer(null)} />}
+    {drawer && <Diff key={viewed?.id ?? current.id} changes={viewed?.changes ?? []} close={() => setDrawer(null)} overlay={overlay} />}
     {dialog && <OpenProject close={() => setDialog(false)} onOpen={openProject} />}
     {nativeThread && <NativeSessions threadId={nativeThread} close={() => setNativeThread(null)} />}
-    {settingsOpen && <Settings close={() => { setSettingsOpen(false); refreshModels(); }} onChanged={refreshModels} />}
+    {settingsOpen && <Settings close={() => { setSettingsOpen(false); refreshModels(); }} onChanged={refreshModels} modifier={modifier} />}
   </div>;
 }

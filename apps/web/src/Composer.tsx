@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import type { PermissionMode } from "@baton/harness";
-import { ArrowUp, Check, ChevronDown, CircleStop, FolderGit2, LoaderCircle, ShieldCheck } from "lucide-react";
+import { ArrowUp, Check, ChevronDown, FolderGit2, LoaderCircle, ShieldCheck, Square } from "lucide-react";
 import { ProviderMark, providerName } from "./Conversation.tsx";
 import type { Catalog, Project, Provider } from "./types.ts";
 
@@ -60,28 +60,18 @@ export function Composer({ draft, setDraft, selection, setSelection, projectPick
             }
           }} />
         <div className="composer-controls">
-          {projectPicker && <label className="composer-project" title={projectPicker.project.path}>
-            <FolderGit2 size={14} aria-hidden="true" />
-            <select aria-label="Choose a project" value={projectPicker.project.id} disabled={projectPicker.disabled}
-              onChange={(event) => projectPicker.onChange(event.target.value)}>
-              {projectPicker.projects.map((option) => <option key={option.id} value={option.id}>
-                {projectPicker.projects.some((other) => other.id !== option.id && other.name === option.name) ? option.path : option.name}
-              </option>)}
-            </select>
-          </label>}
           <div className="model-picker" ref={picker}>
             <button className="model-trigger" type="button" aria-expanded={open} aria-label="Choose a model" ref={trigger}
               disabled={sending} onClick={() => setOpen(!open)}>
               <ProviderMark provider={selection.provider} small />
               <strong>{providerName[selection.provider]}</strong>
-              <span className="model-name">{selectionRequest?.label ?? "Default model"}</span>
+              <span className="model-name">· {selectionRequest?.label ?? "Default model"}</span>
               <ChevronDown size={13} />
             </button>
             {open && <div className="model-menu" aria-label="Model picker">
-              <div className="model-menu-title">Model for the next turn</div>
-              <div className="provider-switch">
+              <div className="provider-switch" role="group" aria-label="Provider">
                 {(["codex", "antigravity"] as const).map((provider) => (
-                  <button key={provider} type="button" aria-pressed={selection.provider === provider}
+                  <button key={provider} type="button" data-provider={provider} aria-pressed={selection.provider === provider}
                     disabled={catalog?.[provider].enabled === false}
                     onClick={() => setSelection({ provider, model: "" })}>
                     <ProviderMark provider={provider} small />{providerName[provider]}
@@ -101,16 +91,28 @@ export function Composer({ draft, setDraft, selection, setSelection, projectPick
                 {!loadingModels && status?.enabled !== false && !status?.models.length && <p>Uses the default model configured in the CLI.</p>}
               </div>
               {!!selectionRequest?.reasoning?.length && (
-                <label className="effort">Reasoning
-                  <select value={selection.reasoning ?? ""} onChange={(event) =>
-                    setSelection({ ...selection, model: selectionRequest.id, reasoning: event.target.value || undefined })}>
-                    <option value="">Model default</option>
-                    {selectionRequest.reasoning.map((effort) => <option key={effort} value={effort}>{effort}</option>)}
-                  </select>
-                </label>
+                <div className="effort">
+                  <span>Reasoning</span>
+                  <div className="segments" role="group" aria-label="Reasoning effort">
+                    {["", ...selectionRequest.reasoning].map((effort) => <button key={effort} type="button"
+                      aria-pressed={(selection.reasoning ?? "") === effort}
+                      onClick={() => setSelection({ ...selection, model: selectionRequest.id, reasoning: effort || undefined })}>
+                      {effort || "Default"}
+                    </button>)}
+                  </div>
+                </div>
               )}
             </div>}
           </div>
+          {projectPicker && <label className="composer-project" title={projectPicker.project.path}>
+            <FolderGit2 size={14} aria-hidden="true" />
+            <select aria-label="Choose a project" value={projectPicker.project.id} disabled={projectPicker.disabled}
+              onChange={(event) => projectPicker.onChange(event.target.value)}>
+              {projectPicker.projects.map((option) => <option key={option.id} value={option.id}>
+                {projectPicker.projects.some((other) => other.id !== option.id && other.name === option.name) ? option.path : option.name}
+              </option>)}
+            </select>
+          </label>}
           <div className="send-controls">
             <label className="permission-mode" data-mode={permissionMode}
               title={permissionMode === "full-access" ? "Runs with your account access and skips tool approvals" : "Runs with sandboxing and shows requested approvals"}>
@@ -122,7 +124,7 @@ export function Composer({ draft, setDraft, selection, setSelection, projectPick
               </select>
             </label>
             {stopTurn ? (
-              <button className="send-button stop" type="button" title="Stop turn" aria-label="Stop turn" onClick={stopTurn}><CircleStop size={19} /></button>
+              <button className="send-button" type="button" title="Stop turn" aria-label="Stop turn" onClick={stopTurn}><Square size={12} fill="currentColor" /></button>
             ) : (
               <button className="send-button" type="submit" title={preview ? "Open a project to send" : "Send message"}
                 aria-label="Send message" disabled={!draft.trim() || sending}>{sending ? <LoaderCircle size={19} className="spin" /> : <ArrowUp size={20} />}</button>
@@ -130,7 +132,7 @@ export function Composer({ draft, setDraft, selection, setSelection, projectPick
           </div>
         </div>
       </form>
-      <div className="composer-note">{preview ? "Example thread · Open a local project to send messages" : "Enter to send · Shift + Enter for a new line"}</div>
+      <div className="composer-note">{preview ? "Example thread · Open a local project to send messages" : "Shift + Enter for a new line"}</div>
     </div>
   );
 }

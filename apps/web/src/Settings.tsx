@@ -1,22 +1,30 @@
 import { useEffect, useRef, useState } from "react";
-import { ArrowUpRight, LoaderCircle, RefreshCw, Settings2, X } from "lucide-react";
+import { ArrowUpRight, LoaderCircle, Monitor, RefreshCw, X } from "lucide-react";
 import { api } from "./client.ts";
 import { ProviderMark, providerName } from "./Conversation.tsx";
+import { useModal } from "./dialog.ts";
+import { currentTheme, setTheme, themes, type Theme } from "./theme.ts";
 import type { LoginState, Provider, ProviderSettings, ProviderStatus, ProvidersResponse } from "./types.ts";
 
 const providers = ["codex", "antigravity"] as const;
+const switchFallback = "switch" in HTMLInputElement.prototype ? undefined : "switch-fallback";
 const authNames: Record<string, string> = { chatgpt: "ChatGPT account", apiKey: "API key", amazonBedrock: "Amazon Bedrock", gcp: "Google Cloud", local: "Local Antigravity account" };
 const errorText = (error: unknown) => error instanceof Error ? error.message : String(error);
 
-export function Settings({ close, onChanged }: { close: () => void; onChanged: () => void }) {
-  const dialog = useRef<HTMLDialogElement>(null);
+export function Settings({ close, onChanged, modifier }: { close: () => void; onChanged: () => void; modifier: string }) {
   const probeIds = useRef({ codex: 0, antigravity: 0 });
   const [provider, select] = useState<Provider>("codex");
+  const [general, setGeneral] = useState(true);
+  const [appearance, setAppearance] = useState(currentTheme);
+  const [appearancePending, setAppearancePending] = useState(false);
+  const [appearanceError, setAppearanceError] = useState("");
+  const [systemDark, setSystemDark] = useState(() => matchMedia("(prefers-color-scheme: dark)").matches);
   const [data, setData] = useState<ProvidersResponse>();
   const [drafts, setDrafts] = useState<Partial<Record<Provider, ProviderSettings>>>({});
   const [statuses, setStatuses] = useState<Partial<Record<Provider, ProviderStatus>>>({});
   const [checking, setChecking] = useState<Provider | null>(null);
   const [pending, setPending] = useState(false);
+  const dialog = useModal(close, pending || appearancePending);
   const [error, setError] = useState("");
   const saved = data?.[provider].settings;
   const draft = drafts[provider] ?? saved;
@@ -26,9 +34,26 @@ export function Settings({ close, onChanged }: { close: () => void; onChanged: (
   const connected = !!status?.signedIn;
 
   useEffect(() => {
-    dialog.current?.showModal();
     void api<ProvidersResponse>("/providers").then(setData).catch((failure) => setError(errorText(failure)));
   }, []);
+
+  useEffect(() => {
+    const system = matchMedia("(prefers-color-scheme: dark)");
+    const update = () => setSystemDark(system.matches);
+    system.addEventListener("change", update);
+    return () => system.removeEventListener("change", update);
+  }, []);
+
+  async function changeAppearance(theme: Theme) {
+    setAppearancePending(true);
+    setAppearanceError("");
+    try { await setTheme(theme); }
+    catch (failure) { setAppearanceError(errorText(failure)); }
+    finally {
+      setAppearance(currentTheme());
+      setAppearancePending(false);
+    }
+  }
 
   async function refresh(kind: Provider) {
     const id = ++probeIds.current[kind];
@@ -45,8 +70,8 @@ export function Settings({ close, onChanged }: { close: () => void; onChanged: (
 
   const loaded = !!data;
   useEffect(() => {
-    if (loaded) void refresh(provider);
-  }, [loaded, provider]);
+    if (loaded && !general) void refresh(provider);
+  }, [loaded, provider, general]);
 
   function setLogin(kind: Provider, result: LoginState) {
     setData((previous) => previous && { ...previous, [kind]: { ...previous[kind], login: result } });
@@ -112,25 +137,48 @@ export function Settings({ close, onChanged }: { close: () => void; onChanged: (
     : !status.available ? "CLI not found"
     : connected ? "Connected" : "Not signed in";
 
-  return <dialog className="settings-dialog" aria-labelledby="settings-title" ref={dialog} onClose={close}>
+  return <dialog className="settings-dialog" aria-labelledby="settings-title" {...dialog}>
     <header className="settings-header">
-      <div><Settings2 size={19} /><h2 id="settings-title">Settings</h2></div>
-      <button type="button" className="icon-button" aria-label="Close settings" onClick={close}><X size={18} /></button>
+      <h2 id="settings-title">Settings</h2>
+      <button type="button" className="icon-button" aria-label="Close settings" disabled={pending || appearancePending}
+        onClick={() => dialog.ref.current?.close()}><X size={18} /></button>
     </header>
     <div className="settings-body">
-      <nav className="settings-nav" aria-label="Providers">
+      <nav className="settings-nav" aria-label="Settings sections">
+        <button type="button" aria-current={general ? "page" : undefined} disabled={pending} onClick={() => setGeneral(true)}>
+          <Monitor size={17} /><span>General</span>
+        </button>
         <h3>Providers</h3>
-        {providers.map((kind) => <button type="button" key={kind} aria-current={provider === kind ? "page" : undefined}
-          disabled={pending} onClick={() => { setError(""); select(kind); }}>
+        {providers.map((kind) => <button type="button" key={kind} aria-current={!general && provider === kind ? "page" : undefined}
+          disabled={pending} onClick={() => { setGeneral(false); select(kind); }}>
           <ProviderMark provider={kind} small /><span>{providerName[kind]}</span>
         </button>)}
       </nav>
       <div className="settings-detail">
-        {draft ? <form onSubmit={(event) => { event.preventDefault(); void save(); }}>
+        {general ? <section className="general-settings">
+          <h3>General</h3>
+          <div className="settings-row">
+            <strong>Appearance</strong>
+            <div className="segments" role="group" aria-label="Appearance">
+              {themes.map((theme) => <button type="button" key={theme} aria-pressed={appearance === theme}
+                disabled={appearancePending} onClick={() => void changeAppearance(theme)}>
+                {theme === "system" ? `System${appearance === "system" ? systemDark ? " (Dark)" : " (Light)" : ""}` : theme === "light" ? "Light" : "Dark"}
+              </button>)}
+            </div>
+          </div>
+          {appearanceError && <p className="provider-error" role="alert">{appearanceError}</p>}
+          <h4>Keyboard shortcuts</h4>
+          <dl className="settings-shortcuts">
+            <div><dt>New thread</dt><dd><kbd>{modifier}N</kbd></dd></div>
+            <div><dt>Open project</dt><dd><kbd>{modifier}O</kbd></dd></div>
+            <div><dt>Toggle sidebar</dt><dd><kbd>{modifier === "⌘" ? "⌘⇧" : "Ctrl+Shift+"}S</kbd></dd></div>
+            <div><dt>Open settings</dt><dd><kbd>{modifier},</kbd></dd></div>
+          </dl>
+        </section> : draft ? <form onSubmit={(event) => { event.preventDefault(); void save(); }}>
           <div className="settings-provider">
             <ProviderMark provider={provider} />
             <div><h3>{providerName[provider]}</h3><p>{provider === "codex" ? "Codex app-server" : "Antigravity ACP"}</p></div>
-            <label className="provider-toggle"><input type="checkbox" checked={draft.enabled}
+            <label className="provider-toggle"><input type="checkbox" role="switch" className={switchFallback} {...{ switch: "" }} checked={draft.enabled}
               onChange={(event) => change({ enabled: event.target.checked })} disabled={pending || loginPending} /> Enabled</label>
           </div>
           <section className="provider-auth" aria-label="Subscription authentication">

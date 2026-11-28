@@ -88,6 +88,7 @@ function historyItems(turns: Turn[]): HistoryItem[] {
 export function createApi(options: {
   directory?: string;
   drivers?: Record<Provider, HarnessDriver>;
+  desktop?: boolean;
 } = {}) {
   const store = new Store(options.directory ?? process.env.BATON_DATA_DIR ?? join(homedir(), ".baton"));
   const warm = new Map<string, SessionEntry>();
@@ -440,6 +441,11 @@ export function createApi(options: {
         throw new HttpError(403, "This request must come from the local Baton app.");
       }
       const data = await body(req);
+      if (options.desktop && url.pathname === "/api/appearance") {
+        const { theme } = z.object({ theme: z.enum(["system", "light", "dark"]) }).parse(data);
+        store.saveTheme(theme);
+        return json(res, { theme });
+      }
       if (path[1] === "providers") {
         const provider = providerId.parse(path[2]);
         if (path[3] === "settings") {
@@ -532,6 +538,7 @@ export function createApi(options: {
   }
 
   return {
+    theme: () => store.theme(),
     handle(req: IncomingMessage, res: ServerResponse, next: () => void) {
       if (req.url !== "/api" && !req.url?.startsWith("/api/")) return next();
       void route(req, res).catch((error: unknown) => {
