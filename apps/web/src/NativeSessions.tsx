@@ -1,14 +1,15 @@
 import { useEffect, useState } from "react";
-import { ArrowUpRight, Check, Copy, X } from "lucide-react";
+import { ArrowUpRight, Copy, X } from "lucide-react";
 import { api } from "./client.ts";
 import { ProviderMark, providerName } from "./Conversation.tsx";
-import { useModal } from "./dialog.ts";
+import { Button, IconButton } from "./components/ui/Controls.tsx";
+import { Dialog, DialogClose } from "./components/ui/Overlays.tsx";
+import { useCopy } from "./components/ui/Feedback.tsx";
 import type { NativeSessionLink } from "./types.ts";
 
 export function NativeSessions({ threadId, close }: { threadId: string; close: () => void }) {
-  const dialog = useModal(close);
+  const copy = useCopy();
   const [links, setLinks] = useState<NativeSessionLink[]>();
-  const [copied, setCopied] = useState("");
   const [error, setError] = useState("");
 
   useEffect(() => {
@@ -21,10 +22,10 @@ export function NativeSessions({ threadId, close }: { threadId: string; close: (
     return () => { cancelled = true; };
   }, [threadId]);
 
-  return <dialog className="open-dialog native-dialog" aria-labelledby="native-title" {...dialog}>
+  return <Dialog className="open-dialog native-dialog" title="Native sessions" close={close}>
     <div className="dialog-header">
       <h2 id="native-title">Native sessions</h2>
-      <button type="button" className="icon-button" aria-label="Close native sessions" onClick={() => dialog.ref.current?.close()}><X size={18} /></button>
+      <DialogClose render={<IconButton label="Close native sessions"><X size={18} /></IconButton>} />
     </div>
     {links?.length ? <>
       <p>Continue in the native client and finish there before returning to Baton.</p>
@@ -35,15 +36,8 @@ export function NativeSessions({ threadId, close }: { threadId: string; close: (
           {link.desktopUrl && <a className="button" href={link.desktopUrl} target="_blank" rel="noreferrer">
             <ArrowUpRight size={13} aria-hidden="true" /> Open in Codex
           </a>}
-          <button type="button" className="button" aria-label={`Copy ${providerName[link.provider]} resume command`}
-            onClick={async () => {
-              try {
-                await navigator.clipboard.writeText(link.resumeCommand);
-                setCopied(link.provider);
-                setError("");
-              } catch { setError("Could not copy the command. You can select it below."); }
-            }}>{copied === link.provider ? <Check size={13} /> : <Copy size={13} />}
-            {copied === link.provider ? "Copied" : "Copy command"}</button>
+          <Button aria-label={`Copy ${providerName[link.provider]} resume command`}
+            onClick={() => void copy(link.resumeCommand, "Resume command copied")}><Copy size={13} /> Copy command</Button>
         </header>
         <div className="native-id">{link.nativeSessionId}</div>
         <code>{link.resumeCommand}</code>
@@ -52,5 +46,5 @@ export function NativeSessions({ threadId, close }: { threadId: string; close: (
     </> : links ? <p>Send a message to a provider to create its native session.</p>
       : !error && <p role="status">Loading native sessions…</p>}
     {error && <div className="dialog-error" role="alert">{error}</div>}
-  </dialog>;
+  </Dialog>;
 }

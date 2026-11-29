@@ -12,14 +12,14 @@ export const exampleThreads: Thread[] = [
 export const exampleModels: Catalog = {
   codex: {
     enabled: true, available: true, signedIn: true, models: [
-      { id: "gpt-5.5", label: "GPT-5.5", isDefault: true, reasoning: ["low", "medium", "high"] },
-      { id: "gpt-5.4", label: "GPT-5.4", reasoning: ["low", "medium", "high"] },
+      { id: "gpt-5.5", label: "GPT-5.5", isDefault: true, reasoning: ["low", "medium", "high"], defaultReasoning: "medium" },
+      { id: "gpt-5.4", label: "GPT-5.4", reasoning: ["low", "medium", "high"], defaultReasoning: "medium" },
     ],
   },
   antigravity: {
     enabled: true, available: true, signedIn: true, models: [
-      { id: "gemini-4-neon-high", label: "Gemini 4 Neon", isDefault: true },
-      { id: "gemini-4-neon-low", label: "Gemini 4 Neon · Low" },
+      { id: "gemini-4-neon-high", label: "Gemini 4 Neon", isDefault: true, defaultReasoning: "high" },
+      { id: "gemini-4-neon-low", label: "Gemini 4 Neon · Low", defaultReasoning: "low" },
     ],
   },
 };

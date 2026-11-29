@@ -65,7 +65,7 @@ test("streams edits and resumes both providers after restarting Baton without re
         async *startTurn(input) {
           if (input.inlineContext) inline.push(input.inlineContext);
           yield { kind: "command", label: "Check workspace", data: { output: "Workspace ready" } };
-          if (kind === "antigravity") {
+          if (kind === "antigravity" && permissionMode !== "full-access") {
             approval = Promise.withResolvers<boolean>();
             yield { kind: "approval", requestId: "approve", title: "Append test line", canAllow: true };
             if (!await approval.promise) throw new Error("Approval denied");
@@ -102,6 +102,9 @@ test("streams edits and resumes both providers after restarting Baton without re
   try {
     const blocked = await request("/api/projects", { folder: repo }, { Origin: "http://example.test" });
     assert.equal(blocked.status, 403);
+    assert.equal((await request("/api/permissions", { permissionMode: "full-access" }, { Origin: "http://example.test" })).status, 403);
+    assert.equal((await request("/api/permissions", { permissionMode: "invalid" })).status, 400);
+    assert.deepEqual(await (await fetch(url + "/api/permissions")).json(), { permissionMode: "auto" });
     const opened = await request("/api/projects", { folder: repo });
     assert.equal(opened.status, 200);
     const { project, thread } = await opened.json() as Opened;
@@ -135,6 +138,7 @@ test("streams edits and resumes both providers after restarting Baton without re
       let finished: Turn | undefined;
       let pending = "";
       const events: StreamMessage["type"][] = [];
+      const liveSteps: string[] = [];
       try {
         while (true) {
           const { value, done } = await reader.read();
@@ -144,6 +148,7 @@ test("streams edits and resumes both providers after restarting Baton without re
           for (const line of lines) {
             const event = JSON.parse(line) as StreamMessage;
             events.push(event.type);
+            if (event.type === "activity") liveSteps.push(event.label);
             if (event.type === "turn") id = event.turn.id;
             if (event.type === "interaction") {
               assert.equal((await request(`/api/threads/${thread.id}/delete`, {})).status, 409);
@@ -157,7 +162,8 @@ test("streams edits and resumes both providers after restarting Baton without re
         await reader.cancel();
       }
       assert.ok(finished);
-      assert.deepEqual(events, ["history", "turn", ...(provider === "antigravity" ? ["interaction", "resolved"] : []), "text", "text", "finished"]);
+      assert.deepEqual(events, ["history", "turn", "activity", ...(provider === "antigravity" ? ["interaction", "resolved"] : []), "text", "activity", "text", "finished"]);
+      assert.deepEqual(liveSteps, ["Check workspace", "Saved edit"]);
       assert.deepEqual(finished.activities, [
         { kind: "command", label: "Check workspace", detail: '{"output":"Workspace ready"}' },
         { kind: "tool", label: "Saved edit", detail: '{"file":"example.txt"}' },
@@ -237,7 +243,8 @@ test("streams edits and resumes both providers after restarting Baton without re
     assert.deepEqual(await moved.json(), { ...keep, projectId: alternate.project.id });
     const created = await request("/api/threads", { projectId: project.id });
     assert.equal(created.status, 200);
-    assert.equal((await created.json() as Thread).projectId, project.id);
+    const newThread = await created.json() as Thread;
+    assert.equal(newThread.projectId, project.id);
 
     const next = { threadId: keep.id, provider: "codex", modelLabel: "Test", prompt: "Check the new project" };
     assert.equal((await request("/api/turns", { ...next, projectId: project.id })).status, 409);
@@ -249,6 +256,21 @@ test("streams edits and resumes both providers after restarting Baton without re
 
     const { id: nativeId } = sessions.at(-1)!;
     for (const permissionMode of ["full-access", "auto"] as const) {
+      const saved = await request("/api/permissions", { permissionMode });
+      assert.equal(saved.status, 200);
+      assert.deepEqual(await saved.json(), { permissionMode });
+      if (permissionMode === "full-access") {
+        const reopened = new Store(storage);
+        assert.equal(reopened.permissionMode(), "full-access");
+        reopened.close();
+        const stale = await request("/api/turns", { ...next, projectId: alternate.project.id, permissionMode: "auto" });
+        assert.equal(stale.status, 409);
+        assert.equal((await stale.json()).code, "permission_mode_changed");
+        const another = await request("/api/turns", { ...next, threadId: newThread.id, provider: "antigravity", projectId: project.id });
+        assert.equal(another.status, 200);
+        assert.match(await another.text(), /"status":"completed"/);
+        assert.equal(sessions.at(-1)?.permissionMode, "full-access");
+      }
       const reply = await request("/api/turns", { ...next, projectId: alternate.project.id, permissionMode });
       assert.equal(reply.status, 200);
       assert.match(await reply.text(), /"status":"completed"/);

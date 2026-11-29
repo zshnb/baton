@@ -1,7 +1,11 @@
 import { useEffect, useRef, useState } from "react";
 import Markdown from "react-markdown";
 import type { Components } from "react-markdown";
-import { Check, ChevronRight, CircleHelp, Copy, FileCode2, GitCompareArrows, ListChecks, LoaderCircle, ShieldAlert, Sparkles, Terminal, Wrench } from "lucide-react";
+import { CircleHelp, Copy, FileCode2, GitCompareArrows, ListChecks, LoaderCircle, ShieldAlert, Sparkles, Terminal, Wrench } from "lucide-react";
+import { Button, IconButton, Input, RadioChoices, Select } from "./components/ui/Controls.tsx";
+import { Collapsible } from "./components/ui/Overlays.tsx";
+import { useCopy } from "./components/ui/Feedback.tsx";
+import { apiUrl } from "./client.ts";
 import type { Interaction, Provider, Turn } from "./types.ts";
 import { Stat, totals } from "./Diff.tsx";
 
@@ -39,34 +43,37 @@ function RequestCard({ request, respond }: {
         {request.kind === "approval" ? request.title : "Input requested"}</div>
       {request.kind === "approval" ? <>
         {request.detail && (request.detail.length > 8_000
-          ? <details className="approval-detail">
-            <summary>View full tool input</summary>
+          ? <Collapsible className="approval-detail" label="View full tool input">
             <pre tabIndex={0} aria-label="Full tool input">{request.detail}</pre>
-          </details>
+          </Collapsible>
           : <pre>{request.detail}</pre>)}
         <div className="request-actions">
-          <button className="button" disabled={busy} onClick={() => void send({ decision: "deny" })}>Deny</button>
-          {request.canAllow && <button className="button primary" disabled={busy} onClick={() => void send({ decision: "allow" })}>Allow once</button>}
+          <Button disabled={busy} onClick={() => void send({ decision: "deny" })}>Deny</Button>
+          {request.canAllow && <Button variant="primary" disabled={busy} onClick={() => void send({ decision: "allow" })}>Allow once</Button>}
         </div>
       </> : <form onSubmit={(event) => {
         event.preventDefault();
         void send({ answers: Object.fromEntries(Object.entries(answers).filter(([, value]) => value).map(([id, value]) => [id, [value]])) });
       }}>
-        {request.questions.map((question) => (
-          <div key={question.id} className="question-field">
-            <label htmlFor={`question-${request.requestId}-${question.id}`}>{question.text}</label>
-            {question.options?.length && !question.allowText ? <select
-              id={`question-${request.requestId}-${question.id}`} value={answers[question.id] ?? ""}
-              onChange={(event) => setAnswers({ ...answers, [question.id]: event.target.value })}>
-              <option value="">Choose an option</option>
-              {question.options.map((option) => <option key={option.id} value={option.id}>{option.label}</option>)}
-            </select> : <input id={`question-${request.requestId}-${question.id}`}
-              type={question.secret ? "password" : "text"} autoComplete="off"
-              value={answers[question.id] ?? ""}
-              onChange={(event) => setAnswers({ ...answers, [question.id]: event.target.value })} />}
-          </div>
-        ))}
-        <div className="request-actions"><button className="button primary" disabled={busy}>Send answers</button></div>
+        {request.questions.map((question) => {
+          const id = `question-${request.requestId}-${question.id}`;
+          const value = answers[question.id] ?? "";
+          const onChange = (answer: string) => setAnswers((previous) => ({ ...previous, [question.id]: answer }));
+          const options = !question.allowText ? question.options?.map(({ id, label }) => ({ value: id, label })) : undefined;
+          const Choice = (options?.length ?? 0) > 4 ? Select : RadioChoices;
+          return <div key={question.id} className="question-field">
+            {options?.length ? <>
+              <span id={id}>{question.text}</span>
+              <Choice label={question.text} labelledBy={id} value={value || null} options={options} disabled={busy}
+                onChange={onChange} placeholder="Choose an option" />
+            </> : <>
+              <label htmlFor={id}>{question.text}</label>
+              <Input id={id} type={question.secret ? "password" : "text"} autoComplete="off"
+                disabled={busy} value={value} onChange={(event) => onChange(event.target.value)} />
+            </>}
+          </div>;
+        })}
+        <div className="request-actions"><Button variant="primary" type="submit" loading={busy}>Send answers</Button></div>
       </form>}
       {error && <p className="request-error" role="alert">{error}</p>}
     </div>
@@ -77,24 +84,11 @@ const activityIcon = { tool: Wrench, command: Terminal, file_change: FileCode2, 
 const clock = new Intl.DateTimeFormat(undefined, { hour: "numeric", minute: "2-digit" });
 
 function CopyButton({ text, label, showLabel = false }: { text: string; label: string; showLabel?: boolean }) {
-  const [result, setResult] = useState("");
-  useEffect(() => { setResult(""); }, [text]);
-  useEffect(() => {
-    if (!result) return;
-    const timer = setTimeout(() => setResult(""), 2000);
-    return () => clearTimeout(timer);
-  }, [result]);
-  return <>
-    <button type="button" className={showLabel ? "copy-code" : "icon-button"} aria-label={label} title={result || label}
-      onClick={async () => {
-        try { await navigator.clipboard.writeText(text); setResult("Copied"); }
-        catch { setResult("Could not copy"); }
-      }}>
-      {result === "Copied" ? <Check size={14} /> : <Copy size={14} />}
-      {showLabel && (result || "Copy")}
-    </button>
-    <span className="sr-only" role="status">{result}</span>
-  </>;
+  const copy = useCopy();
+  const onClick = () => void copy(text, "Copied to clipboard");
+  return showLabel
+    ? <Button variant="ghost" className="copy-code" aria-label={label} onClick={onClick}><Copy size={14} /> Copy</Button>
+    : <IconButton label={label} onClick={onClick}><Copy size={14} /></IconButton>;
 }
 
 const markdownComponents: Components = {
@@ -116,7 +110,7 @@ export function Conversation({ turns, selectedDiff, preview, interactions, respo
   turns: Turn[];
   selectedDiff: string | null;
   preview: boolean;
-  interactions: { turnId: string; requests: Interaction[] } | null;
+  interactions: { turnId: string; requests: Interaction[]; activity?: string } | null;
   respond: (turnId: string, requestId: string, payload: ResponsePayload) => Promise<void>;
   showDiff: (turnId: string) => void;
   opening: boolean;
@@ -147,52 +141,57 @@ export function Conversation({ turns, selectedDiff, preview, interactions, respo
         {turns.map((turn) => (
           <article className="turn" key={turn.id} aria-label={`${providerName[turn.provider]} turn`}>
             <div className="message-user">
-              <div className="bubble">{turn.prompt}</div>
+              {!!turn.images?.length && <div className="message-images" role="group" aria-label="Attached images">
+                {turn.images.map(({ id, name }) => <img key={id} src={apiUrl(`/images/${id}`)} alt={name} loading="lazy" />)}
+              </div>}
+              {turn.prompt && <div className="bubble">{turn.prompt}</div>}
               <div className="user-meta"><time dateTime={new Date(turn.createdAt).toISOString()}>{clock.format(turn.createdAt)}</time>
-                <CopyButton text={turn.prompt} label="Copy message" /></div>
+                {turn.prompt && <CopyButton text={turn.prompt} label="Copy message" />}</div>
             </div>
             <div className="message-assistant">
               <div className="assistant-content">
                 <div className="assistant-header">
                   <div className="identity"><ProviderMark provider={turn.provider} /><strong>{providerName[turn.provider]}</strong>
                     <span className="identity-model">{turn.modelLabel}</span>
-                    {turn.external && <span className="synced" title="Synced from native client">Synced from native client</span>}</div>
+                    {turn.external && <span className="synced">Synced from native client</span>}</div>
                   {!!turn.changes.length && <button className="inline-diff" onClick={() => showDiff(turn.id)}
                     aria-label={`View changes from ${providerName[turn.provider]}`} aria-pressed={selectedDiff === turn.id}>
                     <GitCompareArrows size={14} /><Stat {...totals(turn.changes)} />
                   </button>}
                 </div>
                 {turn.activities.length > 0 && (
-                  <details className="activity activity-group">
-                    <summary><Wrench size={14} /><span>Worked on {turn.activities.length} {turn.activities.length === 1 ? "step" : "steps"}</span><ChevronRight className="activity-arrow" size={14} /></summary>
+                  <Collapsible className="activity activity-group"
+                    label={<><Wrench size={14} /><span>Worked on {turn.activities.length} {turn.activities.length === 1 ? "step" : "steps"}</span></>}>
                     <div className="activities">{turn.activities.map((activity, index) => {
                       const Icon = activityIcon[activity.kind];
                       return activity.detail ? (
-                        <details className="activity" key={index}>
-                          <summary><Icon size={14} /><span>{activity.label}</span><ChevronRight className="activity-arrow" size={14} /></summary>
+                        <Collapsible className="activity" key={index} label={<><Icon size={14} /><span>{activity.label}</span></>}>
                           <pre>{activity.detail}</pre>
-                        </details>
+                        </Collapsible>
                       ) : <div className="activity" key={index}><Icon size={14} /><span>{activity.label}</span></div>;
                     })}</div>
-                  </details>
+                  </Collapsible>
                 )}
                 {turn.answer && <div className="markdown"><Markdown skipHtml components={markdownComponents}>{turn.answer}</Markdown></div>}
+                {turn.status === "running" && <div className="turn-state" role="status">
+                  <span className="working-dot" aria-hidden="true" />
+                  <span className="turn-state-label">{(interactions?.turnId === turn.id && interactions.activity) || "Working…"}</span>
+                </div>}
                 {interactions?.turnId === turn.id && interactions.requests.map((request) => (
                   <RequestCard key={request.requestId} request={request} respond={(payload) => respond(turn.id, request.requestId, payload)} />
                 ))}
-                {turn.status === "running" && <div className="turn-state" role="status"><span className="working-dot" /> Working…</div>}
                 {turn === latestLocalTurn && retryId ? <div className="request-card">
                   <div className="request-title">Codex couldn't resume this conversation</div>
                   <p className="handoff-note">Finish any running turn in Codex Desktop and archive that chat. Baton can restore it and retry your message.</p>
                   <div className="request-actions">
-                    <button className="button" type="button" disabled={!retryCodex} onClick={() => retryCodex?.(turn, retryId)}>Restore and retry in Baton</button>
+                    <Button disabled={!retryCodex} onClick={() => retryCodex?.(turn, retryId)}>Restore and retry in Baton</Button>
                   </div>
                 </div> : turn.status !== "running" && turn.error && <div className="turn-error">{turn.error}</div>}
                 {turn.status === "completed" && <div className="turn-actions">
                   {turn.answer && <CopyButton text={turn.answer} label="Copy reply" />}
-                  {!!turn.changes.length && <button type="button" className="icon-button" onClick={() => showDiff(turn.id)}
-                    aria-label="Toggle changes for this turn" title="View changes" aria-pressed={selectedDiff === turn.id}><GitCompareArrows size={15} /></button>}
-                  {turn.completedAt && !turn.error && !turn.external && <span title="Turn duration">
+                  {!!turn.changes.length && <IconButton label="Toggle changes for this turn" tooltip="View changes" onClick={() => showDiff(turn.id)}
+                    aria-pressed={selectedDiff === turn.id}><GitCompareArrows size={15} /></IconButton>}
+                  {turn.completedAt && !turn.error && !turn.external && <span>
                     {Math.max(1, Math.round((turn.completedAt - turn.createdAt) / 1_000))}s
                   </span>}
                 </div>}

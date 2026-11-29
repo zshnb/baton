@@ -7,7 +7,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import { AntigravityDriver, formatTurnPrompt, NativeSessionUnavailableError, type HarnessDriver, type HistoryItem, type NativeTranscriptTurn } from "@baton/harness";
-import type { NativeSessionRecord, NativeSyncResult, Opened, Provider, StreamMessage, Turn } from "../src/types.ts";
+import type { NativeSessionRecord, NativeSyncResult, Opened, Provider, StreamMessage, Thread, Turn } from "../src/types.ts";
 import { createApi } from "../server/api.ts";
 import { Store } from "../server/store.ts";
 
@@ -196,15 +196,23 @@ test("imports external turns on focus and before send, then hands them to the ot
     assert.ok(injected.at(-1)?.some(({ text }) => text === "Continue after Codex was deleted"));
     assert.equal((await sync()).changed, 0);
 
+    const other = await (await request("/threads", { projectId: project.id })).json() as Thread;
+    const syncOther = () => request(`/threads/${other.id}/sync-native`, {});
     pendingRead = { started: Promise.withResolvers(), released: Promise.withResolvers() };
     histories.codex.push({ key: "external", prompt: "External turn during deletion", answer: "Unmerged" });
     const inProgress = sync();
     await pendingRead.started.promise;
+    const busy = await syncOther();
+    assert.equal(busy.status, 409);
+    assert.equal((await busy.json()).code, "repository_busy");
     const deleted = request(`/threads/${thread.id}/delete`, {});
     pendingRead.released.resolve();
     assert.equal((await inProgress).changed, 1);
+    assert.equal((await syncOther()).status, 200);
     await deletion.started.promise;
-    assert.equal((await request(`/threads/${thread.id}/sync-native`, {})).status, 409);
+    const deleting = await request(`/threads/${thread.id}/sync-native`, {});
+    assert.equal(deleting.status, 409);
+    assert.equal((await deleting.json()).code, undefined);
     deletion.released.resolve();
     assert.equal((await deleted).status, 200);
   } finally {

@@ -1,4 +1,5 @@
 import type { HarnessDriver, Probe, TurnEvent } from "@baton/harness";
+import type { ImageType } from "./images.ts";
 
 export type Provider = HarnessDriver["kind"];
 export type Project = { id: string; name: string; path: string; branch: string };
@@ -20,6 +21,7 @@ export type NativeSessionLink = {
 export type Change = { path: string; additions: number; deletions: number; patch: string; binary: boolean };
 export type Activity = { label: string; kind: "command" | "file_change" | "tool" | "plan"; detail?: string };
 export type Interaction = Extract<TurnEvent, { kind: "approval" | "question" }>;
+export type ImageAttachment = { id: string; name: string; mimeType: ImageType };
 export type Turn = {
   id: string;
   parentId: string | null;
@@ -28,6 +30,7 @@ export type Turn = {
   model: string;
   modelLabel: string;
   prompt: string;
+  images?: ImageAttachment[];
   answer: string;
   activities: Activity[];
   changes: Change[];
@@ -58,6 +61,7 @@ export type StreamMessage =
   | { type: "history"; turns: Turn[] }
   | { type: "turn"; turn: Turn }
   | { type: "text"; text: string }
+  | { type: "activity"; label: string }
   | { type: "interaction"; interaction: Interaction }
   | { type: "resolved"; requestId: string }
   | { type: "finished"; turn: Turn };

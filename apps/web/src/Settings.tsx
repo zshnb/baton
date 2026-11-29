@@ -1,41 +1,114 @@
-import { useEffect, useRef, useState } from "react";
-import { ArrowUpRight, LoaderCircle, Monitor, RefreshCw, X } from "lucide-react";
+import { useCallback, useEffect, useRef, useState } from "react";
+import type { PermissionMode } from "@baton/harness";
+import { ArrowUpRight, Check, Keyboard, Monitor, RefreshCw, ShieldAlert, ShieldCheck, X } from "lucide-react";
 import { api } from "./client.ts";
 import { ProviderMark, providerName } from "./Conversation.tsx";
-import { useModal } from "./dialog.ts";
+import { Button, IconButton, RadioChoices, Select, Switch } from "./components/ui/Controls.tsx";
+import { Collapsible, Dialog, DialogClose } from "./components/ui/Overlays.tsx";
+import { useNotify } from "./components/ui/Feedback.tsx";
+import { PathInput } from "./components/ui/PathInput.tsx";
 import { currentTheme, setTheme, themes, type Theme } from "./theme.ts";
 import type { LoginState, Provider, ProviderSettings, ProviderStatus, ProvidersResponse } from "./types.ts";
 
 const providers = ["codex", "antigravity"] as const;
-const switchFallback = "switch" in HTMLInputElement.prototype ? undefined : "switch-fallback";
+const permissionOptions = [
+  { value: "auto", label: "Auto", detail: "Runs in a sandbox and asks for approval when required.", icon: <ShieldCheck size={15} aria-hidden="true" /> },
+  { value: "full-access", label: "Full Access", detail: "Uses your account permissions and skips tool approvals.", icon: <ShieldAlert size={15} aria-hidden="true" />, tone: "danger" },
+] as const;
 const authNames: Record<string, string> = { chatgpt: "ChatGPT account", apiKey: "API key", amazonBedrock: "Amazon Bedrock", gcp: "Google Cloud", local: "Local Antigravity account" };
+const accountTypes = [
+  { value: "oauth-personal", label: "Personal Google Account" },
+  { value: "oauth-business", label: "Gemini Enterprise" },
+] as const;
 const errorText = (error: unknown) => error instanceof Error ? error.message : String(error);
+const themeLabels = { system: "System", light: "Light", dark: "Dark" } as const;
+type Section = "general" | "shortcuts" | Provider;
+type Paths = Pick<ProviderSettings, "executable" | "home" | "appDataDir">;
+const pathsOf = ({ executable, home, appDataDir }: Paths): Paths => ({ executable, home, appDataDir });
+const hasPaths = (paths: Paths) => !!(paths.executable || paths.home || paths.appDataDir);
 
-export function Settings({ close, onChanged, modifier }: { close: () => void; onChanged: () => void; modifier: string }) {
+function connection(settings?: ProviderSettings, status?: ProviderStatus, checking?: boolean, failure?: string) {
+  if (!settings) return { label: "Loading settings", tone: "checking" };
+  if (!settings.enabled) return { label: "Disabled", tone: "disabled" };
+  if (checking) return { label: "Checking…", tone: "checking" };
+  if (failure || status?.error) return { label: "Connection failed", tone: "error" };
+  if (!status) return { label: "Not checked", tone: "checking" };
+  if (!status.available) return { label: "CLI not found", tone: "error" };
+  if (status.signedIn) return { label: "Connected", tone: "connected" };
+  return { label: "Not signed in", tone: "warning" };
+}
+
+function Shortcuts({ modifier }: { modifier: string }) {
+  const mod = modifier === "⌘" ? "⌘" : "Ctrl";
+  const groups = [
+    { title: "Threads & Projects", entries: [["New thread", mod, "N"], ["Open project", mod, "O"]] },
+    { title: "Navigation", entries: [["Toggle sidebar", mod, mod === "⌘" ? "⇧" : "Shift", "S"], ["Open settings", mod, ","], ["Close dialog or menu", "Esc"]] },
+    { title: "Composer", entries: [["Send message", "Enter"], ["Insert line break", "Shift", "Enter"]] },
+  ];
+  return <>{groups.map(({ title, entries }) => <section className="settings-card" key={title}>
+    <h3>{title}</h3>
+    <dl className="settings-shortcuts">
+      {entries.map(([label, ...keys]) => <div key={label}><dt>{label}</dt>
+        <dd>{keys.map((key) => <kbd key={key}>{key}</kbd>)}</dd></div>)}
+    </dl>
+  </section>)}</>;
+}
+
+export function Settings({ close, onChanged, modifier, permissionMode, onPermissionChanged }: {
+  close: () => void;
+  onChanged: () => void;
+  modifier: string;
+  permissionMode: PermissionMode | null;
+  onPermissionChanged: (mode: PermissionMode) => void;
+}) {
+  const notify = useNotify();
   const probeIds = useRef({ codex: 0, antigravity: 0 });
-  const [provider, select] = useState<Provider>("codex");
-  const [general, setGeneral] = useState(true);
+  const operation = useRef(false);
+  const [section, setSection] = useState<Section>("general");
+  const [data, setData] = useState<ProvidersResponse>();
+  const [loadError, setLoadError] = useState("");
+  const [drafts, setDrafts] = useState<Partial<Record<Provider, Paths>>>({});
+  const [statuses, setStatuses] = useState<Partial<Record<Provider, ProviderStatus>>>({});
+  const [checking, setChecking] = useState<Partial<Record<Provider, boolean>>>({});
+  const [probeErrors, setProbeErrors] = useState<Partial<Record<Provider, string>>>({});
+  const [pending, setPending] = useState<"instant" | "paths" | "login" | "permission">();
   const [appearance, setAppearance] = useState(currentTheme);
   const [appearancePending, setAppearancePending] = useState(false);
-  const [appearanceError, setAppearanceError] = useState("");
   const [systemDark, setSystemDark] = useState(() => matchMedia("(prefers-color-scheme: dark)").matches);
-  const [data, setData] = useState<ProvidersResponse>();
-  const [drafts, setDrafts] = useState<Partial<Record<Provider, ProviderSettings>>>({});
-  const [statuses, setStatuses] = useState<Partial<Record<Provider, ProviderStatus>>>({});
-  const [checking, setChecking] = useState<Provider | null>(null);
-  const [pending, setPending] = useState(false);
-  const dialog = useModal(close, pending || appearancePending);
-  const [error, setError] = useState("");
-  const saved = data?.[provider].settings;
-  const draft = drafts[provider] ?? saved;
-  const login = data?.[provider].login;
-  const status = statuses[provider];
-  const dirty = !!saved && !!draft && JSON.stringify(saved) !== JSON.stringify(draft);
-  const connected = !!status?.signedIn;
 
-  useEffect(() => {
-    void api<ProvidersResponse>("/providers").then(setData).catch((failure) => setError(errorText(failure)));
+  const provider = section === "codex" || section === "antigravity" ? section : undefined;
+  const saved = provider && data?.[provider].settings;
+  const draft = provider && saved ? drafts[provider] ?? pathsOf(saved) : undefined;
+  const login = provider && data?.[provider].login;
+  const status = provider && statuses[provider];
+  const dirty = !!saved && !!draft && JSON.stringify(pathsOf(saved)) !== JSON.stringify(draft);
+  const connected = !!status?.signedIn;
+  const loginPending = login?.status === "waiting";
+
+  const refresh = useCallback(async (kind: Provider) => {
+    const id = ++probeIds.current[kind];
+    setChecking((previous) => ({ ...previous, [kind]: true }));
+    setProbeErrors((previous) => ({ ...previous, [kind]: undefined }));
+    try {
+      const result = await api<ProviderStatus>(`/providers/${kind}/status`);
+      if (probeIds.current[kind] === id) setStatuses((previous) => ({ ...previous, [kind]: result }));
+    } catch (failure) {
+      if (probeIds.current[kind] === id) setProbeErrors((previous) => ({ ...previous, [kind]: errorText(failure) }));
+    } finally {
+      if (probeIds.current[kind] === id) setChecking((previous) => ({ ...previous, [kind]: false }));
+    }
   }, []);
+
+  const load = useCallback(async () => {
+    setLoadError("");
+    try {
+      const result = await api<ProvidersResponse>("/providers");
+      setData(result);
+      for (const kind of providers) if (result[kind].settings.enabled) void refresh(kind);
+    } catch (failure) { setLoadError(errorText(failure)); }
+  }, [refresh]);
+
+  useEffect(() => { void load(); }, [load]);
 
   useEffect(() => {
     const system = matchMedia("(prefers-color-scheme: dark)");
@@ -46,189 +119,231 @@ export function Settings({ close, onChanged, modifier }: { close: () => void; on
 
   async function changeAppearance(theme: Theme) {
     setAppearancePending(true);
-    setAppearanceError("");
     try { await setTheme(theme); }
-    catch (failure) { setAppearanceError(errorText(failure)); }
-    finally {
-      setAppearance(currentTheme());
-      setAppearancePending(false);
-    }
+    catch (failure) {
+      notify({ title: "Could not change appearance", description: errorText(failure), type: "error" });
+    } finally { setAppearance(currentTheme()); setAppearancePending(false); }
   }
 
-  async function refresh(kind: Provider) {
-    const id = ++probeIds.current[kind];
-    setChecking(kind);
+  async function changePermission(mode: PermissionMode) {
+    if (operation.current) return;
+    operation.current = true;
+    setPending("permission");
     try {
-      const result = await api<ProviderStatus>(`/providers/${kind}/status`);
-      if (probeIds.current[kind] === id) setStatuses((previous) => ({ ...previous, [kind]: result }));
+      const saved = await api<{ permissionMode: PermissionMode }>("/permissions", { permissionMode: mode });
+      onPermissionChanged(saved.permissionMode);
     } catch (failure) {
-      if (probeIds.current[kind] === id) setError(errorText(failure));
-    } finally {
-      if (probeIds.current[kind] === id) setChecking((previous) => previous === kind ? null : previous);
-    }
+      notify({ title: "Could not change permission mode", description: errorText(failure), type: "error" });
+    } finally { operation.current = false; setPending(undefined); }
   }
 
-  const loaded = !!data;
-  useEffect(() => {
-    if (loaded && !general) void refresh(provider);
-  }, [loaded, provider, general]);
-
-  function setLogin(kind: Provider, result: LoginState) {
-    setData((previous) => previous && { ...previous, [kind]: { ...previous[kind], login: result } });
+  function setLogin(kind: Provider, result: LoginState, fromPoll = false) {
+    setData((previous) => previous && (!fromPoll || previous[kind].login.status === "waiting")
+      ? { ...previous, [kind]: { ...previous[kind], login: result } } : previous);
   }
 
-  const loginPending = login?.status === "waiting";
+  const codexWaiting = data?.codex.login.status === "waiting";
+  const agyWaiting = data?.antigravity.login.status === "waiting";
   useEffect(() => {
-    if (!loginPending) return;
+    if (!codexWaiting && !agyWaiting) return;
     let stopped = false;
-    let timer = setTimeout(poll, 900);
-    async function poll() {
-      try {
-        const result = await api<LoginState>(`/providers/${provider}/login`);
-        if (stopped) return;
-        setLogin(provider, result);
-        if (result.status === "waiting") timer = setTimeout(poll, 900);
-        else {
-          onChanged();
-          void refresh(provider);
-        }
-      } catch (failure) { if (!stopped) setError(errorText(failure)); }
+    const timers = new Set<ReturnType<typeof setTimeout>>();
+    function schedule(kind: Provider) {
+      const timer = setTimeout(() => { timers.delete(timer); void poll(kind); }, 900);
+      timers.add(timer);
     }
-    return () => { stopped = true; clearTimeout(timer); };
-  }, [provider, loginPending, onChanged]);
+    async function poll(kind: Provider) {
+      try {
+        const result = await api<LoginState>(`/providers/${kind}/login`);
+        if (stopped) return;
+        setLogin(kind, result, true);
+        if (result.status === "waiting") schedule(kind);
+        else { onChanged(); void refresh(kind); }
+      } catch (failure) {
+        if (!stopped) {
+          setProbeErrors((previous) => ({ ...previous, [kind]: errorText(failure) }));
+          schedule(kind);
+        }
+      }
+    }
+    if (codexWaiting) schedule("codex");
+    if (agyWaiting) schedule("antigravity");
+    return () => { stopped = true; timers.forEach(clearTimeout); };
+  }, [codexWaiting, agyWaiting, onChanged, refresh]);
 
-  function change(fields: Partial<ProviderSettings>) {
-    if (!draft) return;
-    setError("");
-    setDrafts((previous) => ({ ...previous, [provider]: { ...draft, ...fields } }));
+  function changePath(kind: Provider, settings: ProviderSettings, key: keyof Paths, value: string) {
+    setDrafts((previous) => ({ ...previous, [kind]: { ...previous[kind] ?? pathsOf(settings), [key]: value } }));
   }
 
-  async function save() {
-    if (!draft || !dirty) return;
-    setPending(true);
-    setError("");
+  async function persist(fields: Partial<ProviderSettings>, mode: "instant" | "paths") {
+    if (!provider || !saved || operation.current || loginPending) return;
+    const kind = provider;
+    const next = { ...saved, ...fields };
+    operation.current = true;
+    setPending(mode);
+    function update(settings: ProviderSettings, nextLogin?: LoginState) {
+      setData((previous) => previous && { ...previous, [kind]: {
+        ...previous[kind], settings, ...(nextLogin ? { login: nextLogin } : {}),
+      } });
+    }
+    if (mode === "instant") update(next);
     try {
-      const result = await api<ProviderSettings>(`/providers/${provider}/settings`, draft);
-      setData((previous) => previous && { ...previous, [provider]: { settings: result, login: { status: "idle" } } });
-      setDrafts((previous) => ({ ...previous, [provider]: undefined }));
+      const result = await api<ProviderSettings>(`/providers/${provider}/settings`, next);
+      update(result, { status: "idle" });
+      if (mode === "paths") setDrafts((previous) => ({ ...previous, [provider]: undefined }));
+      setStatuses((previous) => ({ ...previous, [provider]: undefined }));
+      setProbeErrors((previous) => ({ ...previous, [provider]: undefined }));
       onChanged();
-      void refresh(provider);
-    } catch (failure) { setError(errorText(failure)); }
-    finally { setPending(false); }
+      if (result.enabled) void refresh(provider);
+      else {
+        ++probeIds.current[provider];
+        setChecking((previous) => ({ ...previous, [provider]: false }));
+      }
+      notify({ title: mode === "paths" ? "Paths saved" : "Settings saved" });
+    } catch (failure) {
+      if (mode === "instant") update(saved);
+      notify({ title: "Could not save settings", description: errorText(failure), type: "error" });
+    } finally { operation.current = false; setPending(undefined); }
   }
 
   async function signIn(cancel = false) {
-    setPending(true);
-    setError("");
+    if (!provider || operation.current) return;
+    operation.current = true;
+    setPending("login");
     try {
       const result = await api<LoginState>(`/providers/${provider}/${cancel ? "cancel-login" : "login"}`, {});
       setLogin(provider, result);
-      if (result.status !== "waiting") {
-        onChanged();
-        void refresh(provider);
-      }
-    } catch (failure) { setError(errorText(failure)); }
-    finally { setPending(false); }
+      if (result.status !== "waiting") { onChanged(); void refresh(provider); }
+    } catch (failure) {
+      notify({ title: cancel ? "Could not cancel sign-in" : "Could not start sign-in", description: errorText(failure), type: "error" });
+    } finally { operation.current = false; setPending(undefined); }
   }
 
-  const providerStatus = !saved?.enabled ? "Disabled"
-    : checking === provider || !status ? "Checking…"
-    : status.error ? "Connection failed"
-    : !status.available ? "CLI not found"
-    : connected ? "Connected" : "Not signed in";
+  const title = provider ? providerName[provider] : section === "shortcuts" ? "Shortcuts" : "General";
+  const subtitle = provider ? "Manage your local CLI and account connection."
+    : section === "shortcuts" ? "Move through your workspace with the keyboard." : "Manage appearance, permissions, and your local workspace.";
+  const blocked = !!pending || loginPending;
 
-  return <dialog className="settings-dialog" aria-labelledby="settings-title" {...dialog}>
-    <header className="settings-header">
-      <h2 id="settings-title">Settings</h2>
-      <button type="button" className="icon-button" aria-label="Close settings" disabled={pending || appearancePending}
-        onClick={() => dialog.ref.current?.close()}><X size={18} /></button>
-    </header>
-    <div className="settings-body">
-      <nav className="settings-nav" aria-label="Settings sections">
-        <button type="button" aria-current={general ? "page" : undefined} disabled={pending} onClick={() => setGeneral(true)}>
+  return <Dialog className="settings-dialog" title="Settings" close={close} pending={!!pending || appearancePending}>
+    <nav className="settings-nav" aria-label="Settings sections">
+      <h2>Settings</h2>
+      <div className="settings-nav-items">
+        <button type="button" aria-current={section === "general" ? "page" : undefined} disabled={!!pending} onClick={() => setSection("general")}>
           <Monitor size={17} /><span>General</span>
         </button>
+        <button type="button" aria-current={section === "shortcuts" ? "page" : undefined} disabled={!!pending} onClick={() => setSection("shortcuts")}>
+          <Keyboard size={17} /><span>Shortcuts</span>
+        </button>
         <h3>Providers</h3>
-        {providers.map((kind) => <button type="button" key={kind} aria-current={!general && provider === kind ? "page" : undefined}
-          disabled={pending} onClick={() => { setGeneral(false); select(kind); }}>
-          <ProviderMark provider={kind} small /><span>{providerName[kind]}</span>
-        </button>)}
-      </nav>
-      <div className="settings-detail">
-        {general ? <section className="general-settings">
-          <h3>General</h3>
-          <div className="settings-row">
-            <strong>Appearance</strong>
-            <div className="segments" role="group" aria-label="Appearance">
-              {themes.map((theme) => <button type="button" key={theme} aria-pressed={appearance === theme}
+        {providers.map((kind) => {
+          const info = connection(data?.[kind].settings, statuses[kind], checking[kind], probeErrors[kind]);
+          return <button key={kind} type="button" aria-current={section === kind ? "page" : undefined}
+            aria-label={`${providerName[kind]}, ${info.label}`} disabled={!!pending} onClick={() => setSection(kind)}>
+            <ProviderMark provider={kind} small /><span>{providerName[kind]}</span><i className="provider-dot" data-tone={info.tone} aria-hidden="true" />
+          </button>;
+        })}
+      </div>
+      <span className="settings-nav-foot">Baton Desktop</span>
+    </nav>
+    <section className="settings-main" aria-label={title}>
+      <header className="settings-header">
+        <div><h2>{title}</h2><p>{subtitle}</p></div>
+        <DialogClose disabled={!!pending || appearancePending} render={<IconButton label="Close settings"><X size={18} /></IconButton>} />
+      </header>
+      <div className="settings-detail" key={section}>
+        {section === "general" && <>
+          <section className="settings-card">
+            <h3>Appearance</h3>
+            {appearance === "system" && <p className="settings-help" role="status">Following system · {systemDark ? "Dark" : "Light"}</p>}
+            <div className="theme-choices" role="group" aria-label="Appearance">
+              {themes.map((theme) => <button key={theme} type="button" aria-pressed={appearance === theme}
                 disabled={appearancePending} onClick={() => void changeAppearance(theme)}>
-                {theme === "system" ? `System${appearance === "system" ? systemDark ? " (Dark)" : " (Light)" : ""}` : theme === "light" ? "Light" : "Dark"}
+                <span className="theme-preview" data-preview={theme} aria-hidden="true"><i /><b /><em /></span>
+                <span>{themeLabels[theme]}</span>
+                {appearance === theme && <Check size={13} className="theme-check" aria-hidden="true" />}
               </button>)}
             </div>
-          </div>
-          {appearanceError && <p className="provider-error" role="alert">{appearanceError}</p>}
-          <h4>Keyboard shortcuts</h4>
-          <dl className="settings-shortcuts">
-            <div><dt>New thread</dt><dd><kbd>{modifier}N</kbd></dd></div>
-            <div><dt>Open project</dt><dd><kbd>{modifier}O</kbd></dd></div>
-            <div><dt>Toggle sidebar</dt><dd><kbd>{modifier === "⌘" ? "⌘⇧" : "Ctrl+Shift+"}S</kbd></dd></div>
-            <div><dt>Open settings</dt><dd><kbd>{modifier},</kbd></dd></div>
-          </dl>
-        </section> : draft ? <form onSubmit={(event) => { event.preventDefault(); void save(); }}>
-          <div className="settings-provider">
+          </section>
+          <section className="settings-card">
+            <div className="settings-card-head">
+              <h3 id="permission-heading">Permission mode</h3>
+              <Select label="Permission mode" labelledBy="permission-heading" value={permissionMode} placeholder="Choose a mode"
+                className={`settings-permission ${permissionMode === "full-access" ? "full-access" : ""}`}
+                options={permissionOptions} disabled={!!pending} onChange={(mode) => void changePermission(mode)} />
+            </div>
+            <p className="settings-help">Applies the next time you send a message in any conversation.</p>
+          </section>
+          <section className="settings-card">
+            <div className="settings-card-head"><h3>Workspace</h3><span className="provider-status" data-tone="connected"><i className="provider-dot" data-tone="connected" /> Local</span></div>
+            <p className="settings-help">Projects and conversations are saved on this device. Codex and Antigravity connect through their local CLIs.</p>
+          </section>
+        </>}
+        {section === "shortcuts" && <Shortcuts modifier={modifier} />}
+        {provider && saved && draft && <form className="settings-provider-form" id="settings-provider-paths"
+          onSubmit={(event) => { event.preventDefault(); if (dirty) void persist(draft, "paths"); }}>
+          <section className="settings-card settings-provider">
             <ProviderMark provider={provider} />
-            <div><h3>{providerName[provider]}</h3><p>{provider === "codex" ? "Codex app-server" : "Antigravity ACP"}</p></div>
-            <label className="provider-toggle"><input type="checkbox" role="switch" className={switchFallback} {...{ switch: "" }} checked={draft.enabled}
-              onChange={(event) => change({ enabled: event.target.checked })} disabled={pending || loginPending} /> Enabled</label>
-          </div>
-          <section className="provider-auth" aria-label="Subscription authentication">
-            <div className="provider-auth-head"><h4>Subscription authentication</h4>
-              <span className={`provider-status${providerStatus === "Connected" ? " connected" : ""}`}>{providerStatus}</span></div>
-            <p>{connected && status?.authentication
+            <div><h3>{title}</h3><p className="settings-help">{provider === "codex" ? "Codex app-server" : "Antigravity ACP"}</p></div>
+            <div className="provider-toggle"><span>Enabled</span><Switch label={`Enable ${title}`} checked={saved.enabled}
+              disabled={blocked} onCheckedChange={(enabled) => void persist({ enabled }, "instant")} /></div>
+          </section>
+          <section className="settings-card provider-auth" aria-label="Subscription and connection">
+            <div className="settings-card-head">
+              <h3>Subscription &amp; Connection</h3>
+              <IconButton label="Check connection" disabled={!!pending || !saved.enabled || checking[provider]}
+                onClick={() => void refresh(provider)}><RefreshCw size={16} className={checking[provider] ? "spin" : undefined} /></IconButton>
+            </div>
+            {(() => {
+              const info = connection(saved, status, checking[provider], probeErrors[provider]);
+              return <span className="provider-status" data-tone={info.tone}><i className="provider-dot" data-tone={info.tone} />{info.label}</span>;
+            })()}
+            <p className="settings-help">{connected && status?.authentication
               ? `${authNames[status.authentication.type] ?? status.authentication.type}${status.authentication.plan ? " · " + status.authentication.plan : ""}`
-              : "Uses the sign-in stored by the local CLI."}</p>
-            {status?.error && <p className="provider-error" role="alert">{status.error}</p>}
-            {provider === "antigravity" && <label className="auth-method">
-              Account type <select value={draft.googleMethod} disabled={pending || loginPending}
-                onChange={(event) => change({ googleMethod: event.target.value as ProviderSettings["googleMethod"] })}>
-                <option value="oauth-personal">Personal Google Account</option>
-                <option value="oauth-business">Gemini Enterprise</option>
-              </select>
-            </label>}
-            {login?.status === "waiting" ? <>
-              <p role="status">Finish sign-in in your browser, then return to Baton.</p>
-              <div className="provider-actions">
-                {!!login.url && <a className="button primary" href={login.url} target="_blank" rel="noreferrer">Continue in browser <ArrowUpRight size={14} /></a>}
-                <button type="button" className="button" disabled={pending} onClick={() => void signIn(true)}>Cancel sign-in</button>
-              </div>
-            </> : <div className="provider-actions">
-              <button type="button" className="button" disabled={pending || dirty || !saved?.enabled} onClick={() => void signIn()}>
-                {provider === "codex" ? (status?.authentication?.type === "chatgpt" ? "Sign in again" : "Sign in with ChatGPT")
-                  : draft.googleMethod === "oauth-business" ? "Sign in with Gemini Enterprise" : "Sign in with Google"}
-              </button>
-              <button type="button" className="button" disabled={pending || dirty || checking === provider || !saved?.enabled}
-                onClick={() => { setError(""); void refresh(provider); }}>
-                {checking === provider ? <LoaderCircle size={14} className="spin" /> : <RefreshCw size={14} />} Check connection
-              </button>
+              : "Uses the account signed in through the local CLI."}</p>
+            {(probeErrors[provider] || status?.error) && <p className="provider-error" role="alert">{probeErrors[provider] || status?.error}</p>}
+            {provider === "antigravity" && <div className="settings-account">
+              <h4 id="settings-account-type">Account type</h4>
+              <RadioChoices label="Account type" labelledBy="settings-account-type" className="radio-cards"
+                value={saved.googleMethod} options={accountTypes} disabled={blocked}
+                onChange={(googleMethod) => void persist({ googleMethod }, "instant")} />
             </div>}
-            {dirty && <p className="settings-hint">Save changes before signing in or checking the connection.</p>}
+            {login?.status === "waiting" ? <div className="provider-waiting">
+              <p role="status"><span className="working-dot" /> Finish sign-in in your browser.</p>
+              <div className="provider-actions">
+                {login.url && <a className="button primary" href={login.url} target="_blank" rel="noreferrer">Continue in browser <ArrowUpRight size={14} /></a>}
+                <Button disabled={!!pending} onClick={() => void signIn(true)}>Cancel sign-in</Button>
+              </div>
+            </div> : <div className="provider-actions">
+              <Button variant={connected ? "secondary" : "primary"} loading={pending === "login"}
+                disabled={!!pending || !saved.enabled} onClick={() => void signIn()}>
+                {connected ? "Sign in again" : provider === "codex" ? "Sign in with ChatGPT"
+                  : saved.googleMethod === "oauth-business" ? "Sign in with Gemini Enterprise" : "Sign in with Google"}
+              </Button>
+            </div>}
             {login?.status === "failed" && <p className="provider-error" role="alert">{login.error}</p>}
           </section>
-          <div className="settings-fields">
-            <label>CLI executable <input autoComplete="off" value={draft.executable} title="Optional absolute path to the CLI"
-              placeholder={provider === "codex" ? "Use codex from PATH" : "Use agy from PATH"} disabled={pending || loginPending}
-              onChange={(event) => change({ executable: event.target.value })} /></label>
-            <label>{provider === "codex" ? "Codex home" : "Gemini directory"} <input autoComplete="off" value={draft.home} title="Optional absolute path to the configuration directory"
-              placeholder={provider === "codex" ? "~/.codex" : "~/.gemini"} disabled={pending || loginPending}
-              onChange={(event) => change({ home: event.target.value })} /></label>
-            {provider === "antigravity" && <label>Application data directory <input autoComplete="off" value={draft.appDataDir}
-              placeholder="antigravity-cli" disabled={pending || loginPending}
-              onChange={(event) => change({ appDataDir: event.target.value })} /></label>}
-          </div>
-          {error && <p className="provider-error" role="alert">{error}</p>}
-          <div className="settings-footer"><button className="button primary" disabled={pending || loginPending || !dirty}>Save changes</button></div>
-        </form> : error ? <p className="provider-error" role="alert">{error}</p> : <p className="settings-loading"><LoaderCircle className="spin" size={17} /> Loading providers…</p>}
+          <Collapsible className="settings-card settings-advanced" defaultOpen={hasPaths(saved) || dirty}
+            label={<><strong>CLI &amp; Directories</strong><span>{hasPaths(draft) ? "Custom paths" : "Using defaults"}</span></>}>
+            <div className="settings-fields">
+              <PathInput label="CLI executable" value={draft.executable} placeholder={provider === "codex" ? "Use codex from PATH" : "Use agy from PATH"}
+                disabled={blocked} browse="file" onChange={(value) => changePath(provider, saved, "executable", value)} />
+              <PathInput label={provider === "codex" ? "Codex home" : "Gemini directory"} value={draft.home}
+                placeholder={provider === "codex" ? "~/.codex" : "~/.gemini"} disabled={blocked} browse="directory"
+                onChange={(value) => changePath(provider, saved, "home", value)} />
+              {provider === "antigravity" && <PathInput label="Application data directory name" value={draft.appDataDir}
+                placeholder="antigravity-cli" disabled={blocked} maxLength={100} onChange={(value) => changePath(provider, saved, "appDataDir", value)} />}
+            </div>
+          </Collapsible>
+        </form>}
+        {provider && !saved && (loadError ? <section className="settings-card">
+          <p className="provider-error" role="alert">{loadError}</p><Button onClick={() => void load()}>Retry</Button>
+        </section> : <p role="status" className="settings-help">Loading providers…</p>)}
       </div>
-    </div>
-  </dialog>;
+      {provider && dirty && <div className="settings-savebar">
+        <span>Unsaved path changes</span>
+        <Button variant="ghost" disabled={!!pending} onClick={() => setDrafts((previous) => ({ ...previous, [provider]: undefined }))}>Discard</Button>
+        <Button form="settings-provider-paths" type="submit" variant="primary" loading={pending === "paths"} disabled={blocked}>Save changes</Button>
+      </div>}
+    </section>
+  </Dialog>;
 }

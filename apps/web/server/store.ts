@@ -2,13 +2,15 @@ import { createHash, randomUUID } from "node:crypto";
 import { chmodSync, mkdirSync } from "node:fs";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
-import type { NativeTranscriptTurn } from "@baton/harness";
-import type { Activity, Change, NativeSessionRecord, Opened, Project, Provider, ProviderSettings, Thread, Turn, Workspace } from "../src/types.ts";
+import type { NativeTranscriptTurn, PermissionMode } from "@baton/harness";
+import type { Activity, Change, ImageAttachment, NativeSessionRecord, Opened, Project, Provider, ProviderSettings, Thread, Turn, Workspace } from "../src/types.ts";
 
-type TurnRow = Omit<Turn, "activities" | "changes" | "external"> & {
+export type StoredImage = ImageAttachment & { data: Uint8Array };
+type TurnRow = Omit<Turn, "activities" | "changes" | "external" | "images"> & {
   activities: string;
   changes: string;
   external: number | null;
+  images: string;
 };
 type NativeOrigin = {
   id: string;
@@ -55,8 +57,16 @@ export class Store {
         status TEXT NOT NULL, error TEXT, createdAt INTEGER NOT NULL, completedAt INTEGER
       );
       CREATE INDEX IF NOT EXISTS turns_thread ON turns(threadId, createdAt);
+      CREATE TABLE IF NOT EXISTS turn_images (
+        id TEXT PRIMARY KEY, turnId TEXT NOT NULL REFERENCES turns(id) ON DELETE CASCADE, name TEXT NOT NULL,
+        mimeType TEXT NOT NULL, data BLOB NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS turn_images_turn ON turn_images(turnId);
       CREATE TABLE IF NOT EXISTS provider_settings (provider TEXT PRIMARY KEY, settings TEXT NOT NULL);
       CREATE TABLE IF NOT EXISTS appearance (id INTEGER PRIMARY KEY CHECK (id = 1), theme TEXT NOT NULL CHECK (theme IN ('light', 'dark')));
+      CREATE TABLE IF NOT EXISTS permissions (
+        id INTEGER PRIMARY KEY CHECK (id = 1), mode TEXT NOT NULL CHECK (mode IN ('auto', 'full-access'))
+      );
       CREATE TABLE IF NOT EXISTS harness_sessions (
         threadId TEXT NOT NULL REFERENCES threads(id), provider TEXT NOT NULL, profile TEXT NOT NULL,
         nativeSessionId TEXT NOT NULL, throughTurnId TEXT REFERENCES turns(id),
@@ -78,6 +88,15 @@ export class Store {
   saveTheme(theme: "system" | "light" | "dark"): void {
     if (theme === "system") this.#db.exec("DELETE FROM appearance WHERE id = 1");
     else this.#db.prepare("INSERT OR REPLACE INTO appearance VALUES (1, ?)").run(theme);
+  }
+
+  permissionMode(): PermissionMode {
+    const mode = this.#db.prepare("SELECT mode FROM permissions WHERE id = 1").get()?.mode;
+    return mode === "full-access" ? "full-access" : "auto";
+  }
+
+  savePermissionMode(mode: PermissionMode): void {
+    this.#db.prepare("INSERT OR REPLACE INTO permissions VALUES (1, ?)").run(mode);
   }
 
   providerSettings(provider: Provider): Partial<ProviderSettings> {
@@ -109,17 +128,29 @@ export class Store {
 
   turns(threadId: string): Turn[] {
     const rows = this.#db.prepare(`
-      SELECT turns.*, native_turn_origins.external FROM turns
+      SELECT turns.*, native_turn_origins.external, (
+        SELECT json_group_array(json_object('id', id, 'name', name, 'mimeType', mimeType))
+        FROM (SELECT id, name, mimeType FROM turn_images WHERE turnId = turns.id ORDER BY rowid)
+      ) AS images FROM turns
       LEFT JOIN native_turn_origins ON native_turn_origins.turnId = turns.id
       WHERE threadId = ? ORDER BY turns.rowid
     `)
       .all(threadId) as TurnRow[];
-    return rows.map(({ external, ...row }) => ({
+    return rows.map(({ external, images, ...row }) => ({
       ...row,
       activities: JSON.parse(row.activities) as Activity[],
       changes: JSON.parse(row.changes) as Change[],
       ...(external ? { external: true as const } : {}),
+      ...(images !== "[]" ? { images: JSON.parse(images) as ImageAttachment[] } : {}),
     }));
+  }
+
+  image(id: string): StoredImage | undefined {
+    return this.#db.prepare("SELECT id, name, mimeType, data FROM turn_images WHERE id = ?").get(id) as StoredImage | undefined;
+  }
+
+  turnImages(turnId: string): StoredImage[] {
+    return this.#db.prepare("SELECT id, name, mimeType, data FROM turn_images WHERE turnId = ? ORDER BY rowid").all(turnId) as StoredImage[];
   }
 
   nativeSession(threadId: string, provider: Provider, profile: string): NativeSessionRecord | undefined {
@@ -289,7 +320,7 @@ export class Store {
     }
   }
 
-  start(turn: Turn, projectId: string): boolean {
+  start(turn: Turn, projectId: string, images: StoredImage[] = []): boolean {
     this.#db.exec("BEGIN IMMEDIATE");
     try {
       if (this.thread(turn.threadId)?.projectId !== projectId) {
@@ -298,7 +329,7 @@ export class Store {
       }
       const parent = this.#db.prepare("SELECT id FROM turns WHERE threadId = ? ORDER BY rowid DESC LIMIT 1").get(turn.threadId);
       if (!parent) {
-        const title = turn.prompt.replace(/\s+/g, " ").trim();
+        const title = turn.prompt.replace(/\s+/g, " ").trim() || images[0]?.name || "New thread";
         this.#db.prepare("UPDATE threads SET title = ? WHERE id = ?")
           .run(title.length > 38 ? title.slice(0, 37) + "…" : title, turn.threadId);
       }
@@ -307,6 +338,10 @@ export class Store {
           changes, status, error, createdAt, completedAt) VALUES (?, ?, ?, ?, ?, ?, ?, '', '[]', '[]', ?, NULL, ?, NULL)
       `).run(turn.id, turn.parentId, turn.threadId, turn.provider, turn.model, turn.modelLabel,
         turn.prompt, turn.status, turn.createdAt);
+      for (const { id, name, mimeType, data } of images) {
+        this.#db.prepare("INSERT INTO turn_images (id, turnId, name, mimeType, data) VALUES (?, ?, ?, ?, ?)")
+          .run(id, turn.id, name, mimeType, data);
+      }
       this.#db.exec("COMMIT");
       return true;
     } catch (error) {

@@ -1,6 +1,6 @@
 import { JsonlRpc, RpcError } from "./rpc.ts";
 
-export type Model = { id: string; label: string; isDefault?: boolean; reasoning?: string[] };
+export type Model = { id: string; label: string; isDefault?: boolean; reasoning?: string[]; defaultReasoning?: string };
 export type Probe = {
   available: boolean;
   signedIn: boolean;
@@ -22,9 +22,12 @@ export type NativeTranscriptTurn = {
   createdAt?: number;
   completedAt?: number;
 };
-export type TurnInput = { prompt: string; inlineContext?: string };
-export const formatTurnPrompt = ({ prompt, inlineContext }: TurnInput): string =>
-  inlineContext ? `${inlineContext}\n\nCurrent request:\n${prompt}` : prompt;
+export type PromptImage = { mimeType: string; data: Uint8Array };
+export type TurnInput = { prompt: string; inlineContext?: string; images?: PromptImage[] };
+export function formatTurnPrompt({ prompt, inlineContext, images }: TurnInput): string {
+  const text = !prompt.trim() && images?.length ? "See the attached images." : prompt;
+  return inlineContext ? `${inlineContext}\n\nCurrent request:\n${text}` : text;
+}
 export type ApprovalDecision = "allow" | "deny" | "cancel";
 export type PermissionMode = "auto" | "full-access";
 export type SessionOpenOptions = { restoreArchived?: boolean };
@@ -101,7 +104,7 @@ export abstract class Session implements HarnessSession {
 
   async *startTurn(input: TurnInput): AsyncGenerator<TurnEvent> {
     this.assertIdle();
-    if (!input.prompt.trim()) throw new Error("A turn requires a prompt");
+    if (!input.prompt.trim() && !input.images?.length) throw new Error("A turn requires a prompt or image");
     const turn = { events: [] as TurnEvent[], wake: Promise.withResolvers<void>(), finished: false, error: undefined as Error | undefined };
     this.#turn = turn;
     const started = this.begin(input).catch((error: Error) => this.#finish(error));

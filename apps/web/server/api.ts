@@ -4,11 +4,14 @@ import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 import { z } from "zod";
 import { formatTurnPrompt, NativeSessionUnavailableError, type HarnessDriver, type HarnessSession, type HistoryItem, type PermissionMode } from "@baton/harness";
+import { imageTypes, maxImageBytes, maxImages, type ImageType } from "../src/images.ts";
 import type { Catalog, Interaction, LoginState, NativeSessionRecord, NativeSyncResult, Project, Provider, ProviderStatus, StreamMessage, Thread, Turn } from "../src/types.ts";
 import { changesBetween, locateProject, scratchProject, snapshot } from "./git.ts";
 import { configuredDriver, defaultProviderSettings, nativeLink, providerConfig, providerId, providerProfile } from "./providers.ts";
-import { Store } from "./store.ts";
+import { Store, type StoredImage } from "./store.ts";
 
+const permissionModes = z.enum(["auto", "full-access"]);
+const maxEncodedImageBytes = Math.ceil(maxImageBytes / 3) * 4;
 const newTurn = z.object({
   threadId: z.string().uuid(),
   projectId: z.uuid().optional(),
@@ -16,9 +19,15 @@ const newTurn = z.object({
   model: z.string().max(250).default(""),
   modelLabel: z.string().trim().min(1).max(250),
   reasoning: z.string().max(40).optional(),
-  permissionMode: z.enum(["auto", "full-access"]).default("auto"),
+  permissionMode: permissionModes.optional(),
   resumeCodexThread: z.uuid().optional(),
-  prompt: z.string().trim().min(1).max(25_000),
+  retryTurnId: z.uuid().optional(),
+  prompt: z.string().trim().max(25_000),
+  images: z.array(z.object({
+    name: z.string().trim().min(1).max(255),
+    mimeType: z.enum(imageTypes),
+    data: z.string().min(1).max(maxEncodedImageBytes),
+  })).max(maxImages).default([]),
 });
 const threadProject = z.object({ projectId: z.uuid() });
 const response = z.object({
@@ -41,10 +50,13 @@ type Active = {
 type LoginJob = { state: LoginState; controller: AbortController; settled: PromiseWithResolvers<void> };
 
 class HttpError extends Error {
-  status: number;
-  constructor(status: number, message: string) {
+  readonly status: number;
+  readonly code?: string;
+
+  constructor(status: number, message: string, code?: string) {
     super(message);
     this.status = status;
+    this.code = code;
   }
 }
 
@@ -53,13 +65,13 @@ function json(res: ServerResponse, body: unknown, status = 200): void {
   res.end(JSON.stringify(body));
 }
 
-async function body(req: IncomingMessage): Promise<unknown> {
+async function body(req: IncomingMessage, maxBytes = 128_000): Promise<unknown> {
   if (!req.headers["content-type"]?.startsWith("application/json")) throw new HttpError(415, "Send JSON.");
   const chunks: Buffer[] = [];
   let bytes = 0;
   for await (const chunk of req.iterator({ destroyOnReturn: false })) {
     bytes += (chunk as Buffer).length;
-    if (bytes > 128_000) throw new HttpError(413, "Request is too large.");
+    if (bytes > maxBytes) throw new HttpError(413, "Request is too large.");
     chunks.push(chunk);
   }
   try {
@@ -67,6 +79,32 @@ async function body(req: IncomingMessage): Promise<unknown> {
   } catch {
     throw new HttpError(400, "Invalid JSON.");
   }
+}
+
+function matchesImageType(data: Buffer, mimeType: ImageType): boolean {
+  if (mimeType === "image/png") {
+    return data.length >= 24 && data.subarray(0, 8).equals(Buffer.from("89504e470d0a1a0a", "hex"))
+      && data.toString("latin1", 12, 16) === "IHDR";
+  }
+  if (mimeType === "image/jpeg") {
+    return data.length >= 5 && data[0] === 0xff && data[1] === 0xd8 && data[2] === 0xff
+      && data.at(-2) === 0xff && data.at(-1) === 0xd9;
+  }
+  return data.length >= 16 && data.toString("latin1", 0, 4) === "RIFF" && data.toString("latin1", 8, 12) === "WEBP"
+    && data.readUInt32LE(4) + 8 === data.length;
+}
+
+function decodeImages(images: z.infer<typeof newTurn>["images"]): StoredImage[] {
+  let total = 0;
+  return images.map(({ name, mimeType, data: encoded }) => {
+    const data = Buffer.from(encoded, "base64");
+    total += data.length;
+    if (total > maxImageBytes) throw new HttpError(413, "Images must be 5 MB or less in total.");
+    if (data.toString("base64") !== encoded || !matchesImageType(data, mimeType)) {
+      throw new HttpError(400, "Use a valid PNG, JPEG, or WebP image.");
+    }
+    return { id: randomUUID(), name, mimeType, data };
+  });
 }
 
 function errorMessage(error: unknown): string {
@@ -78,7 +116,7 @@ function historyItems(turns: Turn[]): HistoryItem[] {
     const files = turn.changes.slice(0, 12).map((change) =>
       `${change.path} (+${change.additions}/-${change.deletions})`);
     return [
-      { role: "user", text: turn.prompt.slice(0, 4_000) },
+      { role: "user", text: turn.prompt.slice(0, 4_000) + (turn.images?.length ? "\n[Images were attached to this message.]" : "") },
       { role: "assistant", text: turn.answer.slice(-4_000) || "Turn completed." },
       ...(files.length ? [{ role: "user" as const, text: `Git changes from that turn: ${files.join(", ")}` }] : []),
     ];
@@ -239,7 +277,7 @@ export function createApi(options: {
     const existing = syncing.get(project.id);
     if (existing?.threadId === thread.id) return existing.result;
     if (existing || [...active.values()].some((run) => run.projectId === project.id)) {
-      throw new HttpError(409, "Finish the current operation in this repository before syncing.");
+      throw new HttpError(409, "Finish the current operation in this repository before syncing.", "repository_busy");
     }
     const result = (async () => {
       let changed = 0;
@@ -280,6 +318,11 @@ export function createApi(options: {
 
   async function serveTurn(input: z.infer<typeof newTurn>, res: ServerResponse): Promise<void> {
     const { thread, project } = projectsThread(input.threadId);
+    let images = decodeImages(input.images);
+    if (input.retryTurnId && (!input.resumeCodexThread || images.length)) {
+      throw new HttpError(400, "Retry with the original message attachments.");
+    }
+    if (!input.prompt && !images.length && !input.retryTurnId) throw new HttpError(400, "Enter a message or attach an image.");
     if (input.projectId && input.projectId !== project.id) {
       throw new HttpError(409, "This thread changed projects. Reopen it before sending a message.");
     }
@@ -296,6 +339,10 @@ export function createApi(options: {
     if ([...active.values()].some((run) => run.projectId === project.id)) {
       throw new HttpError(409, "Another turn is running in this repository.");
     }
+    const permissionMode = store.permissionMode();
+    if (input.permissionMode && input.permissionMode !== permissionMode) {
+      throw new HttpError(409, "The global permission mode changed. Review the displayed mode and send again.", "permission_mode_changed");
+    }
     const profile = providerProfile(input.provider, settings(input.provider));
     const linkedSession = store.nativeSession(thread.id, input.provider, profile);
     if (input.resumeCodexThread && (input.provider !== "codex"
@@ -303,10 +350,19 @@ export function createApi(options: {
       throw new HttpError(409, "This Baton thread is no longer linked to the Codex conversation you are retrying.");
     }
     const chain = store.turns(thread.id);
+    if (input.retryTurnId) {
+      const original = chain.find(({ id }) => id === input.retryTurnId);
+      if (!original || original.provider !== "codex" || original.prompt !== input.prompt) {
+        throw new HttpError(409, "The original Codex message is unavailable for retry.");
+      }
+      images = store.turnImages(original.id).map((image) => ({ ...image, id: randomUUID() }));
+      if (!input.prompt && !images.length) throw new HttpError(400, "Enter a message or attach an image.");
+    }
     const previous = chain.filter(({ status }) => status === "completed");
     const turn: Turn = {
       id: randomUUID(), parentId: chain.at(-1)?.id ?? null, threadId: thread.id,
       provider: input.provider, model: input.model, modelLabel: input.modelLabel, prompt: input.prompt,
+      ...(images.length ? { images: images.map(({ id, name, mimeType }) => ({ id, name, mimeType })) } : {}),
       answer: "", activities: [], changes: [], status: "running", error: null,
       createdAt: Date.now(), completedAt: null,
     };
@@ -317,7 +373,7 @@ export function createApi(options: {
         if (!res.destroyed && !res.writableEnded) res.write(JSON.stringify(event) + "\n");
       },
     };
-    if (!store.start(turn, project.id)) throw new HttpError(409, "This thread changed while the turn was starting.");
+    if (!store.start(turn, project.id, images)) throw new HttpError(409, "This thread changed while the turn was starting.");
     active.set(turn.id, run);
     res.writeHead(200, {
       "Content-Type": "application/x-ndjson; charset=utf-8",
@@ -335,7 +391,7 @@ export function createApi(options: {
     try {
       before = await snapshot(project.path);
       run.signal.signal.throwIfAborted();
-      if (entry && (entry.permissionMode !== input.permissionMode
+      if (entry && (entry.permissionMode !== permissionMode
         || (input.resumeCodexThread && entry.session.nativeSessionId !== input.resumeCodexThread))) {
         const previousSession = entry.session;
         entry = undefined;
@@ -346,7 +402,7 @@ export function createApi(options: {
       if (!entry) {
         let saved = linkedSession;
         const harness = driver(input.provider);
-        const session = await harness.openSession(project.path, saved?.nativeSessionId, input.permissionMode, {
+        const session = await harness.openSession(project.path, saved?.nativeSessionId, permissionMode, {
           restoreArchived: !!input.resumeCodexThread,
         }).catch((error: unknown) => {
           if (input.resumeCodexThread) {
@@ -355,13 +411,15 @@ export function createApi(options: {
           if (!saved || !(error instanceof NativeSessionUnavailableError)) throw error;
           run.signal.signal.throwIfAborted();
           saved = undefined;
+          const label = "Replaced unavailable native session";
           turn.activities.push({
-            kind: "tool", label: "Replaced unavailable native session",
+            kind: "tool", label,
             detail: "Baton will restore recent history into a new session.",
           });
-          return harness.openSession(project.path, undefined, input.permissionMode);
+          run.send({ type: "activity", label });
+          return harness.openSession(project.path, undefined, permissionMode);
         });
-        entry = { session, permissionMode: input.permissionMode, record: saved ?? {
+        entry = { session, permissionMode, record: saved ?? {
           threadId: thread.id, provider: input.provider, profile,
           nativeSessionId: session.nativeSessionId, throughTurnId: null,
         } };
@@ -384,7 +442,7 @@ export function createApi(options: {
       run.signal.signal.throwIfAborted();
       const inlineContext = delta.length && !entry.session.injectHistory
         ? `Prior turns from the same thread (JSON):\n${JSON.stringify(delta)}` : undefined;
-      const turnInput = { prompt: input.prompt, inlineContext };
+      const turnInput = { prompt: input.prompt, inlineContext, ...(images.length ? { images } : {}) };
       origin = { wirePrompt: formatTurnPrompt(turnInput) };
       for await (const event of entry.session.startTurn(turnInput)) {
         run.signal.signal.throwIfAborted();
@@ -401,9 +459,13 @@ export function createApi(options: {
           turn.status = event.status;
           turn.error = event.error || null;
           origin.nativeKey = event.nativeTurnId;
-        } else if ("label" in event && turn.activities.length < 40 && event.label !== "Command output") {
-          const payload = JSON.stringify(event.data);
-          turn.activities.push({ kind: event.kind, label: event.label.slice(0, 160), detail: payload?.slice(0, 2_000) });
+        } else if ("label" in event && event.label !== "Command output") {
+          const label = event.label.slice(0, 160);
+          if (label !== "Tool update") run.send({ type: "activity", label });
+          if (turn.activities.length < 40) {
+            const payload = JSON.stringify(event.data);
+            turn.activities.push({ kind: event.kind, label, detail: payload?.slice(0, 2_000) });
+          }
         }
       }
       if (turn.status === "running") throw new Error("The provider ended without a completed turn.");
@@ -453,6 +515,17 @@ export function createApi(options: {
     const url = new URL(req.url!, `http://${host}`);
     const path = url.pathname.split("/").filter(Boolean);
     if (req.method === "GET") {
+      if (url.pathname === "/api/permissions") return json(res, { permissionMode: store.permissionMode() });
+      if (path[1] === "images" && path.length === 3) {
+        const image = store.image(z.uuid().parse(path[2]));
+        if (!image) throw new HttpError(404, "Image not found.");
+        res.writeHead(200, {
+          "Content-Type": image.mimeType, "Content-Length": image.data.length, "Cache-Control": "no-store",
+          "X-Content-Type-Options": "nosniff", "Cross-Origin-Resource-Policy": "same-origin",
+        });
+        res.end(image.data);
+        return;
+      }
       if (path.length === 1) return json(res, store.workspace());
       if (path[1] === "providers") {
         if (path.length === 2) return json(res, Object.fromEntries(providerId.options.map((provider) => [
@@ -477,7 +550,12 @@ export function createApi(options: {
       if (req.headers["x-baton"] !== "1" || (req.headers.origin && req.headers.origin !== `http://${host}`)) {
         throw new HttpError(403, "This request must come from the local Baton app.");
       }
-      const data = await body(req);
+      const data = await body(req, path[1] === "turns" && path.length === 2 ? maxEncodedImageBytes + 256_000 : undefined);
+      if (url.pathname === "/api/permissions") {
+        const config = z.object({ permissionMode: permissionModes }).parse(data);
+        store.savePermissionMode(config.permissionMode);
+        return json(res, config);
+      }
       if (options.desktop && url.pathname === "/api/appearance") {
         const { theme } = z.object({ theme: z.enum(["system", "light", "dark"]) }).parse(data);
         store.saveTheme(theme);
@@ -580,7 +658,10 @@ export function createApi(options: {
       void route(req, res).catch((error: unknown) => {
         if (res.headersSent || res.destroyed) return res.end();
         const status = error instanceof HttpError ? error.status : error instanceof z.ZodError ? 400 : 500;
-        json(res, { error: error instanceof z.ZodError ? "Check the request fields and try again." : errorMessage(error) }, status);
+        json(res, {
+          error: error instanceof z.ZodError ? "Check the request fields and try again." : errorMessage(error),
+          code: error instanceof HttpError ? error.code : undefined,
+        }, status);
       });
     },
     close(): Promise<void> {

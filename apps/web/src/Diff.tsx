@@ -1,5 +1,7 @@
 import { useState } from "react";
-import { Check, CodeXml, Copy, FileCode2, GitCompareArrows, PanelRightClose } from "lucide-react";
+import { CodeXml, Copy, FileCode2, GitCompareArrows, PanelRightClose } from "lucide-react";
+import { IconButton, SegmentedControl, Tooltip } from "./components/ui/Controls.tsx";
+import { useCopy } from "./components/ui/Feedback.tsx";
 import type { Change } from "./types.ts";
 
 export function totals(changes: Change[]) {
@@ -15,7 +17,7 @@ export function Stat({ additions, deletions }: { additions: number; deletions: n
 export function Diff({ changes, close, overlay }: { changes: Change[]; close: () => void; overlay: boolean }) {
   const [path, setPath] = useState(changes[0]?.path);
   const [changedOnly, setChangedOnly] = useState(false);
-  const [copy, setCopy] = useState("Copy patch");
+  const copy = useCopy();
   const chosen = changes.find((file) => file.path === path) ?? changes[0];
   const hasHunks = /^@@ /m.test(chosen?.patch ?? "");
   let oldLine = 0;
@@ -24,7 +26,7 @@ export function Diff({ changes, close, overlay }: { changes: Change[]; close: ()
     <aside className="diff-panel" aria-label="Git changes">
       <header className="diff-header" data-tauri-drag-region={overlay ? "deep" : undefined}>
         <div className="diff-title"><GitCompareArrows size={17} /><h2>Changes</h2><span className="count">{changes.length}</span></div>
-        <button className="icon-button" onClick={close} title="Close changes" aria-label="Close changes"><PanelRightClose size={17} /></button>
+        <IconButton onClick={close} label="Close changes"><PanelRightClose size={17} /></IconButton>
       </header>
       {chosen ? <>
         <div className="files">
@@ -33,24 +35,20 @@ export function Diff({ changes, close, overlay }: { changes: Change[]; close: ()
             const segments = file.path.split("/");
             const name = segments.pop();
             return (
-              <button type="button" key={file.path} className={file.path === chosen.path ? "file-row picked" : "file-row"}
-                aria-pressed={file.path === chosen.path} title={file.path} onClick={() => { setPath(file.path); setCopy("Copy patch"); }}>
+              <Tooltip key={file.path} text={file.path}><button type="button" className={file.path === chosen.path ? "file-row picked" : "file-row"}
+                aria-pressed={file.path === chosen.path} onClick={() => setPath(file.path)}>
                 <FileCode2 size={16} className="file-icon" />
                 <span className="file-label"><strong>{name}</strong>{segments.length > 0 && <small>{segments.join("/")}</small>}</span>
                 <Stat {...file} />
-              </button>
+              </button></Tooltip>
             );
           })}
         </div>
         {!!chosen.patch && <div className="diff-toolbar">
-          {hasHunks && <div className="segments" role="group" aria-label="Lines to show">
-            <button aria-pressed={!changedOnly} onClick={() => setChangedOnly(false)}>Unified</button>
-            <button aria-pressed={changedOnly} onClick={() => setChangedOnly(true)}>Changed only</button>
-          </div>}
-          <button className="icon-button" title={copy} aria-label={copy} onClick={async () => {
-            try { await navigator.clipboard.writeText(chosen.patch); setCopy("Copied"); }
-            catch { setCopy("Clipboard unavailable"); }
-          }}>{copy === "Copied" ? <Check size={15} /> : <Copy size={15} />}</button>
+          {hasHunks && <SegmentedControl label="Lines to show" value={changedOnly ? "changed" : "unified"}
+            options={[{ value: "unified", label: "Unified" }, { value: "changed", label: "Changed only" }]}
+            onChange={(mode) => setChangedOnly(mode === "changed")} />}
+          <IconButton label="Copy patch" onClick={() => void copy(chosen.patch, "Patch copied")}><Copy size={15} /></IconButton>
         </div>}
         <div className="patch">
           <div className="patch-title"><CodeXml size={15} /><span>{chosen.path.split("/").pop()}</span></div>

@@ -120,6 +120,7 @@ fn setup(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
 
     let window = WebviewWindowBuilder::new(app, "main", WebviewUrl::External(page))
         .title("Baton")
+        .disable_drag_drop_handler()
         .theme(endpoint.theme)
         .inner_size(1380.0, 880.0)
         .min_inner_size(760.0, 530.0)

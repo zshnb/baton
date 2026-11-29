@@ -15,6 +15,7 @@ const catalog = z.object({
   data: z.array(z.object({
     id: z.string(), displayName: z.string(), isDefault: z.boolean(), hidden: z.boolean().optional(),
     supportedReasoningEfforts: z.array(z.object({ reasoningEffort: z.string() })).optional(),
+    defaultReasoningEffort: z.string().nullish(),
   })),
   nextCursor: z.string().nullish(),
 });
@@ -86,6 +87,7 @@ export class CodexDriver implements HarnessDriver {
             label: entry.displayName,
             isDefault: entry.isDefault,
             reasoning: entry.supportedReasoningEfforts?.map((effort) => effort.reasoningEffort),
+            defaultReasoning: entry.defaultReasoningEffort ?? undefined,
           });
         }
         cursor = page.nextCursor;
@@ -202,7 +204,8 @@ export class CodexDriver implements HarnessDriver {
     try {
       do {
         const page = historyPage.parse(await rpc.request("thread/turns/list", {
-          threadId: nativeSessionId, cursor, limit: 8, sortDirection: "asc", itemsView: "full",
+          // Full pages can contain image data URLs. Keep Baton image turns below the RPC frame limit.
+          threadId: nativeSessionId, cursor, limit: 2, sortDirection: "asc", itemsView: "full",
         }));
         for (const native of page.data) {
           if (native.status === "inProgress") throw new Error("Finish the running turn in Codex before syncing it.");
@@ -280,7 +283,12 @@ class HarnessSessionCodex extends Session {
     const text = formatTurnPrompt(input);
     const request = this.rpc.request("turn/start", {
       threadId: this.nativeSessionId,
-      input: [{ type: "text", text, text_elements: [] }],
+      input: [
+        { type: "text", text, text_elements: [] },
+        ...(input.images ?? []).map(({ mimeType, data }) => ({
+          type: "image", url: `data:${mimeType};base64,${Buffer.from(data).toString("base64")}`,
+        })),
+      ],
       model: this.#model,
       effort: this.#reasoning,
     });
@@ -335,7 +343,10 @@ class HarnessSessionCodex extends Session {
       const item = z.looseObject({ type: z.string() }).parse(params.item);
       if (["userMessage", "agentMessage", "reasoning"].includes(item.type)) return;
       const kind = item.type === "commandExecution" ? "command" : item.type === "fileChange" ? "file_change" : "tool";
-      this.emit({ kind, label: item.type, data: { phase: method.split("/")[1], ...item } });
+      const label = kind === "command" && typeof item.command === "string" ? `Command: ${item.command}`
+        : typeof item.tool === "string" ? item.tool
+        : item.type.replace(/([a-z])([A-Z])/g, "$1 $2").replace(/^./, (first) => first.toUpperCase());
+      this.emit({ kind, label, data: { phase: method.split("/")[1], ...item } });
     }
   }
 

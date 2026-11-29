@@ -1,16 +1,29 @@
 import type { StreamMessage } from "./types.ts";
 
+export class ApiError extends Error {
+  readonly code?: string;
+
+  constructor(message: string, code?: string) {
+    super(message);
+    this.code = code;
+  }
+}
+
 function requestOptions(payload: unknown): RequestInit {
   return payload === undefined ? {} : {
     method: "POST", headers: { "Content-Type": "application/json", "X-Baton": "1" }, body: JSON.stringify(payload),
   };
 }
 
+export function apiUrl(path: string): string {
+  return new URL(`api${path}`, document.baseURI).href;
+}
+
 async function request(path: string, payload?: unknown): Promise<Response> {
-  const result = await fetch(new URL(`api${path}`, document.baseURI), requestOptions(payload));
+  const result = await fetch(apiUrl(path), requestOptions(payload));
   if (result.ok) return result;
-  const body = await result.json().catch(() => ({})) as { error?: string };
-  throw new Error(body.error || `Baton returned HTTP ${result.status}.`);
+  const body = await result.json().catch(() => ({})) as { error?: string; code?: string };
+  throw new ApiError(body.error || `Baton returned HTTP ${result.status}.`, body.code);
 }
 
 export async function api<T>(path: string, payload?: unknown): Promise<T> {

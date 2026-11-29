@@ -23,6 +23,7 @@ const handshake = z.object({
   protocolVersion: z.literal(1),
   agentCapabilities: z.object({
     loadSession: z.boolean().optional(),
+    promptCapabilities: z.object({ image: z.boolean().optional() }).optional(),
     sessionCapabilities: z.object({ resume: z.object({}).optional() }).optional(),
   }).optional(),
 });
@@ -53,6 +54,8 @@ const replayChunk = z.object({
 });
 const missingSession = (error: unknown) => error instanceof RpcError &&
   error.code === -32002 && error.message.includes("Session not found");
+
+const thinkingVariant = /(?:^|[-_\s(·])(xhigh|high|medium|low|minimal|max|none|off|thinking)\s*\)?$/i;
 
 export class AntigravityDriver implements HarnessDriver {
   readonly kind = "antigravity";
@@ -92,7 +95,7 @@ export class AntigravityDriver implements HarnessDriver {
     try {
       if (!resumeNativeId) {
         const session = opened.parse(await rpc.request("session/new", { cwd, mcpServers: [] }));
-        return { rpc, session };
+        return { rpc, session, agentCapabilities };
       }
       const method = agentCapabilities?.sessionCapabilities?.resume ? "session/resume"
         : agentCapabilities?.loadSession ? "session/load" : undefined;
@@ -109,7 +112,7 @@ export class AntigravityDriver implements HarnessDriver {
       if (state.sessionId && state.sessionId !== resumeNativeId) {
         throw new Error("Antigravity resumed a different session than requested.");
       }
-      return { rpc, session: { ...state, sessionId: resumeNativeId } };
+      return { rpc, session: { ...state, sessionId: resumeNativeId }, agentCapabilities };
     } catch (error) {
       await rpc.close();
       if (resumeNativeId && missingSession(error)) throw new NativeSessionUnavailableError(String(error));
@@ -128,6 +131,7 @@ export class AntigravityDriver implements HarnessDriver {
         authentication: { type: "local", plan },
         models: session.models?.availableModels.map((model) => ({
           id: model.modelId, label: model.name, isDefault: model.modelId === session.models?.currentModelId,
+          defaultReasoning: (thinkingVariant.exec(model.modelId) ?? thinkingVariant.exec(model.name))?.[1].toLowerCase(),
         })) ?? [],
       };
     } catch (error) {
@@ -154,7 +158,7 @@ export class AntigravityDriver implements HarnessDriver {
   }
 
   async openSession(cwd: string, resumeNativeId?: string, permissionMode: PermissionMode = "auto"): Promise<HarnessSession> {
-    const { rpc, session } = await this.#connect(cwd, resumeNativeId, permissionMode);
+    const { rpc, session, agentCapabilities } = await this.#connect(cwd, resumeNativeId, permissionMode);
     try {
       const modes = session.modes;
       const modeId = permissionMode === "auto" && modes?.availableModes.some(({ id }) => id === "auto") ? "auto" : "default";
@@ -164,7 +168,7 @@ export class AntigravityDriver implements HarnessDriver {
         }
         await rpc.request("session/set_mode", { sessionId: session.sessionId, modeId });
       }
-      return new AntigravitySession(rpc, session.sessionId);
+      return new AntigravitySession(rpc, session.sessionId, agentCapabilities?.promptCapabilities?.image === true);
     } catch (error) {
       await rpc.close();
       throw error;
@@ -262,8 +266,11 @@ export class AntigravityDriver implements HarnessDriver {
 }
 
 class AntigravitySession extends Session {
-  constructor(rpc: JsonlRpc, id: string) {
+  #acceptsImages: boolean;
+
+  constructor(rpc: JsonlRpc, id: string, acceptsImages: boolean) {
     super(rpc, id);
+    this.#acceptsImages = acceptsImages;
     rpc.onNotification = (method, params) => this.#notification(method, params);
     rpc.onRequest = (method, params) => this.#request(method, params);
   }
@@ -276,10 +283,14 @@ class AntigravitySession extends Session {
   }
 
   protected async begin(input: TurnInput): Promise<void> {
+    if (input.images?.length && !this.#acceptsImages) throw new Error("This Antigravity connection does not support image prompts.");
     const text = formatTurnPrompt(input);
     const result = z.object({ stopReason: z.string() }).parse(await this.rpc.request("session/prompt", {
       sessionId: this.nativeSessionId,
-      prompt: [{ type: "text", text }],
+      prompt: [
+        { type: "text", text },
+        ...(input.images ?? []).map(({ mimeType, data }) => ({ type: "image", mimeType, data: Buffer.from(data).toString("base64") })),
+      ],
     }, 0));
     const { stopReason } = result;
     if (["end_turn", "stop"].includes(stopReason)) {
