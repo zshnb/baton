@@ -18,6 +18,7 @@ export type NativeTranscriptTurn = {
   key: string;
   prompt: string;
   answer: string;
+  legacyCombinedPrompt?: string;
   createdAt?: number;
   completedAt?: number;
 };

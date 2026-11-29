@@ -155,7 +155,9 @@ export class Store {
       const rows = this.#db.prepare(`
         SELECT turns.id, turns.prompt, turns.answer, origin.sessionId, origin.nativeKey, origin.promptHash, origin.answerHash, origin.external
         FROM turns LEFT JOIN native_turn_origins AS origin ON origin.turnId = turns.id
-        WHERE turns.threadId = ? AND turns.provider = ? AND turns.status = 'completed'
+        WHERE turns.threadId = ? AND turns.provider = ?
+          AND (turns.status = 'completed' OR
+            (turns.provider = 'antigravity' AND turns.status = 'interrupted' AND origin.sessionId IS NOT NULL))
           AND (origin.sessionId IS NULL OR origin.sessionId = ?)
         ORDER BY turns.rowid
       `).all(session.threadId, session.provider, session.nativeSessionId) as NativeOrigin[];
@@ -173,9 +175,12 @@ export class Store {
         const answerHash = fingerprint(native.answer);
         const existing = linked.get(native.key);
         if (existing) {
-          if (session.provider === "antigravity" && (existing.promptHash !== promptHash ||
-            (!existing.external && existing.answerHash !== answerHash))) {
-            throw new Error("Antigravity history changed before its last synced message. Baton kept the existing conversation.");
+          if (session.provider === "antigravity") {
+            const legacyMatch = existing.external && native.legacyCombinedPrompt !== undefined &&
+              existing.promptHash === fingerprint(native.legacyCombinedPrompt);
+            if ((!legacyMatch && existing.promptHash !== promptHash) || (!existing.external && existing.answerHash !== answerHash)) {
+              throw new Error("Antigravity history changed before its last synced message. Baton kept the existing conversation.");
+            }
           }
           if (existing.external && existing.answerHash !== answerHash) {
             if (!normalize(native.answer).startsWith(normalize(existing.answer))) {
@@ -319,7 +324,10 @@ export class Store {
         turn.error, turn.completedAt, turn.id);
       if (session && turn.status === "completed") {
         this.saveNativeSession({ ...session, throughTurnId: turn.id });
-        if (origin) this.#saveOrigin(turn.id, session.nativeSessionId, origin.nativeKey ?? null,
+      }
+      const replayableInterruption = turn.provider === "antigravity" && turn.status === "interrupted" && turn.answer.trim();
+      if (session && origin && (turn.status === "completed" || replayableInterruption)) {
+        this.#saveOrigin(turn.id, session.nativeSessionId, origin.nativeKey ?? null,
           fingerprint(origin.wirePrompt), fingerprint(turn.answer), 0);
       }
       this.#db.exec("COMMIT");

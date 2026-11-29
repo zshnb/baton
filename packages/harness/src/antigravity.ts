@@ -190,10 +190,15 @@ export class AntigravityDriver implements HarnessDriver {
         if (length > 16_000_000) throw new Error("Antigravity session history is too large to sync.");
         if (sessionUpdate === "user_message_chunk") {
           if (!current || !previousUserChunk || previousMessageId !== messageId) {
-            current = { key: `position-${turns.length + 1}`, prompt: "", answer: "" };
+            current = { key: `position-${turns.length + 1}`, prompt: content.text, answer: "" };
             turns.push(current);
+          } else if (messageId === undefined) {
+            // Anonymous replay updates contain whole prompts. Keep the old fingerprint and position for saved imports.
+            current.legacyCombinedPrompt = (current.legacyCombinedPrompt ?? current.prompt) + content.text;
+            if (content.text.trim()) current.prompt = content.text;
+          } else {
+            current.prompt += content.text;
           }
-          current.prompt += content.text;
           previousUserChunk = true;
           previousMessageId = messageId;
         } else {

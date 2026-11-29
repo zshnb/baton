@@ -1,13 +1,83 @@
 import assert from "node:assert/strict";
+import { randomUUID } from "node:crypto";
 import { once } from "node:events";
 import { mkdtemp, rm } from "node:fs/promises";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
-import { formatTurnPrompt, NativeSessionUnavailableError, type HarnessDriver, type HistoryItem, type NativeTranscriptTurn } from "@baton/harness";
-import type { NativeSyncResult, Opened, Provider, StreamMessage } from "../src/types.ts";
+import { AntigravityDriver, formatTurnPrompt, NativeSessionUnavailableError, type HarnessDriver, type HistoryItem, type NativeTranscriptTurn } from "@baton/harness";
+import type { NativeSessionRecord, NativeSyncResult, Opened, Provider, StreamMessage, Turn } from "../src/types.ts";
 import { createApi } from "../server/api.ts";
+import { Store } from "../server/store.ts";
+
+test("Antigravity history sync keeps interrupted retries and genuine native messages distinct", async (t) => {
+  const directory = await mkdtemp(join(tmpdir(), "baton-retry-sync-"));
+  const store = new Store(directory);
+  t.after(async () => { store.close(); await rm(directory, { recursive: true, force: true }); });
+  const { project, thread } = store.openProject({ name: "Fixture", path: directory, branch: "main" });
+  const session: NativeSessionRecord = {
+    threadId: thread.id, provider: "antigravity", profile: "fixture", nativeSessionId: "native", throughTurnId: null,
+  };
+  store.saveNativeSession(session);
+  const prompt = "Continue the UI proposal";
+  const inlineContext = 'Prior turns from the same thread (JSON):\n[{"role":"assistant","text":"Earlier reply."}]';
+  const wirePrompt = formatTurnPrompt({ prompt, inlineContext });
+  const append = (prompt: string, answer: string, status: Turn["status"], wire = prompt) => {
+    const turn: Turn = {
+      id: randomUUID(), parentId: store.turns(thread.id).at(-1)?.id ?? null, threadId: thread.id,
+      provider: "antigravity", model: "", modelLabel: "Fixture", prompt, answer, status,
+      activities: [], changes: [], error: null, createdAt: Date.now(), completedAt: Date.now(),
+    };
+    assert.equal(store.start(turn, project.id), true);
+    store.finish(turn, session, { wirePrompt: wire });
+    return turn.id;
+  };
+  append(prompt, "", "interrupted", wirePrompt);
+  const completed = append(prompt, "Proposal", "completed", wirePrompt);
+  append("Continue implementation", "Partial answer", "interrupted");
+  assert.equal(store.nativeSession(thread.id, "antigravity", session.profile)?.throughTurnId, completed);
+  append("Continue implementation", "Full answer", "completed");
+  assert.equal(store.mergeNativeHistory(session, [
+    { key: "position-4", prompt: "Old attemptOld native request", answer: "Native reply" },
+  ]), 1);
+
+  const driver = new AntigravityDriver([process.execPath, "-e", `
+    const send = (value) => console.log(JSON.stringify({ jsonrpc: "2.0", ...value }));
+    require("node:readline").createInterface({ input: process.stdin }).on("line", (line) => {
+      const { id, method, params } = JSON.parse(line);
+      if (method === "initialize") {
+        send({ id, result: { protocolVersion: 1, agentCapabilities: { loadSession: true } } });
+        return;
+      }
+      if (method !== "session/load") throw new Error(method);
+      const update = (sessionUpdate, text, messageId) => send({
+        method: "session/update",
+        params: { sessionId: params.sessionId, update: { sessionUpdate, messageId, content: { type: "text", text } } },
+      });
+      for (const [kind, text, messageId] of ${JSON.stringify([
+        ["user", wirePrompt], ["thought", "Interrupted before replying"], ["user", wirePrompt], ["agent", "Proposal"],
+        ["user", "Continue implementation"], ["agent", "Partial answer"],
+        ["user", "Continue implementation"], ["agent", "Full answer"],
+        ["user", "Old attempt"], ["user", "Old native request"], ["agent", "Native reply"],
+        ["user", "Split native", "split"], ["user", " request", "split"], ["agent", "Same reply"],
+        ["user", "Split native request"], ["agent", "Same reply"],
+      ])}) {
+        update(kind === "thought" ? "agent_thought_chunk" : kind + "_message_chunk", text, messageId);
+      }
+      send({ id, result: {} });
+    });
+  `]);
+  const history = await driver.readNativeHistory(directory, session.nativeSessionId);
+  assert.equal(history[0].prompt, wirePrompt);
+  assert.equal(history[0].legacyCombinedPrompt, wirePrompt + wirePrompt);
+  assert.equal(store.mergeNativeHistory(session, history), 2);
+  assert.deepEqual(store.turns(thread.id).map(({ prompt }) => prompt), [
+    prompt, prompt, "Continue implementation", "Continue implementation", "Old attemptOld native request",
+    "Split native request", "Split native request",
+  ]);
+  assert.equal(store.mergeNativeHistory(session, history), 0);
+});
 
 test("imports external turns on focus and before send, then hands them to the other agent once", { timeout: 15_000 }, async () => {
   const storage = await mkdtemp(join(tmpdir(), "baton-sync-test-"));
