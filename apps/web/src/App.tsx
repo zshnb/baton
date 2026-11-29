@@ -5,7 +5,7 @@ import { open as pickFolder } from "@tauri-apps/plugin-dialog";
 import { ChevronDown, ChevronRight, FolderGit2, FolderOpen, GitBranch, GitCompareArrows, History, LoaderCircle, PanelLeftClose, PanelLeftOpen, Plus, Settings2, Trash2, X } from "lucide-react";
 import { api, ApiError, streamTurn } from "./client.ts";
 import { Composer, reasoningEffort, selectedModel, type ModelSelection } from "./Composer.tsx";
-import { BatonMark, Conversation } from "./Conversation.tsx";
+import { BatonMark, Conversation, type PendingTurn } from "./Conversation.tsx";
 import { Diff, Stat, totals } from "./Diff.tsx";
 import { Button, IconButton, Input, Tooltip } from "./components/ui/Controls.tsx";
 import { Dialog, DialogClose } from "./components/ui/Overlays.tsx";
@@ -23,7 +23,9 @@ const message = (error: unknown) => error instanceof Error ? error.message : Str
 const mac = /Mac/.test(navigator.platform);
 const modifier = mac ? "⌘" : "Ctrl+";
 const shortcut = (key: string) => <span className="tooltip-keys"><kbd>{mac ? "⌘" : "Ctrl"}</kbd><kbd>{key}</kbd></span>;
-type ThreadRuns = Partial<Record<string, { turnId: string; requests: Interaction[]; activity?: string } | null>>;
+type ThreadRuns = Partial<Record<string, { pending: PendingTurn } | { turnId: string; requests: Interaction[]; activity?: string }>>;
+const tooManyImages = (files: File[]) => files.length > maxImages || files.reduce((total, file) => total + file.size, 0) > maxImageBytes;
+const imageLimit = "Attach up to 4 images, 5 MB in total.";
 
 function routePrompt(text: string): { prompt: string; provider?: Provider } {
   const prefix = /^@(codex|agy)(?:\s+|$)/i.exec(text);
@@ -181,9 +183,12 @@ export function App() {
   const current = [...workspace.threads, ...exampleThreads].find(({ id }) => id === selected) ?? exampleThreads[0];
   const project = workspace.projects.find(({ id }) => id === current.projectId) ?? exampleProject;
   const preview = project.id === "preview";
-  const sending = current.id in runs;
-  const run = runs[current.id];
+  const sendState = runs[current.id];
+  const sending = !!sendState;
+  const run = sendState && "turnId" in sendState ? sendState : undefined;
+  const pending = sendState && "pending" in sendState ? sendState.pending : undefined;
   const deletingCurrent = deleting === current.id;
+  const composerLocked = deletingCurrent || moving === current.id || (!preview && !records[current.id]);
   const draft = drafts[current.id] ?? "";
   const draftImages = imageDrafts[current.id] ?? [];
   const setDraft = (value: string) => setDrafts((state) => ({ ...state, [current.id]: value }));
@@ -421,14 +426,14 @@ export function App() {
   }
 
   function addImages(files: File[]) {
-    if (!files.length || inFlight.current.has(current.id) || deletingCurrent) return;
+    if (!files.length || composerLocked) return;
     const images = [...draftImages, ...files];
     if (files.some((file) => !fileImageType(file) || !file.size)) {
       setSendError("Choose non-empty PNG, JPEG, or WebP images.");
       return;
     }
-    if (images.length > maxImages || images.reduce((total, file) => total + file.size, 0) > maxImageBytes) {
-      setSendError("Attach up to 4 images, 5 MB in total.");
+    if (tooManyImages(images)) {
+      setSendError(imageLimit);
       return;
     }
     setImageDrafts((state) => ({ ...state, [current.id]: images }));
@@ -437,12 +442,17 @@ export function App() {
 
   async function send(retry?: { turn: Turn; nativeSessionId: string }) {
     const text = retry?.turn.prompt ?? draft.trim();
-    const hasImages = !!(retry ? retry.turn.images?.length : draftImages.length);
+    const sentFiles = retry ? [] : draftImages;
+    const hasImages = !!(retry ? retry.turn.images?.length : sentFiles.length);
     if (inFlight.current.has(current.id) || deletingCurrent || moving === current.id || (!text && !hasImages)) return;
     if (preview) { setDialog(true); return; }
     if (!records[current.id]) return;
     if (!permissionMode) {
       setSendError("Open Settings to check the global permission mode before sending a message.");
+      return;
+    }
+    if (tooManyImages(sentFiles)) {
+      setSendError(imageLimit);
       return;
     }
     const { prompt, provider: routed } = retry ? { prompt: text, provider: "codex" as const } : routePrompt(text);
@@ -455,23 +465,33 @@ export function App() {
       : provider === model.provider ? model : { provider, model: "" };
     const chosen = retry ? undefined : selectedModel(models, selection);
     if (!prompt && !hasImages) return;
+    const imagePreviews = sentFiles.map((file) => ({ name: file.name, src: URL.createObjectURL(file) }));
+    const modelLabel = retry?.turn.modelLabel ?? chosen?.label ?? "Default model";
+    const pending: PendingTurn = {
+      id: `pending:${current.id}`, parentId: turns.at(-1)?.id ?? null, threadId: current.id, provider,
+      model: chosen?.id ?? selection.model, modelLabel, prompt, images: retry?.turn.images, imagePreviews,
+      answer: "", activities: [], changes: [], status: "running", error: null, createdAt: Date.now(), completedAt: null,
+    };
     inFlight.current.add(current.id);
     setModel(selection);
-    setRuns((state) => ({ ...state, [current.id]: null }));
+    setRuns((state) => ({ ...state, [current.id]: { pending } }));
     setError("");
     setSendError("");
-    if (!retry) setDraft("");
+    if (!retry) {
+      setDraft("");
+      if (sentFiles.length) setImageDrafts(({ [current.id]: sent, ...state }) => state);
+    }
     let turnId = "";
     const update = (produce: (turns: Turn[]) => Turn[]) =>
       setRecords((state) => ({ ...state, [current.id]: produce(state[current.id] ?? []) }));
     try {
       await streamTurn({
-        threadId: current.id, projectId: project.id, provider, prompt, model: chosen?.id ?? selection.model,
-        modelLabel: retry?.turn.modelLabel ?? chosen?.label ?? "Default model", permissionMode,
+        threadId: current.id, projectId: project.id, provider, prompt, model: pending.model,
+        modelLabel, permissionMode,
         reasoning: provider === "codex" ? reasoningEffort(chosen, selection.reasoning) : undefined,
         resumeCodexThread: retry?.nativeSessionId,
         retryTurnId: retry?.turn.id,
-        images: !retry && hasImages ? await Promise.all(draftImages.map(encodeImage)) : undefined,
+        images: sentFiles.length ? await Promise.all(sentFiles.map(encodeImage)) : undefined,
       }, (event) => {
         switch (event.type) {
           case "history":
@@ -479,7 +499,6 @@ export function App() {
             break;
           case "turn":
             turnId = event.turn.id;
-            if (!retry && hasImages) setImageDrafts(({ [current.id]: sent, ...state }) => state);
             setRuns((state) => ({ ...state, [current.id]: { turnId: event.turn.id, requests: [] } }));
             update((value) => [...value, event.turn]);
             break;
@@ -489,7 +508,7 @@ export function App() {
           case "activity":
             setRuns((state) => {
               const active = state[current.id];
-              return active?.turnId === turnId && active.activity !== event.label
+              return active && "turnId" in active && active.turnId === turnId && active.activity !== event.label
                 ? { ...state, [current.id]: { ...active, activity: event.label } } : state;
             });
             break;
@@ -497,7 +516,7 @@ export function App() {
           case "resolved":
             setRuns((state) => {
               const active = state[current.id];
-              if (!active) return state;
+              if (!active || !("turnId" in active)) return state;
               const requests = event.type === "interaction" ? [...active.requests, event.interaction]
                 : active.requests.filter(({ requestId }) => requestId !== event.requestId);
               return { ...state, [current.id]: { ...active, requests } };
@@ -521,10 +540,16 @@ export function App() {
       if (turnId) {
         try { const latest = await api<Turn[]>(`/threads/${current.id}`); update(() => latest); }
         catch { /* Preserve the output already streamed when the local service is gone. */ }
-      } else if (!retry) setDrafts((state) => ({ ...state, [current.id]: state[current.id] || text }));
+      } else if (!retry) {
+        setDrafts((state) => ({ ...state, [current.id]: [text, state[current.id]].filter(Boolean).join("\n\n") }));
+        if (sentFiles.length) setImageDrafts((state) => ({
+          ...state, [current.id]: [...sentFiles, ...(state[current.id] ?? [])],
+        }));
+      }
     } finally {
       inFlight.current.delete(current.id);
       setRuns(({ [current.id]: finished, ...state }) => state);
+      for (const { src } of imagePreviews) URL.revokeObjectURL(src);
     }
   }
 
@@ -554,7 +579,7 @@ export function App() {
           </button>
         </div>
       </header>
-      <Conversation key={current.id} turns={turns} preview={preview} opening={!preview && !records[current.id]}
+      <Conversation key={current.id} turns={turns} pending={pending} preview={preview} opening={!preview && !records[current.id]}
         selectedDiff={drawer ? viewed?.id ?? null : null} interactions={run ?? null}
         retryCodex={sending || deletingCurrent ? undefined : (turn, nativeSessionId) => void send({ turn, nativeSessionId })}
         showDiff={(id) => setDrawer(viewed?.id === id ? null : id)}
@@ -572,7 +597,7 @@ export function App() {
           onChange: (id) => void moveThread(id),
         } : undefined}
         loadingModels={!preview && !models}
-        sending={sending || deletingCurrent || moving === current.id || (!preview && !records[current.id])}
+        sending={sending} locked={composerLocked}
         stopTurn={run ? () => {
           void api(`/turns/${run.turnId}/stop`, {}).catch((failure) => setSendError(message(failure)));
         } : undefined} preview={preview} submit={() => void send()} />

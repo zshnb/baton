@@ -104,8 +104,11 @@ const markdownComponents: Components = {
   },
 };
 
-export function Conversation({ turns, selectedDiff, preview, interactions, respond, showDiff, opening, retryCodex }: {
+export type PendingTurn = Turn & { imagePreviews: { name: string; src: string }[] };
+
+export function Conversation({ turns, pending, selectedDiff, preview, interactions, respond, showDiff, opening, retryCodex }: {
   turns: Turn[];
+  pending?: PendingTurn;
   selectedDiff: string | null;
   preview: boolean;
   interactions: { turnId: string; requests: Interaction[]; activity?: string } | null;
@@ -116,31 +119,36 @@ export function Conversation({ turns, selectedDiff, preview, interactions, respo
 }) {
   const scroll = useRef<HTMLDivElement>(null);
   const stick = useRef(true);
+  const visibleTurns = pending ? [...turns, pending] : turns;
   const latestLocalTurn = turns.findLast(({ external }) => !external);
   const retryId = latestLocalTurn?.provider === "codex" && latestLocalTurn.status === "failed"
     ? /^thread\/resume: (?:thread|session) ([0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}) (?:already has an active writer|is archived|is still unavailable for retry)\b/i
       .exec(latestLocalTurn.error ?? "")?.[1]
     : undefined;
   useEffect(() => {
+    if (pending) stick.current = true;
+  }, [pending]);
+  useEffect(() => {
     if (!preview && scroll.current && stick.current) scroll.current.scrollTop = scroll.current.scrollHeight;
-  }, [turns, interactions, preview]);
+  }, [turns, pending, interactions, preview]);
 
   return (
     <div className="conversation" ref={scroll} onScroll={() => {
       if (scroll.current) stick.current = scroll.current.scrollHeight - scroll.current.scrollTop - scroll.current.clientHeight < 110;
     }}>
-      {!turns.length ? (
+      {!visibleTurns.length ? (
         <div className="empty-thread">
           {opening ? <LoaderCircle className="spin" size={24} /> : <BatonMark />}
           <h2>{opening ? "Opening thread…" : "What are we working on?"}</h2>
           {!opening && <p className="route-hints">Route a message with <code>@codex</code> or <code>@agy</code></p>}
         </div>
       ) : <div className="timeline">
-        {turns.map((turn) => (
+        {visibleTurns.map((turn) => (
           <article className="turn" key={turn.id} aria-label={`${providerName[turn.provider]} turn`}>
             <div className="message-user">
-              {!!turn.images?.length && <div className="message-images" role="group" aria-label="Attached images">
-                {turn.images.map(({ id, name }) => <img key={id} src={apiUrl(`/images/${id}`)} alt={name} loading="lazy" />)}
+              {(!!turn.images?.length || (turn === pending && !!pending.imagePreviews.length)) && <div className="message-images" role="group" aria-label="Attached images">
+                {turn.images?.map(({ id, name }) => <img key={id} src={apiUrl(`/images/${id}`)} alt={name} loading="lazy" />)}
+                {turn === pending && pending.imagePreviews.map(({ name, src }) => <img key={src} src={src} alt={name} />)}
               </div>}
               {turn.prompt && <div className="bubble">{turn.prompt}</div>}
               <div className="user-meta"><time dateTime={new Date(turn.createdAt).toISOString()}>{clock.format(turn.createdAt)}</time>
@@ -173,7 +181,9 @@ export function Conversation({ turns, selectedDiff, preview, interactions, respo
                 {turn.answer && <div className="markdown"><Markdown skipHtml components={markdownComponents}>{turn.answer}</Markdown></div>}
                 {turn.status === "running" && <div className="turn-state" role="status">
                   <span className="working-dot" aria-hidden="true" />
-                  <span className="turn-state-label">{(interactions?.turnId === turn.id && interactions.activity) || "Working…"}</span>
+                  <span className="turn-state-label">
+                    {turn === pending ? "Sending…" : (interactions?.turnId === turn.id && interactions.activity) || "Working…"}
+                  </span>
                 </div>}
                 {interactions?.turnId === turn.id && interactions.requests.map((request) => (
                   <RequestCard key={request.requestId} request={request} respond={(payload) => respond(turn.id, request.requestId, payload)} />

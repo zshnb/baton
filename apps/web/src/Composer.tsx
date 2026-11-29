@@ -36,7 +36,7 @@ function ImagePreview({ file, disabled, remove }: { file: File; disabled: boolea
   </li>;
 }
 
-export function Composer({ draft, setDraft, images, addImages, removeImage, selection, setSelection, routedProvider, projectPicker, catalog, loadingModels, sending, stopTurn, submit, preview, permissionMode }: {
+export function Composer({ draft, setDraft, images, addImages, removeImage, selection, setSelection, routedProvider, projectPicker, catalog, loadingModels, sending, locked, stopTurn, submit, preview, permissionMode }: {
   draft: string;
   setDraft: (value: string) => void;
   images: File[];
@@ -49,6 +49,7 @@ export function Composer({ draft, setDraft, images, addImages, removeImage, sele
   catalog?: Catalog;
   loadingModels: boolean;
   sending: boolean;
+  locked: boolean;
   stopTurn?: () => void;
   submit: () => void;
   preview: boolean;
@@ -57,6 +58,7 @@ export function Composer({ draft, setDraft, images, addImages, removeImage, sele
   const [open, setOpen] = useState(false);
   const [dropping, setDropping] = useState(false);
   const picker = useRef<HTMLInputElement>(null);
+  const editor = useRef<HTMLTextAreaElement>(null);
   const selectionRequest = selectedModel(catalog, selection);
   const status = catalog?.[selection.provider];
   const routed = routedProvider && routedProvider !== selection.provider ? routedProvider : undefined;
@@ -69,24 +71,28 @@ export function Composer({ draft, setDraft, images, addImages, removeImage, sele
     ? `${effortLabel(effectiveModel.defaultReasoning)} (default)` : "Model default" },
   ...efforts.map((value) => ({ value, label: effortLabel(value) }))];
   const fullAccess = permissionMode === "full-access";
-  useEffect(() => { if (sending) setOpen(false); }, [sending]);
+  useEffect(() => { if (sending || locked) setOpen(false); }, [sending, locked]);
 
   return (
     <div className="composer-area">
-      <form className={`composer${dropping ? " composer-dropping" : ""}`} onSubmit={(event) => { event.preventDefault(); submit(); }}
+      <form className={`composer${dropping ? " composer-dropping" : ""}`} onSubmit={(event) => {
+        event.preventDefault();
+        if (!preview) editor.current?.focus();
+        submit();
+      }}
         onPaste={(event) => {
           const files = Array.from(event.clipboardData.files.length ? event.clipboardData.files
             : Array.from(event.clipboardData.items, (item) => item.getAsFile()).filter((file) => file !== null));
           const pasted = files.filter((file) => file.type.startsWith("image/") || fileImageType(file));
-          if (sending || !pasted.length) return;
+          if (locked || !pasted.length) return;
           if (!event.clipboardData.getData("text/plain")) event.preventDefault();
           addImages(pasted);
         }}
         onDragOver={(event) => {
           if (!event.dataTransfer.types.includes("Files")) return;
           event.preventDefault();
-          event.dataTransfer.dropEffect = sending ? "none" : "copy";
-          if (!sending) setDropping(true);
+          event.dataTransfer.dropEffect = locked ? "none" : "copy";
+          if (!locked) setDropping(true);
         }}
         onDragLeave={(event) => {
           if (!(event.relatedTarget instanceof Node) || !event.currentTarget.contains(event.relatedTarget)) setDropping(false);
@@ -95,13 +101,13 @@ export function Composer({ draft, setDraft, images, addImages, removeImage, sele
           setDropping(false);
           if (!event.dataTransfer.files.length) return;
           event.preventDefault();
-          if (!sending) addImages(Array.from(event.dataTransfer.files));
+          if (!locked) addImages(Array.from(event.dataTransfer.files));
         }}>
         {!!images.length && <ul className="draft-images" aria-label="Attached images">
           {images.map((file, index) => <ImagePreview key={`${file.name}-${file.lastModified}-${index}`}
-            file={file} disabled={sending} remove={() => removeImage(index)} />)}
+            file={file} disabled={locked} remove={() => removeImage(index)} />)}
         </ul>}
-        <textarea rows={2} value={draft} maxLength={25_000} onChange={(event) => setDraft(event.target.value)}
+        <textarea ref={editor} rows={2} value={draft} maxLength={25_000} onChange={(event) => setDraft(event.target.value)}
           aria-label="Message Baton" placeholder={dropping ? "Drop images here" : "Message Baton…"}
           onKeyDown={(event) => {
             if (event.key === "Enter" && !event.shiftKey && !event.nativeEvent.isComposing) {
@@ -115,12 +121,12 @@ export function Composer({ draft, setDraft, images, addImages, removeImage, sele
               addImages(Array.from(event.currentTarget.files ?? []));
               event.currentTarget.value = "";
             }} />
-          <IconButton label="Attach images" disabled={sending} onClick={() => picker.current?.click()}>
+          <IconButton label="Attach images" disabled={locked} onClick={() => picker.current?.click()}>
             <Paperclip size={17} aria-hidden="true" />
           </IconButton>
           <div className="model-picker">
             <Popover open={open} onOpenChange={setOpen} label="Model picker" trigger={
-              <button className="model-trigger" type="button" aria-label="Choose a model" disabled={sending}>
+              <button className="model-trigger" type="button" aria-label="Choose a model" disabled={sending || locked}>
               <ProviderMark provider={selection.provider} small />
               <strong>{providerName[selection.provider]}</strong>
               <span className="model-name">· {selectionRequest?.label ?? "Default model"}</span>
@@ -154,7 +160,7 @@ export function Composer({ draft, setDraft, images, addImages, removeImage, sele
             <div className="composer-effort">
               {routed && <span>{providerName[routed]} ·</span>}
               {effectiveModel && efforts.length > 0
-                ? <Select className="effort-select" label={reasoningLabel} side="top" disabled={sending}
+                ? <Select className="effort-select" label={reasoningLabel} side="top" disabled={sending || locked}
                   value={efforts.includes(selectedEffort) ? selectedEffort : ""} options={effortOptions}
                   onChange={(effort) => setSelection({ ...effectiveSelection, model: effectiveModel.id, reasoning: effort || undefined })} />
                 : <strong title={reasoningLabel}>{effortOptions[0].label}</strong>}
@@ -173,7 +179,7 @@ export function Composer({ draft, setDraft, images, addImages, removeImage, sele
               <Tooltip text="Stop turn"><button className="send-button" type="button" aria-label="Stop turn" onClick={stopTurn}><Square size={12} fill="currentColor" /></button></Tooltip>
             ) : (
               <Tooltip text={preview ? "Open a project to send" : "Send message"}><button className="send-button" type="submit"
-                aria-label="Send message" disabled={(!draft.trim() && !images.length) || sending || (!preview && !permissionMode)}>{sending ? <LoaderCircle size={19} className="spin" /> : <ArrowUp size={20} />}</button></Tooltip>
+                aria-label="Send message" disabled={(!draft.trim() && !images.length) || sending || locked || (!preview && !permissionMode)}>{sending || locked ? <LoaderCircle size={19} className="spin" /> : <ArrowUp size={20} />}</button></Tooltip>
             )}
           </div>
         </div>
