@@ -505,6 +505,9 @@ export function App() {
             break;
           case "finished":
             update((value) => value.map((turn) => turn.id === turnId ? event.turn : turn));
+            if (event.turn.status === "completed" && isTauri() && window.Notification.permission !== "denied") {
+              new window.Notification("Baton", { body: "Your reply is ready." });
+            }
             break;
         }
       });

@@ -111,6 +111,8 @@ fn setup(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
         .remote(format!("http://127.0.0.1:{port}/*"))
         .webview("main")
         .permission("dialog:allow-open")
+        .permission("notification:allow-is-permission-granted")
+        .permission("notification:allow-notify")
         .permission("core:window:allow-set-theme");
     #[cfg(target_os = "macos")]
     let capability = capability
@@ -153,6 +155,7 @@ fn setup(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
 fn main() {
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
+        .plugin(tauri_plugin_notification::init())
         .setup(setup)
         .on_window_event(|window, event| {
             if window.label() != "main" {
