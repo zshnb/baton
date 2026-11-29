@@ -2,6 +2,7 @@ import type { HarnessDriver, Probe, TurnEvent } from "@baton/harness";
 import type { ImageType } from "./images.ts";
 
 export type Provider = HarnessDriver["kind"];
+export const providerIds = ["codex", "antigravity", "claude"] as const satisfies readonly Provider[];
 export type Project = { id: string; name: string; path: string; branch: string };
 export type Thread = { id: string; projectId: string; title: string };
 export type NativeSessionRecord = {

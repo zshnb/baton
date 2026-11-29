@@ -1,0 +1,81 @@
+import assert from "node:assert/strict";
+import { test } from "node:test";
+import { ClaudeDriver, type HarnessSession, type TurnEvent } from "../src/index.ts";
+
+test("Claude Code probes models, streams text once, brokers permissions, and resumes", async () => {
+  const transcript = String.raw`
+    const assert = require("node:assert/strict");
+    const readline = require("node:readline");
+    const args = process.argv.slice(1);
+    if (args[0] === "auth") {
+      console.log(JSON.stringify({loggedIn: true, authMethod: "claude.ai", subscriptionType: "pro"}));
+      process.exit(0);
+    }
+    const send = (frame) => process.stdout.write(JSON.stringify(frame) + "\n");
+    const reply = (request_id, response) => send({type: "control_response", response: {request_id, subtype: "success", response}});
+    const resumed = args.includes("--resume");
+    const fullAccess = args.includes("--dangerously-skip-permissions");
+    const result = () => {
+      const value = resumed ? "Resumed" : "Done";
+      send({type: "stream_event", event: {type: "message_start"}});
+      send({type: "stream_event", event: {type: "content_block_delta", delta: { type: "text_delta", text: value }}});
+      send({type: "assistant", message: {content: [{type: "text", text: value}]}});
+      send({type: "result", subtype: "success", result: value});
+    };
+    readline.createInterface({input: process.stdin}).on("line", line => {
+      const frame = JSON.parse(line);
+      if (frame.type === "control_request") {
+        assert.equal(frame.request.subtype, "initialize");
+        reply(frame.request_id, {models: [{value: "default", displayName: "Claude", supportedEffortLevels: ["low", "high"]}]});
+      } else if (frame.type === "user") {
+        assert.equal(frame.session_id, args[args.indexOf(resumed ? "--resume" : "--session-id") + 1]);
+        assert.equal(frame.message.role, "user");
+        if (fullAccess) { result(); return; }
+        assert.equal(args[args.indexOf("--permission-mode") + 1], "manual");
+        assert.equal(args[args.indexOf("--model") + 1], "sonnet");
+        assert.equal(args[args.indexOf("--effort") + 1], "high");
+        assert.equal(frame.message.content[1].source.data, "AQID");
+        send({type: "assistant", message: {content: [{type: "tool_use", name: "Bash", input: {command: "pwd"}}]}});
+        send({type: "control_request", request_id: "approval", request: {subtype: "can_use_tool", tool_name: "Bash", input: {command: "pwd"}}});
+      } else if (frame.type === "control_response" && frame.response.request_id === "approval") {
+        assert.deepEqual(frame.response.response, {behavior: "allow", updatedInput: {command: "pwd"}});
+        send({type: "control_request", request_id: "question", request: {subtype: "can_use_tool", tool_name: "AskUserQuestion",
+          input: {questions: [{question: "Which?", options: [{label: "Yes"}, {label: "No"}]}]}}});
+      } else if (frame.type === "control_response" && frame.response.request_id === "question") {
+        assert.deepEqual(frame.response.response.updatedInput.answers, {"Which?": "Yes"});
+        result();
+      } else {
+        assert.fail("Unexpected Claude Code input");
+      }
+    });
+  `;
+  const driver = new ClaudeDriver([process.execPath, "-e", transcript, "--"]);
+  const probe = await driver.probe(process.cwd());
+  assert.equal(probe.signedIn, true);
+  assert.deepEqual(probe.models[0].reasoning, ["low", "high"]);
+  async function collect(session: HarnessSession, withImage = false) {
+    const events: TurnEvent[] = [];
+    try {
+      for await (const event of session.startTurn({ prompt: "Test", ...(withImage ? {
+        images: [{ mimeType: "image/png", data: Uint8Array.of(1, 2, 3) }],
+      } : {}) })) {
+        if (event.kind === "approval") session.respondApproval(event.requestId, "allow");
+        if (event.kind === "question") session.respondUserInput(event.requestId, { "0": ["Yes"] });
+        events.push(event);
+      }
+    } finally { await session.close(); }
+    return events;
+  }
+
+  const session = await driver.openSession(process.cwd());
+  await session.setModel("sonnet", "high");
+  const first = await collect(session, true);
+  assert.deepEqual(first.map(({ kind }) => kind), ["command", "approval", "question", "assistant_text", "done"]);
+  assert.deepEqual(first.find(({ kind }) => kind === "assistant_text"), { kind: "assistant_text", text: "Done" });
+
+  const resumed = await driver.openSession(process.cwd(), session.nativeSessionId, "full-access");
+  assert.equal(resumed.nativeSessionId, session.nativeSessionId);
+  const second = await collect(resumed);
+  assert.deepEqual(second.find(({ kind }) => kind === "assistant_text"), { kind: "assistant_text", text: "Resumed" });
+  assert.ok(second.some((event) => event.kind === "done" && event.status === "completed"));
+});

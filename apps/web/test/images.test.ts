@@ -5,7 +5,7 @@ import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
-import { AntigravityDriver, CodexDriver } from "@baton/harness";
+import { AntigravityDriver, ClaudeDriver, CodexDriver } from "@baton/harness";
 import { createApi } from "../server/api.ts";
 import { Store } from "../server/store.ts";
 import type { NativeSyncResult, Opened, StreamMessage, Turn } from "../src/types.ts";
@@ -80,7 +80,10 @@ for (const provider of ["codex", "antigravity"] as const) {
       });
     `, JSON.stringify([provider, transcript, screenshot, assistant, nativeSessionId])] as const;
     const service = createApi({
-      directory: storage, drivers: { codex: new CodexDriver(command), antigravity: new AntigravityDriver(command) },
+      directory: storage, drivers: {
+        codex: new CodexDriver(command), antigravity: new AntigravityDriver(command),
+        claude: new ClaudeDriver([join(storage, "unused-claude")]),
+      },
     });
     const server = createServer((req, res) => service.handle(req, res, () => res.writeHead(404).end()));
     server.listen(0, "127.0.0.1");

@@ -7,6 +7,7 @@ import { Popover } from "./components/ui/Overlays.tsx";
 import { ProviderMark, providerName } from "./Conversation.tsx";
 import { fileImageType, imageTypes } from "./images.ts";
 import type { Catalog, Project, Provider } from "./types.ts";
+import { providerIds } from "./types.ts";
 
 export type ModelSelection = { provider: Provider; model: string; reasoning?: string };
 
@@ -134,7 +135,7 @@ export function Composer({ draft, setDraft, images, addImages, removeImage, sele
               </button>
             }>
               <Toolbar.Root className="provider-switch" aria-label="Provider">
-                {(["codex", "antigravity"] as const).map((provider) => (
+                {providerIds.map((provider) => (
                   <Toolbar.Button key={provider} type="button" data-provider={provider} aria-pressed={selection.provider === provider}
                     disabled={catalog?.[provider].enabled === false}
                     onClick={() => setSelection({ provider, model: "" })}>

@@ -16,7 +16,7 @@ import type { LoginState, NativeSessionLink, Opened, Provider, ProviderSettings,
 
 const exec = promisify(execFile);
 
-test("streams edits and resumes both providers after restarting Baton without replaying their own turns", { timeout: 15_000 }, async () => {
+test("streams edits and resumes provider sessions after restarting Baton without replaying their own turns", { timeout: 15_000 }, async () => {
   const directory = await mkdtemp(join(tmpdir(), "baton-web-test-"));
   const repo = join(directory, "repo's trailing space ");
   const storage = join(directory, "data");
@@ -88,7 +88,7 @@ test("streams edits and resumes both providers after restarting Baton without re
       return session;
     },
   });
-  const options = { directory: storage, drivers: { codex: driver("codex"), antigravity: driver("antigravity") } };
+  const options = { directory: storage, drivers: { codex: driver("codex"), antigravity: driver("antigravity"), claude: driver("claude") } };
   let service = createApi(options);
   const server = createServer((request, response) => service.handle(request, response, () => { response.writeHead(404).end(); }));
   server.listen(0, "127.0.0.1");
@@ -305,6 +305,19 @@ test("streams edits and resumes both providers after restarting Baton without re
     const resumed = await request("/api/turns", retry);
     assert.match(await resumed.text(), /"status":"completed"/);
     assert.deepEqual(sessions.at(-1), { provider: "codex", requested: handoffNativeId, id: handoffNativeId, permissionMode: "auto" });
+
+    const claudeThread = await (await request("/api/threads", { projectId: alternate.project.id })).json() as Thread;
+    const sendClaude = () => request("/api/turns", { ...handoffPrompt, threadId: claudeThread.id, provider: "claude" });
+    assert.match(await (await sendClaude()).text(), /"status":"completed"/);
+    const claudeId = sessions.at(-1)!.id;
+    await service.close();
+    service = createApi(options);
+    assert.match(await (await sendClaude()).text(), /"status":"completed"/);
+    assert.deepEqual(sessions.at(-1), { provider: "claude", requested: claudeId, id: claudeId, permissionMode: "auto" });
+    const claudeLinks = await (await request(`/api/threads/${claudeThread.id}/native-sessions`, {})).json() as NativeSessionLink[];
+    assert.match(claudeLinks[0].resumeCommand, /claude --resume /);
+    assert.equal((await request(`/api/threads/${claudeThread.id}/delete`, {})).status, 200);
+    assert.ok(!deletedSessions.includes(claudeId));
   } finally {
     await service.close();
     const closed = once(server, "close");

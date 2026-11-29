@@ -1,10 +1,11 @@
 import { homedir } from "node:os";
 import { isAbsolute, join, resolve } from "node:path";
-import { AntigravityDriver, CodexDriver } from "@baton/harness";
+import { AntigravityDriver, ClaudeDriver, CodexDriver, type HarnessDriver } from "@baton/harness";
 import { z } from "zod";
 import type { NativeSessionLink, NativeSessionRecord, Provider, ProviderSettings } from "../src/types.ts";
+import { providerIds } from "../src/types.ts";
 
-export const providerId = z.enum(["codex", "antigravity"]);
+export const providerId = z.enum(providerIds);
 const optionalPath = z.string().max(4_000).refine((path) => path === "" || (isAbsolute(path) && !path.includes("\0")));
 export const providerConfig = z.object({
   enabled: z.boolean(),
@@ -18,6 +19,7 @@ export const defaultProviderSettings: ProviderSettings = {
 };
 
 function location(provider: Provider, settings: ProviderSettings): { home: string; appDataDir?: string } {
+  if (provider === "claude") return { home: settings.home || process.env.CLAUDE_CONFIG_DIR || join(homedir(), ".claude") };
   return provider === "codex"
     ? { home: settings.home || process.env.CODEX_HOME || join(homedir(), ".codex") }
     : {
@@ -32,11 +34,12 @@ export function providerProfile(provider: Provider, settings: ProviderSettings):
 
 const savedLocation = z.object({ home: z.string().min(1), appDataDir: z.string().min(1).optional() });
 
-export function configuredDriver(provider: Provider, settings: ProviderSettings, profile?: string) {
+export function configuredDriver(provider: Provider, settings: ProviderSettings, profile?: string): HarnessDriver {
   const { home, appDataDir } = profile === undefined ? location(provider, settings) : savedLocation.parse(JSON.parse(profile));
   if (provider === "codex") {
     return new CodexDriver([settings.executable || "codex", "app-server", "--stdio"], home);
   }
+  if (provider === "claude") return new ClaudeDriver([settings.executable || "claude"], home);
   if (!appDataDir) throw new Error("The Antigravity profile has no app data directory.");
   return new AntigravityDriver([
     settings.executable || "agy", "acp",
@@ -49,10 +52,11 @@ const shellWord = (value: string) => "'" + value.replaceAll("'", "'\"'\"'") + "'
 
 export function nativeLink(session: NativeSessionRecord, settings: ProviderSettings, cwd: string): NativeSessionLink {
   const { nativeSessionId, provider } = session;
-  const { home, appDataDir } = location(provider, settings);
-  const executable = settings.executable ? shellWord(settings.executable) : provider === "codex" ? "codex" : "agy";
+  const { home, appDataDir } = provider === "claude" ? savedLocation.parse(JSON.parse(session.profile)) : location(provider, settings);
+  const executable = settings.executable ? shellWord(settings.executable) : provider === "antigravity" ? "agy" : provider;
   const invoke = provider === "codex"
     ? `CODEX_HOME=${shellWord(home)} ${executable} resume ${shellWord(nativeSessionId)}`
+    : provider === "claude" ? `CLAUDE_CONFIG_DIR=${shellWord(home)} ${executable} --resume ${shellWord(nativeSessionId)}`
     : `${executable} --conversation=${shellWord(nativeSessionId)}`;
   let profileNote: string | undefined;
   if (provider === "codex" && home !== join(homedir(), ".codex")) {
@@ -61,6 +65,7 @@ export function nativeLink(session: NativeSessionRecord, settings: ProviderSetti
   if (provider === "antigravity" && (home !== join(homedir(), ".gemini") || appDataDir !== "antigravity-cli")) {
     profileNote = "Use the same Antigravity profile in the CLI.";
   }
+  if (provider === "claude") profileNote = "Baton resumes this session. Messages sent in the CLI stay in the Claude Code transcript.";
   return {
     nativeSessionId, provider, resumeCommand: `cd ${shellWord(cwd)} && ${invoke}`,
     desktopUrl: provider === "codex" && z.uuid().safeParse(nativeSessionId).success

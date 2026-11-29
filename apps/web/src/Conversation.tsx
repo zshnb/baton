@@ -9,14 +9,16 @@ import { apiUrl } from "./client.ts";
 import type { Interaction, Provider, Turn } from "./types.ts";
 import { Stat, totals } from "./Diff.tsx";
 
-export const providerName: Record<Provider, string> = { codex: "Codex", antigravity: "Antigravity" };
+export const providerName: Record<Provider, string> = { codex: "Codex", antigravity: "Antigravity", claude: "Claude Code" };
 
 export function BatonMark() {
   return <span className="brand-mark" aria-hidden="true"><i></i><i></i></span>;
 }
 
 export function ProviderMark({ provider, small = false }: { provider: Provider; small?: boolean }) {
-  return <span aria-hidden="true" className={`provider-mark ${provider}${small ? " small" : ""}`} />;
+  return <span aria-hidden="true" className={`provider-mark ${provider}${small ? " small" : ""}`}>
+    {provider === "claude" && <Terminal size={small ? 13 : 16} />}
+  </span>;
 }
 
 type ResponsePayload = { decision: "allow" | "deny" } | { answers: Record<string, string[]> };
@@ -140,7 +142,7 @@ export function Conversation({ turns, pending, selectedDiff, preview, interactio
         <div className="empty-thread">
           {opening ? <LoaderCircle className="spin" size={24} /> : <BatonMark />}
           <h2>{opening ? "Opening thread…" : "What are we working on?"}</h2>
-          {!opening && <p className="route-hints">Route a message with <code>@codex</code> or <code>@agy</code></p>}
+          {!opening && <p className="route-hints">Route a message with <code>@codex</code>, <code>@agy</code>, or <code>@claude</code></p>}
         </div>
       ) : <div className="timeline">
         {visibleTurns.map((turn) => (

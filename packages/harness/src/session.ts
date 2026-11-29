@@ -53,7 +53,7 @@ export type TurnEvent =
   | Done;
 
 export interface HarnessDriver {
-  readonly kind: "codex" | "antigravity";
+  readonly kind: "codex" | "antigravity" | "claude";
   probe(cwd: string): Promise<Probe>;
   signIn?(cwd: string, options: LoginOptions): Promise<void>;
   readNativeHistory?(cwd: string, nativeSessionId: string): Promise<NativeTranscriptTurn[]>;

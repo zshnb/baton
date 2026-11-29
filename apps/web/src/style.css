@@ -240,6 +240,7 @@ kbd { color: var(--quiet); font: 11.5px var(--mono); white-space: nowrap; }
 .synced { border-radius: 999px; background: var(--hover); padding: 2px 7px; }
 [data-provider="codex"] { --provider-bg: var(--codex-bg); --provider-border: var(--codex-border); }
 [data-provider="antigravity"] { --provider-bg: var(--agy-bg); --provider-border: var(--agy-border); }
+[data-provider="claude"] { --provider-bg: #d977571f; --provider-border: #d9775766; }
 .provider-mark {
   display: inline-block; flex: none; width: 24px; height: 24px;
   background: center / contain no-repeat;
@@ -247,6 +248,7 @@ kbd { color: var(--quiet); font: 11.5px var(--mono); white-space: nowrap; }
 .provider-mark.codex { background-image: url("./assets/codex-light.png"); }
 :root[data-theme="dark"] .provider-mark.codex { background-image: url("./assets/codex-dark.png"); }
 .provider-mark.antigravity { background-image: url("./assets/antigravity.png"); }
+.provider-mark.claude { display: inline-grid; place-items: center; color: #d97757; }
 .provider-mark.small { width: 20px; height: 20px; }
 .inline-diff { min-height: 28px; padding-inline: 7px; }
 .stat { display: inline-flex; gap: 5px; font: 550 11.5px var(--mono); white-space: nowrap; }

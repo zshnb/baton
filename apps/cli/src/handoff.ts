@@ -1,6 +1,6 @@
 import type { HarnessDriver, HarnessSession, HistoryItem, TurnEvent } from "@baton/harness";
 
-type Kind = HarnessDriver["kind"];
+type Kind = "codex" | "antigravity";
 type Step = { kind: Kind; prompt: string };
 type Options = {
   cwd: string;

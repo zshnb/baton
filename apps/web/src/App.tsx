@@ -14,6 +14,7 @@ import { Settings } from "./Settings.tsx";
 import { exampleModels, exampleProject, exampleThreads, exampleTurns } from "./example.ts";
 import { encodeImage, fileImageType, maxImageBytes, maxImages } from "./images.ts";
 import type { Catalog, Interaction, NativeSyncResult, Opened, Provider, Thread, Turn, Workspace } from "./types.ts";
+import { providerIds } from "./types.ts";
 
 const empty: Workspace = { projects: [], threads: [] };
 const lastThread = "baton.lastThread";
@@ -28,9 +29,10 @@ const tooManyImages = (files: File[]) => files.length > maxImages || files.reduc
 const imageLimit = "Attach up to 4 images, 5 MB in total.";
 
 function routePrompt(text: string): { prompt: string; provider?: Provider } {
-  const prefix = /^@(codex|agy)(?:\s+|$)/i.exec(text);
+  const prefix = /^@(codex|agy|claude)(?:\s+|$)/i.exec(text);
   if (!prefix) return { prompt: text };
-  return { prompt: text.slice(prefix[0].length).trim(), provider: prefix[1].toLowerCase() === "codex" ? "codex" : "antigravity" };
+  const name = prefix[1].toLowerCase();
+  return { prompt: text.slice(prefix[0].length).trim(), provider: name === "agy" ? "antigravity" : name === "claude" ? "claude" : "codex" };
 }
 
 function OpenProject({ close, onOpen }: { close: () => void; onOpen: (folder?: string) => Promise<void> }) {
@@ -138,8 +140,8 @@ function Sidebar({ workspace, current, collapsed, overlay, toggle, pick, open, n
                 <span>{thread.title}</span>
               </button></Tooltip>
               {project.id !== "preview" && <IconButton className="thread-delete"
-                label={`Permanently delete “${thread.title}” and its linked native conversations`}
-                tooltip="Permanently delete this thread and its linked native conversations"
+                label={`Permanently delete “${thread.title}”`}
+                tooltip="Delete this thread and linked Codex or Antigravity conversations"
                 disabled={deleting !== null || thread.id in runs} onClick={() => deleteThread(thread)}>
                 <Trash2 size={15} aria-hidden="true" />
               </IconButton>}
@@ -314,8 +316,8 @@ export function App() {
       if (cancelled) return;
       setCatalog({ id: project.id, value });
       setModel((selection) => {
-        const other = selection.provider === "codex" ? "antigravity" : "codex";
-        return !value[selection.provider].enabled && value[other].enabled ? { provider: other, model: "" } : selection;
+        const other = providerIds.find((provider) => value[provider].enabled);
+        return !value[selection.provider].enabled && other ? { provider: other, model: "" } : selection;
       });
     }).catch((failure) => { if (!cancelled) setError(message(failure)); });
     return () => { cancelled = true; };
@@ -488,7 +490,7 @@ export function App() {
       await streamTurn({
         threadId: current.id, projectId: project.id, provider, prompt, model: pending.model,
         modelLabel, permissionMode,
-        reasoning: provider === "codex" ? reasoningEffort(chosen, selection.reasoning) : undefined,
+        reasoning: provider !== "antigravity" ? reasoningEffort(chosen, selection.reasoning) : undefined,
         resumeCodexThread: retry?.nativeSessionId,
         retryTurnId: retry?.turn.id,
         images: sentFiles.length ? await Promise.all(sentFiles.map(encodeImage)) : undefined,

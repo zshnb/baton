@@ -22,6 +22,11 @@ export const exampleModels: Catalog = {
       { id: "gemini-4-neon-low", label: "Gemini 4 Neon · Low", defaultReasoning: "low" },
     ],
   },
+  claude: {
+    enabled: true, available: true, signedIn: true, models: [
+      { id: "default", label: "Default", isDefault: true, reasoning: ["low", "medium", "high"] },
+    ],
+  },
 };
 
 const hook: Change = {

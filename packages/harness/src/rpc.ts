@@ -13,6 +13,7 @@ const maxFrameBytes = 16 * 1024 * 1024;
 
 export type Params = z.infer<typeof record>;
 export type Command = readonly [executable: string, ...args: string[]];
+type WireCodec = { encode(frame: Params): object; decode(frame: unknown): unknown };
 
 export class RpcError extends Error {
   readonly code: number;
@@ -26,6 +27,7 @@ export class RpcError extends Error {
 export class JsonlRpc {
   #child: ChildProcessWithoutNullStreams;
   #version: { jsonrpc?: "2.0" };
+  #codec?: WireCodec;
   #exited = Promise.withResolvers<void>();
   #pending = new Map<number, {
     method: string;
@@ -41,9 +43,10 @@ export class JsonlRpc {
     throw new RpcError(-32601, `Unsupported server request: ${method}`);
   };
 
-  constructor(command: Command, cwd: string, includeVersion: boolean, options?: { env?: NodeJS.ProcessEnv; signal?: AbortSignal }) {
+  constructor(command: Command, cwd: string, includeVersion: boolean, options?: { env?: NodeJS.ProcessEnv; signal?: AbortSignal }, codec?: WireCodec) {
     const [executable, ...args] = command;
     this.#version = includeVersion ? { jsonrpc: "2.0" } : {};
+    this.#codec = codec;
     this.#child = spawn(executable, args, { cwd, stdio: "pipe", ...options });
     this.#child.stderr.resume();
     this.#child.on("error", (error) => this.#fail(error));
@@ -71,7 +74,10 @@ export class JsonlRpc {
         if (newline === -1) return;
         try {
           line += decoder.end();
-          if (line.trim()) this.#receive(JSON.parse(line));
+          if (line.trim()) {
+            const frame: unknown = JSON.parse(line);
+            this.#receive(this.#codec ? this.#codec.decode(frame) : frame);
+          }
         } catch (error) {
           this.#fail(new Error(`Invalid ${executable} JSON-RPC frame`, { cause: error }));
           return;
@@ -114,8 +120,8 @@ export class JsonlRpc {
     }
   }
 
-  #send(frame: object): void {
-    if (!this.#error) this.#child.stdin.write(JSON.stringify({ ...this.#version, ...frame }) + "\n");
+  #send(frame: Params): void {
+    if (!this.#error) this.#child.stdin.write(JSON.stringify(this.#codec ? this.#codec.encode(frame) : { ...this.#version, ...frame }) + "\n");
   }
 
   #fail(error: Error): void {

@@ -15,7 +15,7 @@ const maxEncodedImageBytes = Math.ceil(maxImageBytes / 3) * 4;
 const newTurn = z.object({
   threadId: z.string().uuid(),
   projectId: z.uuid().optional(),
-  provider: z.enum(["codex", "antigravity"]),
+  provider: providerId,
   model: z.string().max(250).default(""),
   modelLabel: z.string().trim().min(1).max(250),
   reasoning: z.string().max(40).optional(),
@@ -161,8 +161,8 @@ export function createApi(options: {
   function models(project: Project): Promise<Catalog> {
     const cached = catalogCache.get(project.id);
     if (cached && cached.expires > Date.now()) return cached.value;
-    const value = Promise.all([probe("codex", project.path), probe("antigravity", project.path)])
-      .then(([codex, antigravity]) => ({ codex, antigravity }));
+    const value = Promise.all([probe("codex", project.path), probe("antigravity", project.path), probe("claude", project.path)])
+      .then(([codex, antigravity, claude]) => ({ codex, antigravity, claude }));
     catalogCache.set(project.id, { expires: Date.now() + 90_000, value });
     return value;
   }
@@ -257,6 +257,8 @@ export function createApi(options: {
       await Promise.all(closeThreadSessions(id));
       const project = store.project(thread.projectId)!;
       for (const { provider, profile, nativeSessionId } of store.nativeSessions(id)) {
+        // Claude Code has no per-session deletion command.
+        if (provider === "claude") continue;
         try {
           const harness = driver(provider, profile);
           if (!harness.deleteNativeSession) throw new Error("This driver does not support native deletion.");
@@ -424,7 +426,8 @@ export function createApi(options: {
           nativeSessionId: session.nativeSessionId, throughTurnId: null,
         } };
         warm.set(key, entry);
-        if (!saved) store.saveNativeSession(entry.record);
+        // Claude preselects its ID and creates the native session during the turn.
+        if (!saved && input.provider !== "claude") store.saveNativeSession(entry.record);
       }
       run.session = entry.session;
       run.signal.signal.throwIfAborted();

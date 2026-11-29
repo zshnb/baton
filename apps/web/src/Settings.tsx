@@ -9,13 +9,13 @@ import { useNotify } from "./components/ui/Feedback.tsx";
 import { PathInput } from "./components/ui/PathInput.tsx";
 import { currentTheme, setTheme, themes, type Theme } from "./theme.ts";
 import type { LoginState, Provider, ProviderSettings, ProviderStatus, ProvidersResponse } from "./types.ts";
+import { providerIds as providers } from "./types.ts";
 
-const providers = ["codex", "antigravity"] as const;
 const permissionOptions = [
-  { value: "auto", label: "Auto", detail: "Runs in a sandbox and asks for approval when required.", icon: <ShieldCheck size={15} aria-hidden="true" /> },
+  { value: "auto", label: "Auto", detail: "Uses the agent’s standard safety checks and asks for approval when required.", icon: <ShieldCheck size={15} aria-hidden="true" /> },
   { value: "full-access", label: "Full Access", detail: "Uses your account permissions and skips tool approvals.", icon: <ShieldAlert size={15} aria-hidden="true" />, tone: "danger" },
 ] as const;
-const authNames: Record<string, string> = { chatgpt: "ChatGPT account", apiKey: "API key", amazonBedrock: "Amazon Bedrock", gcp: "Google Cloud", local: "Local Antigravity account" };
+const authNames: Record<string, string> = { chatgpt: "ChatGPT account", "claude.ai": "Claude account", apiKey: "API key", amazonBedrock: "Amazon Bedrock", gcp: "Google Cloud", local: "Local Antigravity account" };
 const accountTypes = [
   { value: "oauth-personal", label: "Personal Google Account" },
   { value: "oauth-business", label: "Gemini Enterprise" },
@@ -62,7 +62,7 @@ export function Settings({ close, onChanged, modifier, permissionMode, onPermiss
   onPermissionChanged: (mode: PermissionMode) => void;
 }) {
   const notify = useNotify();
-  const probeIds = useRef({ codex: 0, antigravity: 0 });
+  const probeIds = useRef({ codex: 0, antigravity: 0, claude: 0 });
   const operation = useRef(false);
   const [section, setSection] = useState<Section>("general");
   const [data, setData] = useState<ProvidersResponse>();
@@ -76,7 +76,7 @@ export function Settings({ close, onChanged, modifier, permissionMode, onPermiss
   const [appearancePending, setAppearancePending] = useState(false);
   const [systemDark, setSystemDark] = useState(() => matchMedia("(prefers-color-scheme: dark)").matches);
 
-  const provider = section === "codex" || section === "antigravity" ? section : undefined;
+  const provider = section === "general" || section === "shortcuts" ? undefined : section;
   const saved = provider && data?.[provider].settings;
   const draft = provider && saved ? drafts[provider] ?? pathsOf(saved) : undefined;
   const login = provider && data?.[provider].login;
@@ -144,8 +144,9 @@ export function Settings({ close, onChanged, modifier, permissionMode, onPermiss
 
   const codexWaiting = data?.codex.login.status === "waiting";
   const agyWaiting = data?.antigravity.login.status === "waiting";
+  const claudeWaiting = data?.claude.login.status === "waiting";
   useEffect(() => {
-    if (!codexWaiting && !agyWaiting) return;
+    if (!codexWaiting && !agyWaiting && !claudeWaiting) return;
     let stopped = false;
     const timers = new Set<ReturnType<typeof setTimeout>>();
     function schedule(kind: Provider) {
@@ -168,8 +169,9 @@ export function Settings({ close, onChanged, modifier, permissionMode, onPermiss
     }
     if (codexWaiting) schedule("codex");
     if (agyWaiting) schedule("antigravity");
+    if (claudeWaiting) schedule("claude");
     return () => { stopped = true; timers.forEach(clearTimeout); };
-  }, [codexWaiting, agyWaiting, onChanged, refresh]);
+  }, [codexWaiting, agyWaiting, claudeWaiting, onChanged, refresh]);
 
   function changePath(kind: Provider, settings: ProviderSettings, key: keyof Paths, value: string) {
     setDrafts((previous) => ({ ...previous, [kind]: { ...previous[kind] ?? pathsOf(settings), [key]: value } }));
@@ -275,7 +277,7 @@ export function Settings({ close, onChanged, modifier, permissionMode, onPermiss
           </section>
           <section className="settings-card">
             <div className="settings-card-head"><h3>Workspace</h3><span className="provider-status" data-tone="connected"><i className="provider-dot" data-tone="connected" /> Local</span></div>
-            <p className="settings-help">Projects and conversations are saved on this device. Codex and Antigravity connect through their local CLIs.</p>
+            <p className="settings-help">Projects and conversations are saved on this device. Agents connect through their local CLIs.</p>
           </section>
         </>}
         {section === "shortcuts" && <Shortcuts modifier={modifier} />}
@@ -283,7 +285,7 @@ export function Settings({ close, onChanged, modifier, permissionMode, onPermiss
           onSubmit={(event) => { event.preventDefault(); if (dirty) void persist(draft, "paths"); }}>
           <section className="settings-card settings-provider">
             <ProviderMark provider={provider} />
-            <div><h3>{title}</h3><p className="settings-help">{provider === "codex" ? "Codex app-server" : "Antigravity ACP"}</p></div>
+            <div><h3>{title}</h3><p className="settings-help">{provider === "codex" ? "Codex app-server" : provider === "antigravity" ? "Antigravity ACP" : "Claude Code CLI"}</p></div>
             <div className="provider-toggle"><span>Enabled</span><Switch label={`Enable ${title}`} checked={saved.enabled}
               disabled={blocked} onCheckedChange={(enabled) => void persist({ enabled }, "instant")} /></div>
           </section>
@@ -316,7 +318,7 @@ export function Settings({ close, onChanged, modifier, permissionMode, onPermiss
             </div> : <div className="provider-actions">
               <Button variant={connected ? "secondary" : "primary"} loading={pending === "login"}
                 disabled={!!pending || !saved.enabled} onClick={() => void signIn()}>
-                {connected ? "Sign in again" : provider === "codex" ? "Sign in with ChatGPT"
+                {connected ? "Sign in again" : provider === "codex" ? "Sign in with ChatGPT" : provider === "claude" ? "Sign in with Claude"
                   : saved.googleMethod === "oauth-business" ? "Sign in with Gemini Enterprise" : "Sign in with Google"}
               </Button>
             </div>}
@@ -325,10 +327,10 @@ export function Settings({ close, onChanged, modifier, permissionMode, onPermiss
           <Collapsible className="settings-card settings-advanced" defaultOpen={hasPaths(saved) || dirty}
             label={<><strong>CLI &amp; Directories</strong><span>{hasPaths(draft) ? "Custom paths" : "Using defaults"}</span></>}>
             <div className="settings-fields">
-              <PathInput label="CLI executable" value={draft.executable} placeholder={provider === "codex" ? "Use codex from PATH" : "Use agy from PATH"}
+              <PathInput label="CLI executable" value={draft.executable} placeholder={`Use ${provider === "antigravity" ? "agy" : provider} from PATH`}
                 disabled={blocked} browse="file" onChange={(value) => changePath(provider, saved, "executable", value)} />
-              <PathInput label={provider === "codex" ? "Codex home" : "Gemini directory"} value={draft.home}
-                placeholder={provider === "codex" ? "~/.codex" : "~/.gemini"} disabled={blocked} browse="directory"
+              <PathInput label={provider === "codex" ? "Codex home" : provider === "claude" ? "Claude config directory" : "Gemini directory"} value={draft.home}
+                placeholder={`~/.${provider === "antigravity" ? "gemini" : provider}`} disabled={blocked} browse="directory"
                 onChange={(value) => changePath(provider, saved, "home", value)} />
               {provider === "antigravity" && <PathInput label="Application data directory name" value={draft.appDataDir}
                 placeholder="antigravity-cli" disabled={blocked} maxLength={100} onChange={(value) => changePath(provider, saved, "appDataDir", value)} />}
