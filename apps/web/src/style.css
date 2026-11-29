@@ -25,7 +25,6 @@
   --on-action: #fff;
   --disabled: #dedede;
   --on-disabled: #656565;
-  --codex-fg: #087357;
   --codex-bg: #10a37f1f;
   --codex-border: #10a37f45;
   --agy-fg: #404ad7;
@@ -71,7 +70,6 @@
   --on-action: #171717;
   --disabled: #494949;
   --on-disabled: #b0b0b0;
-  --codex-fg: #46d8a5;
   --codex-bg: #10a37f33;
   --codex-border: #34d39955;
   --agy-fg: #aabaff;
@@ -240,13 +238,16 @@ kbd { color: var(--quiet); font: 11.5px var(--mono); white-space: nowrap; }
 .identity strong { font-weight: 600; }
 .identity :is(.identity-model, .synced) { color: var(--quiet); font-size: 11.5px; overflow-wrap: anywhere; }
 .synced { border-radius: 999px; background: var(--hover); padding: 2px 7px; }
-.provider-mark, [data-provider] { --provider-color: var(--codex-fg); --provider-bg: var(--codex-bg); --provider-border: var(--codex-border); }
-.provider-mark.antigravity, [data-provider="antigravity"] { --provider-color: var(--agy-fg); --provider-bg: var(--agy-bg); --provider-border: var(--agy-border); }
+[data-provider="codex"] { --provider-bg: var(--codex-bg); --provider-border: var(--codex-border); }
+[data-provider="antigravity"] { --provider-bg: var(--agy-bg); --provider-border: var(--agy-border); }
 .provider-mark {
-  display: inline-grid; place-items: center; flex: none; width: 24px; height: 24px; border-radius: 8px;
-  color: var(--provider-color); background: var(--provider-bg); border: 1px solid var(--provider-border);
+  display: inline-block; flex: none; width: 24px; height: 24px;
+  background: center / contain no-repeat;
 }
-.provider-mark.small { width: 20px; height: 20px; border-radius: 6px; }
+.provider-mark.codex { background-image: url("./assets/codex-light.png"); }
+:root[data-theme="dark"] .provider-mark.codex { background-image: url("./assets/codex-dark.png"); }
+.provider-mark.antigravity { background-image: url("./assets/antigravity.png"); }
+.provider-mark.small { width: 20px; height: 20px; }
 .inline-diff { min-height: 28px; padding-inline: 7px; }
 .stat { display: inline-flex; gap: 5px; font: 550 11.5px var(--mono); white-space: nowrap; }
 .added { color: var(--added); }
@@ -539,7 +540,7 @@ kbd { color: var(--quiet); font: 11.5px var(--mono); white-space: nowrap; }
 .settings-shortcuts dd { display: inline-flex; gap: 3px; margin: 0; }
 .settings-shortcuts kbd { min-width: 19px; padding: 2px 5px; border: 1px solid var(--border); border-bottom-width: 2px; border-radius: 5px; background: var(--subtle); text-align: center; }
 .settings-provider { display: flex; align-items: center; gap: 10px; }
-.settings-provider > .provider-mark { width: 36px; height: 36px; border-radius: 11px; }
+.settings-provider > .provider-mark { width: 36px; height: 36px; }
 .provider-toggle {
   display: inline-flex; align-items: center; gap: 7px; margin-inline-start: auto; font-size: 12px; font-weight: 550;
 }

@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import Markdown from "react-markdown";
 import type { Components } from "react-markdown";
-import { CircleHelp, Copy, FileCode2, GitCompareArrows, ListChecks, LoaderCircle, ShieldAlert, Sparkles, Terminal, Wrench } from "lucide-react";
+import { CircleHelp, Copy, FileCode2, GitCompareArrows, ListChecks, LoaderCircle, ShieldAlert, Terminal, Wrench } from "lucide-react";
 import { Button, IconButton, Input, RadioChoices, Select } from "./components/ui/Controls.tsx";
 import { Collapsible } from "./components/ui/Overlays.tsx";
 import { useCopy } from "./components/ui/Feedback.tsx";
@@ -16,9 +16,7 @@ export function BatonMark() {
 }
 
 export function ProviderMark({ provider, small = false }: { provider: Provider; small?: boolean }) {
-  return <span aria-hidden="true" className={`provider-mark ${provider} ${small ? "small" : ""}`}>
-    {provider === "codex" ? <Terminal size={small ? 14 : 17} /> : <Sparkles size={small ? 13 : 17} />}
-  </span>;
+  return <span aria-hidden="true" className={`provider-mark ${provider}${small ? " small" : ""}`} />;
 }
 
 type ResponsePayload = { decision: "allow" | "deny" } | { answers: Record<string, string[]> };
