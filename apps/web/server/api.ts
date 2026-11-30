@@ -3,7 +3,7 @@ import type { IncomingMessage, ServerResponse } from "node:http";
 import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 import { z } from "zod";
-import { formatTurnPrompt, NativeSessionUnavailableError, type HarnessDriver, type HarnessSession, type HistoryItem, type PermissionMode } from "@baton/harness";
+import { formatTurnPrompt, NativeSessionActiveWriterError, NativeSessionUnavailableError, type HarnessDriver, type HarnessSession, type HistoryItem, type PermissionMode } from "@baton/harness";
 import { imageTypes, maxImageBytes, maxImages, type ImageType } from "../src/images.ts";
 import type { Catalog, Interaction, LoginState, NativeSessionRecord, NativeSyncResult, Project, Provider, ProviderStatus, StreamMessage, Thread, Turn } from "../src/types.ts";
 import { changesBetween, locateProject, scratchProject, snapshot } from "./git.ts";
@@ -37,6 +37,7 @@ const response = z.object({
 });
 
 type SessionEntry = { session: HarnessSession; record: NativeSessionRecord; permissionMode: PermissionMode; timeout?: ReturnType<typeof setTimeout> };
+type SyncResult = NativeSyncResult & { codexHistory?: { sessionId: string; turnIds: string[] } };
 type Active = {
   projectId: string;
   threadId: string;
@@ -131,7 +132,7 @@ export function createApi(options: {
   const store = new Store(options.directory ?? process.env.BATON_DATA_DIR ?? join(homedir(), ".baton"));
   const warm = new Map<string, SessionEntry>();
   const active = new Map<string, Active>();
-  const syncing = new Map<string, { threadId: string; result: Promise<NativeSyncResult> }>();
+  const syncing = new Map<string, { threadId: string; result: Promise<SyncResult> }>();
   const deleting = new Map<string, Promise<void>>();
   const logins = new Map<Provider, LoginJob>();
   const catalogCache = new Map<string, { expires: number; value: Promise<Catalog> }>();
@@ -274,7 +275,7 @@ export function createApi(options: {
     return result;
   }
 
-  function synchronize(thread: Thread, project: Project): Promise<NativeSyncResult> {
+  function synchronize(thread: Thread, project: Project): Promise<SyncResult> {
     requireThreadNotDeleting(thread.id);
     const existing = syncing.get(project.id);
     if (existing?.threadId === thread.id) return existing.result;
@@ -283,6 +284,7 @@ export function createApi(options: {
     }
     const result = (async () => {
       let changed = 0;
+      let codexHistory: SyncResult["codexHistory"];
       for (const provider of providerId.options) {
         const config = settings(provider);
         if (!config.enabled) continue;
@@ -292,12 +294,21 @@ export function createApi(options: {
         const harness = driver(provider);
         if (!harness.readNativeHistory) continue;
         try {
-          const transcript = await harness.readNativeHistory(project.path, record.nativeSessionId).catch((error: unknown) => {
+          let transcript = await harness.readNativeHistory(project.path, record.nativeSessionId).catch((error: unknown) => {
             if (error instanceof NativeSessionUnavailableError) return null;
             throw error;
           });
           if (!store.thread(thread.id)) return { changed: 0, turns: [] };
+          if (transcript && record.forkedThroughNativeTurnId) {
+            // The inherited turns are already represented in the Baton conversation.
+            const inherited = transcript.findIndex(({ key }) => key === record.forkedThroughNativeTurnId);
+            if (inherited < 0) throw new Error("The Codex fork no longer contains its original history boundary.");
+            transcript = transcript.slice(inherited + 1);
+          }
           const imported = transcript ? store.mergeNativeHistory(record, transcript) : 0;
+          if (provider === "codex" && transcript) {
+            codexHistory = { sessionId: record.nativeSessionId, turnIds: transcript.map(({ key }) => key) };
+          }
           changed += imported;
           if (!transcript || imported) {
             const key = `${thread.id}:${provider}`;
@@ -312,7 +323,7 @@ export function createApi(options: {
           throw new HttpError(502, `Could not sync ${provider} history. ${errorMessage(error)}`);
         }
       }
-      return { changed, turns: store.turns(thread.id) };
+      return { changed, turns: store.turns(thread.id), codexHistory };
     })().finally(() => { syncing.delete(project.id); });
     syncing.set(project.id, { threadId: thread.id, result });
     return result;
@@ -333,7 +344,7 @@ export function createApi(options: {
     if ([...active.values()].some((run) => run.projectId === project.id)) {
       throw new HttpError(409, "Another turn is running in this repository.");
     }
-    await synchronize(thread, project);
+    const { codexHistory } = await synchronize(thread, project);
     if (closing) throw new HttpError(503, "Baton is closing.");
     if (res.destroyed) return;
     requireThreadNotDeleting(thread.id);
@@ -389,6 +400,8 @@ export function createApi(options: {
     let entry = warm.get(key);
     clearTimeout(entry?.timeout);
     let before: string | undefined;
+    let continuedInNewSession = false;
+    let inheritedTurns: Set<string> | undefined;
     let origin: { wirePrompt: string; nativeKey?: string } | undefined;
     try {
       before = await snapshot(project.path);
@@ -406,7 +419,37 @@ export function createApi(options: {
         const harness = driver(input.provider);
         const session = await harness.openSession(project.path, saved?.nativeSessionId, permissionMode, {
           restoreArchived: !!input.resumeCodexThread,
-        }).catch((error: unknown) => {
+        }).catch(async (error: unknown) => {
+          if (saved && error instanceof NativeSessionActiveWriterError) {
+            if (codexHistory?.sessionId !== saved.nativeSessionId) {
+              throw new Error("Baton could not verify that the previous Codex turn had finished. Your message was not sent.");
+            }
+            run.signal.signal.throwIfAborted();
+            continuedInNewSession = true;
+            const lastNativeTurn = codexHistory.turnIds.at(-1);
+            if (lastNativeTurn && harness.forkSession) {
+              const inherited = store.nativeTurnIds(saved, new Set(codexHistory.turnIds));
+              const through = previous.findLast(({ id, external }) => !external && inherited.has(id));
+              if (through || !saved.forkedThroughNativeTurnId) {
+                const fork = await harness.forkSession(project.path, saved.nativeSessionId, lastNativeTurn, permissionMode);
+                if (fork) {
+                  saved = { ...saved, nativeSessionId: fork.nativeSessionId, throughTurnId: through?.id ?? null,
+                    forkedThroughNativeTurnId: lastNativeTurn };
+                  inheritedTurns = inherited;
+                  const label = "Continued in a new Codex session with the original history";
+                  turn.activities.push({ kind: "tool", label });
+                  run.send({ type: "activity", label });
+                  return fork;
+                }
+              }
+            }
+            run.signal.signal.throwIfAborted();
+            saved = undefined;
+            const label = "Continued in a new Codex session with recent Baton history";
+            turn.activities.push({ kind: "tool", label });
+            run.send({ type: "activity", label });
+            return harness.openSession(project.path, undefined, permissionMode);
+          }
           if (input.resumeCodexThread) {
             throw new Error(`thread/resume: thread ${input.resumeCodexThread} is still unavailable for retry. ${errorMessage(error)}`, { cause: error });
           }
@@ -427,19 +470,29 @@ export function createApi(options: {
         } };
         warm.set(key, entry);
         // Claude preselects its ID and creates the native session during the turn.
-        if (!saved && input.provider !== "claude") store.saveNativeSession(entry.record);
+        if (!saved && !continuedInNewSession && input.provider !== "claude") store.saveNativeSession(entry.record);
       }
       run.session = entry.session;
       run.signal.signal.throwIfAborted();
       if (input.model) await entry.session.setModel(input.model, input.reasoning);
-      const throughTurnId = store.nativeSession(thread.id, input.provider, entry.record.profile)?.throughTurnId ?? null;
+      const throughTurnId = continuedInNewSession ? entry.record.throughTurnId
+        : store.nativeSession(thread.id, input.provider, entry.record.profile)?.throughTurnId ?? null;
       const seen = previous.findIndex(({ id }) => id === throughTurnId);
       const missing = previous.slice(seen + 1);
-      const alreadyNative = store.nativeTurnIds(entry.record);
+      const alreadyNative = inheritedTurns ?? store.nativeTurnIds(entry.record);
       const delta = historyItems(missing.filter(({ id }) => !alreadyNative.has(id)));
       if (delta.length && entry.session.injectHistory) {
         await entry.session.injectHistory(delta);
         entry.record = { ...entry.record, throughTurnId: missing.at(-1)!.id };
+        if (!continuedInNewSession) store.saveNativeSession(entry.record);
+      }
+      if (continuedInNewSession) {
+        if (before !== await snapshot(project.path)) {
+          before = undefined;
+          throw new Error("The workspace changed while Baton was opening a new Codex session. Your message was not sent.");
+        }
+        run.signal.signal.throwIfAborted();
+        entry.record = { ...entry.record, throughTurnId: previous.at(-1)?.id ?? null };
         store.saveNativeSession(entry.record);
       }
       run.signal.signal.throwIfAborted();
@@ -607,7 +660,8 @@ export function createApi(options: {
         }
         if (path[2] && path[3] === "sync-native") {
           const { thread, project } = projectsThread(path[2]);
-          return json(res, await synchronize(thread, project));
+          const { changed, turns } = await synchronize(thread, project);
+          return json(res, { changed, turns });
         }
         if (path[2] && path[3] === "native-sessions") {
           const { thread, project } = projectsThread(path[2]);

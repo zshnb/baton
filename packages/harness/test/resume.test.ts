@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { test } from "node:test";
-import { AntigravityDriver, CodexDriver, NativeSessionUnavailableError } from "../src/index.ts";
+import { AntigravityDriver, CodexDriver, NativeSessionActiveWriterError, NativeSessionUnavailableError } from "../src/index.ts";
 
 test("Codex permanently deletes the requested thread and tolerates an already deleted rollout", async () => {
   const nativeId = randomUUID();
@@ -137,6 +137,42 @@ test("Codex restores an archived thread only on explicit retry", async () => {
   const session = await driver.openSession(process.cwd(), "original", "auto", { restoreArchived: true });
   try { assert.equal(session.nativeSessionId, "original"); }
   finally { await session.close(); }
+});
+
+test("Codex identifies an active writer and can fork through a completed turn", async () => {
+  const driver = new CodexDriver([process.execPath, "-e", `
+    const assert = require("node:assert/strict");
+    require("node:readline").createInterface({ input: process.stdin }).on("line", (line) => {
+      const { id, method, params } = JSON.parse(line);
+      const send = (body) => console.log(JSON.stringify({ id, ...body }));
+      if (method === "initialized") return;
+      if (method === "initialize") return send({ result: {} });
+      if (method === "thread/turns/list") {
+        assert.equal(params.threadId, "fork");
+        assert.equal(params.limit, 1);
+        return send({ result: { data: [{ id: "completed-turn", status: "completed" }] } });
+      }
+      assert.equal(params.threadId, "original");
+      if (method === "thread/resume") {
+        return send({ error: { code: -32600, message: "thread original already has an active writer" } });
+      }
+      assert.equal(method, "thread/fork");
+      assert.equal(params.sandbox, "workspace-write");
+      assert.equal(params.approvalPolicy, "on-request");
+      assert.equal(params.ephemeral, false);
+      const { lastTurnId } = params;
+      if (lastTurnId === "unsupported") return send({ error: { code: -32601, message: "Unsupported method" } });
+      assert.ok(["completed-turn", "ignored-cutoff"].includes(lastTurnId));
+      send({ result: { thread: { id: "fork" } } });
+    });
+  `]);
+  await assert.rejects(driver.openSession(process.cwd(), "original"), NativeSessionActiveWriterError);
+  const session = await driver.forkSession(process.cwd(), "original", "completed-turn", "auto");
+  assert.ok(session);
+  try { assert.equal(session.nativeSessionId, "fork"); }
+  finally { await session.close(); }
+  assert.equal(await driver.forkSession(process.cwd(), "original", "unsupported", "auto"), undefined);
+  assert.equal(await driver.forkSession(process.cwd(), "original", "ignored-cutoff", "auto"), undefined);
 });
 
 test("Antigravity resumes through ACP and uses load only when needed", async () => {

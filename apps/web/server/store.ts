@@ -69,7 +69,7 @@ export class Store {
       );
       CREATE TABLE IF NOT EXISTS harness_sessions (
         threadId TEXT NOT NULL REFERENCES threads(id), provider TEXT NOT NULL, profile TEXT NOT NULL,
-        nativeSessionId TEXT NOT NULL, throughTurnId TEXT REFERENCES turns(id),
+        nativeSessionId TEXT NOT NULL, throughTurnId TEXT REFERENCES turns(id), forkedThroughNativeTurnId TEXT,
         PRIMARY KEY (threadId, provider, profile)
       );
       CREATE TABLE IF NOT EXISTS native_turn_origins (
@@ -78,6 +78,17 @@ export class Store {
       );
       CREATE INDEX IF NOT EXISTS native_turn_origins_session ON native_turn_origins(sessionId);
     `);
+    this.#db.exec("BEGIN IMMEDIATE");
+    try {
+      const sessionColumns = this.#db.prepare("PRAGMA table_info(harness_sessions)").all();
+      if (!sessionColumns.some(({ name }) => name === "forkedThroughNativeTurnId")) {
+        this.#db.exec("ALTER TABLE harness_sessions ADD COLUMN forkedThroughNativeTurnId TEXT");
+      }
+      this.#db.exec("COMMIT");
+    } catch (error) {
+      this.#db.close();
+      throw error;
+    }
   }
 
   theme(): "light" | "dark" | null {
@@ -165,19 +176,20 @@ export class Store {
 
   saveNativeSession(session: NativeSessionRecord): void {
     this.#db.prepare(`
-      INSERT INTO harness_sessions (threadId, provider, profile, nativeSessionId, throughTurnId)
-      VALUES (?, ?, ?, ?, ?)
+      INSERT INTO harness_sessions (threadId, provider, profile, nativeSessionId, throughTurnId, forkedThroughNativeTurnId)
+      VALUES (?, ?, ?, ?, ?, ?)
       ON CONFLICT(threadId, provider, profile) DO UPDATE SET
-        nativeSessionId = excluded.nativeSessionId, throughTurnId = excluded.throughTurnId
-    `).run(session.threadId, session.provider, session.profile, session.nativeSessionId, session.throughTurnId);
+        nativeSessionId = excluded.nativeSessionId, throughTurnId = excluded.throughTurnId,
+        forkedThroughNativeTurnId = excluded.forkedThroughNativeTurnId
+    `).run(session.threadId, session.provider, session.profile, session.nativeSessionId, session.throughTurnId, session.forkedThroughNativeTurnId ?? null);
   }
 
-  nativeTurnIds(session: NativeSessionRecord): Set<string> {
+  nativeTurnIds(session: NativeSessionRecord, nativeKeys?: ReadonlySet<string>): Set<string> {
     const rows = this.#db.prepare(`
-      SELECT turns.id FROM turns JOIN native_turn_origins ON native_turn_origins.turnId = turns.id
+      SELECT turns.id, native_turn_origins.nativeKey FROM turns JOIN native_turn_origins ON native_turn_origins.turnId = turns.id
       WHERE turns.threadId = ? AND turns.provider = ? AND native_turn_origins.sessionId = ?
-    `).all(session.threadId, session.provider, session.nativeSessionId);
-    return new Set(rows.map(({ id }) => String(id)));
+    `).all(session.threadId, session.provider, session.nativeSessionId) as { id: string; nativeKey: string | null }[];
+    return new Set(rows.filter(({ nativeKey }) => !nativeKeys || (nativeKey !== null && nativeKeys.has(nativeKey))).map(({ id }) => id));
   }
 
   mergeNativeHistory(session: NativeSessionRecord, transcript: NativeTranscriptTurn[]): number {

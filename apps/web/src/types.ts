@@ -11,6 +11,7 @@ export type NativeSessionRecord = {
   profile: string;
   nativeSessionId: string;
   throughTurnId: string | null;
+  forkedThroughNativeTurnId?: string | null;
 };
 export type NativeSessionLink = {
   provider: Provider;

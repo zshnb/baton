@@ -3,7 +3,7 @@ import { tmpdir } from "node:os";
 import { isAbsolute } from "node:path";
 import { z } from "zod";
 import { JsonlRpc, RpcError, type Command, type Params } from "./rpc.ts";
-import { formatTurnPrompt, NativeSessionUnavailableError, Session, type HarnessDriver, type HarnessSession, type HistoryItem, type LoginOptions, type Model, type NativeTranscriptTurn, type PermissionMode, type Probe, type SessionOpenOptions, type TurnInput } from "./session.ts";
+import { formatTurnPrompt, NativeSessionActiveWriterError, NativeSessionUnavailableError, Session, type HarnessDriver, type HarnessSession, type HistoryItem, type LoginOptions, type Model, type NativeTranscriptTurn, type PermissionMode, type Probe, type SessionOpenOptions, type TurnInput } from "./session.ts";
 
 const thread = z.object({ thread: z.object({ id: z.string().min(1) }) });
 const status = z.object({
@@ -39,6 +39,12 @@ const userText = z.array(z.object({ type: z.string(), text: z.string().optional(
 function missingThread(error: unknown): boolean {
   return error instanceof RpcError && error.code === -32600 &&
     /no rollout found for thread id|thread not (?:found|loaded)/i.test(error.message);
+}
+
+function sessionPolicy(cwd: string, mode: PermissionMode) {
+  return mode === "full-access"
+    ? { cwd, sandbox: "danger-full-access", approvalPolicy: "never" }
+    : { cwd, sandbox: "workspace-write", approvalPolicy: "on-request", approvalsReviewer: "user" };
 }
 
 export class CodexDriver implements HarnessDriver {
@@ -143,9 +149,7 @@ export class CodexDriver implements HarnessDriver {
     const rpc = await this.#connect(cwd);
     try {
       const workdir = resumeNativeId ? cwd : await realpath(cwd);
-      const policy = permissionMode === "full-access"
-        ? { cwd: workdir, sandbox: "danger-full-access", approvalPolicy: "never" }
-        : { cwd: workdir, sandbox: "workspace-write", approvalPolicy: "on-request", approvalsReviewer: "user" };
+      const policy = sessionPolicy(workdir, permissionMode);
       const projectId = resumeNativeId ? undefined : await this.#projectId(rpc, workdir);
       const resume = () => rpc.request("thread/resume", { ...policy, threadId: resumeNativeId, excludeTurns: true });
       const opened = thread.parse(resumeNativeId
@@ -167,7 +171,33 @@ export class CodexDriver implements HarnessDriver {
       return new HarnessSessionCodex(rpc, opened.thread.id);
     } catch (error) {
       await rpc.close();
+      if (resumeNativeId && error instanceof RpcError
+        && error.message === `thread/resume: thread ${resumeNativeId} already has an active writer`) {
+        throw new NativeSessionActiveWriterError(error.message, { cause: error });
+      }
       if (resumeNativeId && missingThread(error)) throw new NativeSessionUnavailableError(String(error));
+      throw error;
+    }
+  }
+
+  async forkSession(cwd: string, nativeSessionId: string, lastTurnId: string, permissionMode: PermissionMode): Promise<HarnessSession | undefined> {
+    const rpc = await this.#connect(cwd);
+    try {
+      const opened = thread.parse(await rpc.request("thread/fork", {
+        ...sessionPolicy(cwd, permissionMode), threadId: nativeSessionId, lastTurnId, excludeTurns: true, ephemeral: false,
+      }));
+      if (opened.thread.id === nativeSessionId) throw new Error("Codex returned the original thread instead of a fork.");
+      const latest = z.object({ data: z.array(z.object({ id: z.string(), status: z.string() })) }).parse(
+        await rpc.request("thread/turns/list", { threadId: opened.thread.id, limit: 1, sortDirection: "desc", itemsView: "notLoaded" }),
+      ).data[0];
+      if (latest?.id !== lastTurnId || latest.status !== "completed") {
+        await rpc.close();
+        return undefined;
+      }
+      return new HarnessSessionCodex(rpc, opened.thread.id);
+    } catch (error) {
+      await rpc.close();
+      if (error instanceof RpcError) return undefined;
       throw error;
     }
   }

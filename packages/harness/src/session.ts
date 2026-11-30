@@ -14,6 +14,7 @@ export type LoginOptions = {
 };
 export type HistoryItem = { role: "user" | "assistant"; text: string };
 export class NativeSessionUnavailableError extends Error {}
+export class NativeSessionActiveWriterError extends Error {}
 export type NativeTranscriptTurn = {
   key: string;
   prompt: string;
@@ -59,6 +60,7 @@ export interface HarnessDriver {
   readNativeHistory?(cwd: string, nativeSessionId: string): Promise<NativeTranscriptTurn[]>;
   deleteNativeSession?(cwd: string, nativeSessionId: string): Promise<void>;
   openSession(cwd: string, resumeNativeId?: string, permissionMode?: PermissionMode, options?: SessionOpenOptions): Promise<HarnessSession>;
+  forkSession?(cwd: string, nativeSessionId: string, lastTurnId: string, permissionMode: PermissionMode): Promise<HarnessSession | undefined>;
 }
 
 export interface HarnessSession {

@@ -21,6 +21,8 @@ PATH="$HOME/.cargo/bin:$PATH" npm run desktop:build
 
 回到 Baton 窗口时会检查当前对话的原生历史，发送下一条消息前还会再检查一次。从外部客户端同步的用户消息和助手回复会标记为 **Synced from native client**，也会参与 Agent 交接。逐轮 Git Diff 来自 Baton 内执行时记录的快照。
 
+如果 Codex 仍占用原生会话的写入权，但 Baton 已确认上一轮结束，发送时会自动在独立的 Codex 会话里接续同一条 Baton 对话。优先从最近完成的原生轮次分叉，无法分叉时使用 Baton 保存的近期历史。检测到原会话仍在执行，或工作区在接力准备期间发生变化时，Baton 会阻止本次发送。
+
 ## 本地界面
 
 需要 Node.js 24、Git，以及可在终端运行且已登录的 `codex` 和 `agy`。

@@ -124,7 +124,7 @@ export function Conversation({ turns, pending, selectedDiff, preview, interactio
   const visibleTurns = pending ? [...turns, pending] : turns;
   const latestLocalTurn = turns.findLast(({ external }) => !external);
   const retryId = latestLocalTurn?.provider === "codex" && latestLocalTurn.status === "failed"
-    ? /^thread\/resume: (?:thread|session) ([0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}) (?:already has an active writer|is archived|is still unavailable for retry)\b/i
+    ? /^thread\/resume: (?:thread|session) ([0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}) (?:is archived|is still unavailable for retry\. thread\/resume: (?:thread|session) \1 is archived)\b/i
       .exec(latestLocalTurn.error ?? "")?.[1]
     : undefined;
   useEffect(() => {
@@ -192,7 +192,7 @@ export function Conversation({ turns, pending, selectedDiff, preview, interactio
                 ))}
                 {turn === latestLocalTurn && retryId ? <div className="request-card">
                   <div className="request-title">Codex couldn't resume this conversation</div>
-                  <p className="handoff-note">Finish any running turn in Codex Desktop and archive that chat. Baton can restore it and retry your message.</p>
+                  <p className="handoff-note">Baton can restore the archived Codex chat and retry your message.</p>
                   <div className="request-actions">
                     <Button disabled={!retryCodex} onClick={() => retryCodex?.(turn, retryId)}>Restore and retry in Baton</Button>
                   </div>

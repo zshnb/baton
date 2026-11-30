@@ -285,10 +285,6 @@ test("streams edits and resumes provider sessions after restarting Baton without
 
     const handoffPrompt = { ...next, projectId: alternate.project.id };
     assert.equal((await request(`/api/threads/${keep.id}/native-sessions`, {})).status, 200);
-    handoffError = new Error(`thread/resume: thread ${handoffNativeId} already has an active writer`);
-    const blockedHandoff = await request("/api/turns", handoffPrompt);
-    assert.match(await blockedHandoff.text(), /already has an active writer/);
-
     const retry = { ...handoffPrompt, resumeCodexThread: handoffNativeId };
     assert.equal((await request("/api/turns", { ...retry, resumeCodexThread: randomUUID() })).status, 409);
     const openedBeforeRestore = sessions.length;

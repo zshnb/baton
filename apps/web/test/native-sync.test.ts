@@ -1,12 +1,12 @@
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import { once } from "node:events";
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
-import { AntigravityDriver, formatTurnPrompt, NativeSessionUnavailableError, type HarnessDriver, type HistoryItem, type NativeTranscriptTurn } from "@baton/harness";
+import { AntigravityDriver, formatTurnPrompt, NativeSessionActiveWriterError, NativeSessionUnavailableError, type HarnessDriver, type HarnessSession, type HistoryItem, type NativeTranscriptTurn } from "@baton/harness";
 import type { NativeSessionRecord, NativeSyncResult, Opened, Provider, StreamMessage, Thread, Turn } from "../src/types.ts";
 import { createApi } from "../server/api.ts";
 import { Store } from "../server/store.ts";
@@ -77,6 +77,114 @@ test("Antigravity history sync keeps interrupted retries and genuine native mess
     "Split native request", "Split native request",
   ]);
   assert.equal(store.mergeNativeHistory(session, history), 0);
+});
+
+test("sending continues past a Codex writer lock without replaying the message or inherited history", async (t) => {
+  const storage = await mkdtemp(join(tmpdir(), "baton-fork-test-"));
+  const history = new Map<string, NativeTranscriptTurn[]>();
+  const started: { session: string; prompt: string; images?: number }[] = [];
+  const attempts: string[] = [];
+  const injected: HistoryItem[][] = [];
+  let locked: string | undefined;
+  let running = false;
+  let unavailable = false;
+  let forkSupported = true;
+  let editDuringFork = false;
+  function session(id: string): HarnessSession {
+    const transcript = history.get(id) ?? [];
+    history.set(id, transcript);
+    return {
+      nativeSessionId: id,
+      async setModel() {},
+      async injectHistory(items) { injected.push(items); },
+      async *startTurn(input) {
+        started.push({ session: id, prompt: input.prompt, images: input.images?.length });
+        const key = randomUUID();
+        const answer = "Reply to " + input.prompt;
+        transcript.push({ key, prompt: input.prompt, answer });
+        yield { kind: "assistant_text", text: answer };
+        yield { kind: "done", status: "completed", nativeTurnId: key };
+      },
+      respondApproval() {}, respondUserInput() {}, async interrupt() {}, async close() {},
+    };
+  }
+  const codex: HarnessDriver = {
+    kind: "codex",
+    async probe() { return { available: true, signedIn: true, models: [] }; },
+    async readNativeHistory(_cwd, id) {
+      if (running) throw new Error("Finish the running turn in Codex before syncing it.");
+      if (unavailable) throw new NativeSessionUnavailableError("History unavailable");
+      return history.get(id)!;
+    },
+    async openSession(_cwd, id) {
+      if (id && id === locked) throw new NativeSessionActiveWriterError("Active writer");
+      return session(id ?? randomUUID());
+    },
+    async forkSession(cwd, id, lastTurnId) {
+      attempts.push(lastTurnId);
+      if (!forkSupported) return;
+      if (editDuringFork) await writeFile(join(cwd, "external-edit.txt"), "An external writer changed the workspace");
+      const forkId = randomUUID();
+      const source = history.get(id)!;
+      const boundary = source.findIndex(({ key }) => key === lastTurnId);
+      assert.ok(boundary >= 0);
+      history.set(forkId, source.slice(0, boundary + 1));
+      return session(forkId);
+    },
+  };
+  const service = createApi({ directory: storage, drivers: { codex, antigravity: { ...codex, kind: "antigravity" }, claude: { ...codex, kind: "claude" } } });
+  const server = createServer((req, res) => service.handle(req, res, () => res.writeHead(404).end()));
+  server.listen(0, "127.0.0.1");
+  t.after(async () => { await service.close(); await new Promise<void>((resolve) => server.close(() => resolve())); });
+  t.after(() => rm(storage, { recursive: true, force: true }));
+  await once(server, "listening");
+  const addr = server.address();
+  assert.ok(addr && typeof addr !== "string");
+  const request = (path: string, payload: unknown = {}) => fetch(`http://127.0.0.1:${addr.port}/api${path}`, {
+    method: "POST", headers: { "content-type": "application/json", "x-baton": "1" }, body: JSON.stringify(payload),
+  });
+  const { thread, project } = await (await request("/scratch")).json() as Opened;
+  t.after(() => rm(project.path, { recursive: true, force: true }));
+  const threadPath = `/threads/${thread.id}`;
+  const send = (prompt: string, extra = {}) => request("/turns", { threadId: thread.id, provider: "codex", modelLabel: "Fixture", prompt, ...extra });
+  assert.match(await (await send("Original turn")).text(), /"status":"completed"/);
+  const originalId = started[0].session;
+  const external = { key: randomUUID(), prompt: "External turn", answer: "External answer" };
+  history.get(originalId)!.push(external);
+  locked = originalId;
+
+  running = true;
+  assert.equal((await send("Blocked while running")).status, 502);
+  running = false;
+  unavailable = true;
+  assert.match(await (await send("Blocked without history")).text(), /could not verify/);
+  unavailable = false;
+  editDuringFork = true;
+  assert.match(await (await send("Blocked by an external edit")).text(), /workspace changed/);
+  editDuringFork = false;
+  assert.equal(started.length, 1);
+
+  const images = [{ name: "pixel.png", mimeType: "image/png", data: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jB2sAAAAASUVORK5CYII=" }];
+  assert.match(await (await send("Resume on send", { images })).text(), /original history/);
+  assert.deepEqual(attempts, [external.key, external.key]);
+  assert.equal(started.length, 2);
+  const forkId = started[1].session;
+  assert.notEqual(forkId, originalId);
+  assert.deepEqual(started[1], { session: forkId, prompt: "Resume on send", images: 1 });
+  assert.equal(injected.length, 0);
+  const synced = await (await request(`${threadPath}/sync-native`)).json() as NativeSyncResult;
+  assert.equal(synced.changed, 0);
+  assert.equal(synced.turns.filter(({ external }) => external).length, 1);
+
+  await (await request(`${threadPath}/native-sessions`)).text();
+  locked = forkId;
+  forkSupported = false;
+  assert.match(await (await send("Use stored Baton history")).text(), /recent Baton history/);
+  assert.equal(started.length, 3);
+  assert.notEqual(started[2].session, forkId);
+  assert.deepEqual(injected[0].filter(({ role }) => role === "user").map(({ text }) => text),
+    ["Original turn", "External turn", "Resume on send\n[Images were attached to this message.]"]);
+  assert.equal(history.get(originalId)!.length, 2);
 });
 
 test("imports external turns on focus and before send, then hands them to the other agent once", { timeout: 15_000 }, async () => {
