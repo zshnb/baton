@@ -119,7 +119,9 @@ export function Composer({ draft, setDraft, images, addImages, removeImage, sele
         <textarea ref={editor} rows={2} value={draft} maxLength={25_000} onChange={(event) => setDraft(event.target.value)}
           aria-label="Message Baton" placeholder={dropping ? "Drop images here" : "Message Baton…"}
           onKeyDown={(event) => {
-            if (event.key === "Enter" && !event.shiftKey && !event.nativeEvent.isComposing) {
+            const { isComposing, keyCode } = event.nativeEvent;
+            // WebKit can report the IME confirmation key (229) after compositionend.
+            if (event.key === "Enter" && !event.shiftKey && !isComposing && keyCode !== 229) {
               event.preventDefault();
               sendDraft?.();
             }
