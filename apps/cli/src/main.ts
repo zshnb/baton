@@ -4,11 +4,11 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createInterface } from "node:readline/promises";
 import { promisify, stripVTControlCharacters } from "node:util";
-import { AntigravityDriver, CodexDriver, type HarnessSession } from "@baton/harness";
+import { AntigravityDriver, ClaudeDriver, CodexDriver, DeepSeekDriver, type HarnessSession } from "@baton/harness";
 import { runHandoff } from "./handoff.ts";
 
 const exec = promisify(execFile);
-const drivers = { antigravity: new AntigravityDriver(), codex: new CodexDriver() };
+const drivers = { antigravity: new AntigravityDriver(), codex: new CodexDriver(), claude: new ClaudeDriver(), deepseek: new DeepSeekDriver() };
 const file = "baton-poc.txt";
 const lines = ["producer=antigravity", "reviewer=codex", "finisher=antigravity"];
 

@@ -2,7 +2,7 @@
 
 **在一条对话里，让多个 AI 编码助手接力协作。**
 
-Baton 是一款面向 macOS 的本地 AI 编码桌面客户端。它不转卖 Token、不经过任何第三方云端中转，直接复用你本机已登录的 **Codex（ChatGPT）**、**Antigravity（Google / Gemini Enterprise）** 与 **Claude Code** 订阅。
+Baton 是一款面向 macOS 的本地 AI 编码桌面客户端，通过本机 CLI 直接连接 **Codex（ChatGPT）**、**Antigravity（Google / Gemini Enterprise）**、**Claude Code** 和 **DeepSeek Harness**。
 
 在同一个对话和同一个本地 Git 仓库中，你可以按每条消息自由切换最擅长的模型接力写代码，也可以在任意历史节点一键换模型重跑、直观对比不同方案的代码差异，再采纳最满意的结果继续开发。
 
@@ -11,7 +11,7 @@ Baton 是一款面向 macOS 的本地 AI 编码桌面客户端。它不转卖 To
 ## 核心特性
 
 ### 单会话跨模型接力
-不再需要在多个终端和客户端之间来回复制上下文。在 Baton 中，每条消息都可以自由指定不同的 Provider、模型与推理强度，或者直接在输入框使用 `@codex`、`@agy`、`@claude` 快捷指派。切换模型时，Baton 会自动移交前序对话与代码变更上下文。
+不再需要在多个终端和客户端之间来回复制上下文。在 Baton 中，每条消息都可以自由指定不同的 Provider、模型与推理强度，或者直接在输入框使用 `@codex`、`@agy`、`@claude`、`@deepseek` 快捷指派。切换模型时，Baton 会自动移交前序对话与代码变更上下文。
 
 ### 任意节点换模型重跑与三方 Diff 对比
 每一个本地轮次都会自动记录无侵入的 Git 检查点，不会污染你的分支提交历史与暂存区。
@@ -28,7 +28,7 @@ Baton 是一款面向 macOS 的本地 AI 编码桌面客户端。它不转卖 To
 - **克制可调的阅读体验**：支持浅色 / 深色 / 跟随系统外观，以及 **Standard / Wide / Full width** 三档消息区宽度调节。
 
 ### 打通原生客户端，数据留在本地
-- **无缝衔接原生会话**：对话右上角的 **Native sessions** 支持直接打开对应的 Codex 会话，或复制 `codex resume`、`agy --conversation`、`claude --resume` 命令在原生客户端中继续。回到 Baton 时，外部产生的新对话会自动同步（标记为 **Synced from native client**）并继续参与跨模型接力。
+- **衔接原生会话**：对话右上角的 **Native sessions** 提供原生会话的继续命令。支持历史读取的 Provider 会把外部新对话同步到 Baton，并标记为 **Synced from native client**。DeepSeek ACP 支持恢复模型上下文，外部消息仍保存在 DeepSeek 的原生记录中。
 - **完全本地运行**：项目、对话历史与偏好设置均存储在你的 Mac 本地，各账号凭据仍由对应官方 CLI 自行管理。
 
 ---
@@ -42,6 +42,7 @@ Baton 是一款面向 macOS 的本地 AI 编码桌面客户端。它不转卖 To
   - **Codex**（`codex`）
   - **Antigravity**（`agy`）
   - **Claude Code**（`claude`）
+  - **DeepSeek Harness**（`dsh`）
 
 ### 下载安装
 1. 前往 [GitHub Releases](https://github.com/zshnb/baton/releases) 下载对应芯片架构的最新版 DMG：
@@ -50,11 +51,23 @@ Baton 是一款面向 macOS 的本地 AI 编码桌面客户端。它不转卖 To
 2. 打开 DMG，将 **Baton.app** 拖入「应用程序」文件夹。
 3. 首次打开提示：当前安装包使用临时签名、尚未经过 Apple 公证。如 macOS 提示无法验证开发者，请在 **系统设置 → 隐私与安全性** 中手动允许打开。
 
+### 连接 DeepSeek Harness
+
+使用 Node.js 24.9 或更新版本安装官方 CLI：
+
+```sh
+npm install -g @deepseek-ai/dsh
+```
+
+在 DeepSeek Harness 的 **Settings → Models** 中保存 API Key，或在 `~/.dsh/.env` 中配置 `DEEPSEEK_API_KEY`。如果自定义了 Harness home，就在对应目录下配置。回到 Baton，在 **Settings → Providers → DeepSeek** 中检查连接，然后用 `@deepseek` 发送消息。 [DeepSeek Harness 官方指南](https://github.com/deepseek-ai/deepseek-harness/blob/master/docs/user/guide/index.md)
+
+如桌面端显示找不到 CLI，在终端运行 `command -v dsh`，将输出的绝对路径填入 **DeepSeek → CLI & Directories → CLI executable**。
+
 ### 三步上手
-1. **连接你的编码助手**：点击侧栏底部的 **Settings → Providers**，选择 Codex、Antigravity 或 Claude Code，启用并检查连接；如尚未登录，可直接点击登录按钮在浏览器完成授权，也可在折叠项中自定义 CLI 路径与配置目录。
+1. **连接你的编码助手**：点击侧栏底部的 **Settings → Providers**，选择并启用要使用的 Provider。可在 **CLI & Directories** 中自定义 CLI 路径与配置目录。DeepSeek 使用 Harness 管理的 API Key。
 2. **打开项目**：点击 **Open project**（`⌘O`）选择一个本地 Git 仓库，或点击 **Create scratch repo** 创建临时仓库快速体验。
 3. **开始接力与对比**：
-   - 发送消息前在左下角切换 Provider / 模型，或用 `@codex`、`@agy`、`@claude` 直接路由。
+   - 发送消息前在左下角切换 Provider / 模型，或用 `@codex`、`@agy`、`@claude`、`@deepseek` 直接路由。
    - 点击每条回复旁的变更统计查看单轮 Diff，点击右上角 **Changes** 查看整条分支的累计改动。
    - 想换个思路试试？在任意历史轮次点 **Rerun**，完成后点 **Compare** 对比差异，满意后一键 **Apply to workspace**。
 
@@ -84,7 +97,7 @@ Baton 是一款面向 macOS 的本地 AI 编码桌面客户端。它不转卖 To
 
 ## 本地开发与自行构建
 
-如果你想参与开发或从源码构建，请准备 **Node.js 24+**、**Git**；构建 macOS 桌面端还需要 **Xcode** 与 **Rust**。更多架构细节可参阅 [架构设计与实施路线图](docs/architecture.md)。
+如果你想参与开发或从源码构建，请准备 **Node.js 24+** 和 **Git**。构建 macOS 桌面端时使用官方 Node.js 24 系列的 **24.9 或更新版本**，并安装 **Xcode** 与 **Rust**。更多架构细节可参阅 [架构设计与实施路线图](docs/architecture.md)。
 
 ### 启动本地 Web 界面
 ```sh

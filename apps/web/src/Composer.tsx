@@ -157,7 +157,9 @@ export function Composer({ draft, setDraft, images, addImages, removeImage, sele
                 {loadingModels && <p><LoaderCircle size={14} className="spin" /> Loading local models…</p>}
                 {status?.enabled === false && <p>Enable this provider in Settings.</p>}
                 {status?.enabled && (!status.available || !status.signedIn) && (
-                  <p>{status.error || (status.available ? "Sign in to the local CLI to load models." : "The local CLI was unavailable.")}</p>
+                  <p>{status.error || (status.available
+                    ? selection.provider === "deepseek" ? "Configure an API key in DeepSeek Harness." : "Sign in to the local CLI to load models."
+                    : "The local CLI was unavailable.")}</p>
                 )}
                 {!!status?.models.length && <Toolbar.Root orientation="vertical" aria-label="Models">
                   {status.models.map((model) => <Toolbar.Button key={model.id} type="button" aria-pressed={selectionRequest?.id === model.id}

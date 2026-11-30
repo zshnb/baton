@@ -1,4 +1,5 @@
 import { randomBytes } from "node:crypto";
+import { readdirSync } from "node:fs";
 import { readFile } from "node:fs/promises";
 import { createServer } from "node:http";
 import { homedir } from "node:os";
@@ -8,11 +9,25 @@ import { createApi } from "./api.ts";
 const web = process.argv[2];
 if (!web || !isAbsolute(web)) throw new Error("The packaged web directory must be an absolute path.");
 const home = homedir();
+function versionBins(dir: string, ...bin: string[]): string[] {
+  if (!isAbsolute(dir)) return [];
+  try {
+    return readdirSync(dir).filter((name) => /^v\d+\.\d+\.\d+$/.test(name))
+      .sort((a, b) => b.localeCompare(a, "en", { numeric: true }))
+      .map((version) => join(dir, version, ...bin));
+  } catch { return []; }
+}
 process.env.PATH = [...new Set([
-  ...(process.env.PATH ?? "").split(delimiter).filter(isAbsolute),
+  dirname(process.execPath),
+  ...(process.env.PATH ?? "").split(delimiter),
+  process.env.PNPM_HOME ?? "", join(home, "Library/pnpm"), join(home, ".local/share/pnpm"),
+  join(process.env.VOLTA_HOME || join(home, ".volta"), "bin"),
+  ...versionBins(join(process.env.NVM_DIR || join(home, ".nvm"), "versions/node"), "bin"),
+  ...versionBins(join(process.env.FNM_DIR || join(home, "Library/Application Support/fnm"), "node-versions"), "installation", "bin"),
+  ...versionBins(join(home, ".local/share/fnm/node-versions"), "installation", "bin"),
   join(home, ".local/bin"), join(home, "bin"), "/opt/homebrew/bin", "/usr/local/bin",
-  "/usr/bin", "/bin", "/usr/sbin", "/sbin", dirname(process.execPath),
-])].join(delimiter);
+  "/usr/bin", "/bin", "/usr/sbin", "/sbin",
+].filter(isAbsolute))].join(delimiter);
 
 const secret = randomBytes(24).toString("hex");
 const prefix = `/${secret}/`;

@@ -181,7 +181,9 @@ test("sending continues past a Codex writer lock without replaying the message o
       return session(forkId);
     },
   };
-  const service = createApi({ directory: storage, drivers: { codex, antigravity: { ...codex, kind: "antigravity" }, claude: { ...codex, kind: "claude" } } });
+  const service = createApi({ directory: storage, drivers: {
+    codex, antigravity: { ...codex, kind: "antigravity" }, claude: { ...codex, kind: "claude" }, deepseek: { ...codex, kind: "deepseek" },
+  } });
   const server = createServer((req, res) => service.handle(req, res, () => res.writeHead(404).end()));
   server.listen(0, "127.0.0.1");
   t.after(async () => { await service.close(); await new Promise<void>((resolve) => server.close(() => resolve())); });
@@ -240,7 +242,7 @@ test("imports external turns on focus and before send, then hands them to the ot
   const storage = await mkdtemp(join(tmpdir(), "baton-sync-test-"));
   const antigravityPlan = "Antigravity plan opening\n" + "a".repeat(5_000) + "\ncrystal lake";
   const codexPlan = "Codex plan opening\n" + "b".repeat(5_000) + "\nCodex plan conclusion";
-  const histories: Record<Provider, NativeTranscriptTurn[]> = { codex: [], antigravity: [], claude: [] };
+  const histories: Record<Provider, NativeTranscriptTurn[]> = { codex: [], antigravity: [], claude: [], deepseek: [] };
   const injected: HistoryItem[][] = [];
   const inline: string[] = [];
   const resumed: string[] = [];
@@ -289,7 +291,9 @@ test("imports external turns on focus and before send, then hands them to the ot
       };
     },
   });
-  const service = createApi({ directory: storage, drivers: { codex: driver("codex"), antigravity: driver("antigravity"), claude: driver("claude") } });
+  const service = createApi({ directory: storage, drivers: {
+    codex: driver("codex"), antigravity: driver("antigravity"), claude: driver("claude"), deepseek: driver("deepseek"),
+  } });
   const server = createServer((req, res) => service.handle(req, res, () => res.writeHead(404).end()));
   server.listen(0, "127.0.0.1");
   await once(server, "listening");

@@ -88,7 +88,9 @@ test("streams edits and resumes provider sessions after restarting Baton without
       return session;
     },
   });
-  const options = { directory: storage, drivers: { codex: driver("codex"), antigravity: driver("antigravity"), claude: driver("claude") } };
+  const options = { directory: storage, drivers: {
+    codex: driver("codex"), antigravity: driver("antigravity"), claude: driver("claude"), deepseek: driver("deepseek"),
+  } };
   let service = createApi(options);
   const server = createServer((request, response) => service.handle(request, response, () => { response.writeHead(404).end(); }));
   server.listen(0, "127.0.0.1");
@@ -325,6 +327,20 @@ test("streams edits and resumes provider sessions after restarting Baton without
     assert.match(claudeLinks[0].resumeCommand, /claude --resume /);
     assert.equal((await request(`/api/threads/${claudeThread.id}/delete`, {})).status, 200);
     assert.ok(!deletedSessions.includes(claudeId));
+
+    const catalog = await (await fetch(`${url}/api/models?project=${alternate.project.id}`)).json();
+    assert.equal(catalog.deepseek.signedIn, true);
+    const deepseekThread = await (await request("/api/threads", { projectId: alternate.project.id })).json() as Thread;
+    const sendDeepSeek = () => request("/api/turns", { ...handoffPrompt, threadId: deepseekThread.id, provider: "deepseek" });
+    assert.match(await (await sendDeepSeek()).text(), /"status":"completed"/);
+    const deepseekId = sessions.at(-1)!.id;
+    const deepseekLinks = await (await request(`/api/threads/${deepseekThread.id}/native-sessions`, {})).json() as NativeSessionLink[];
+    assert.equal(deepseekLinks[0].provider, "deepseek");
+    assert.match(deepseekLinks[0].resumeCommand, /dsh --profile headless --session-id 'deepseek-\d+' --permission-mode workspace-write -$/);
+    assert.match(await (await sendDeepSeek()).text(), /"status":"completed"/);
+    assert.deepEqual(sessions.at(-1), { provider: "deepseek", requested: deepseekId, id: deepseekId, permissionMode: "auto" });
+    assert.equal((await request(`/api/threads/${deepseekThread.id}/delete`, {})).status, 200);
+    assert.ok(!deletedSessions.includes(deepseekId));
   } finally {
     await service.close();
     const closed = once(server, "close");

@@ -6,8 +6,9 @@ import { build } from "esbuild";
 
 const targets = { arm64: "aarch64-apple-darwin", x64: "x86_64-apple-darwin" };
 const target = targets[process.arch];
-if (process.platform !== "darwin" || !target || Number(process.versions.node.split(".")[0]) !== 24) {
-  throw new Error("Build the macOS app with the official Node.js 24 binary for this Mac.");
+const [major, minor] = process.versions.node.split(".").map(Number);
+if (process.platform !== "darwin" || !target || major !== 24 || minor < 9) {
+  throw new Error("Build the macOS app with an official Node.js 24 binary (24.9 or newer) for this Mac.");
 }
 const libraries = execFileSync("/usr/bin/otool", ["-L", process.execPath], { encoding: "utf8" });
 if (libraries.split("\n").slice(1).filter(Boolean).some((line) => !/^\s+(\/usr\/lib\/|\/System\/Library\/)/.test(line))) {

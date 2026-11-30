@@ -179,7 +179,7 @@ export function Conversation({ turns, pending, selectedDiff, interactions, respo
         <div className="empty-thread">
           {opening ? <LoaderCircle className="spin" size={24} /> : <BatonMark />}
           <h2>{opening ? "Opening thread…" : "What are we working on?"}</h2>
-          {!opening && <p className="route-hints">Route a message with <code>@codex</code>, <code>@agy</code>, or <code>@claude</code></p>}
+          {!opening && <p className="route-hints">Route a message with <code>@codex</code>, <code>@agy</code>, <code>@claude</code>, or <code>@deepseek</code></p>}
         </div>
       ) : <div className="timeline">
         {visibleTurns.map((turn) => (

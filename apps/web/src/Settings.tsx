@@ -9,7 +9,7 @@ import { useNotify } from "./components/ui/Feedback.tsx";
 import { PathInput } from "./components/ui/PathInput.tsx";
 import { currentTheme, setTheme, themes, type Theme } from "./theme.ts";
 import type { ConversationWidth, LoginState, Provider, ProviderSettings, ProviderStatus, ProvidersResponse, QueueMode } from "./types.ts";
-import { providerIds as providers, providerName } from "./types.ts";
+import { providerExecutable, providerIds as providers, providerName } from "./types.ts";
 
 const permissionOptions = [
   { value: "auto", label: "Auto", detail: "Uses the agent’s standard safety checks and asks for approval when required.", icon: <ShieldCheck size={15} aria-hidden="true" /> },
@@ -25,7 +25,9 @@ const widthOptions = [
   { value: "wide", label: "Wide" },
   { value: "full", label: "Full width" },
 ] as const;
-const authNames: Record<string, string> = { chatgpt: "ChatGPT account", "claude.ai": "Claude account", apiKey: "API key", amazonBedrock: "Amazon Bedrock", gcp: "Google Cloud", local: "Local Antigravity account" };
+const authNames: Record<string, string> = { chatgpt: "ChatGPT account", "claude.ai": "Claude account", apiKey: "API key",
+  deepseekAccount: "DeepSeek account", deepseekLocal: "DeepSeek Harness configuration",
+  amazonBedrock: "Amazon Bedrock", gcp: "Google Cloud", local: "Local Antigravity account" };
 const accountTypes = [
   { value: "oauth-personal", label: "Personal Google Account" },
   { value: "oauth-business", label: "Gemini Enterprise" },
@@ -41,11 +43,18 @@ type Section = typeof sections[number]["id"];
 const providerOptions = providers.map((value) => ({
   value, label: providerName[value], icon: <ProviderMark provider={value} small />,
 }));
+const providerCli = { codex: "Codex app-server", antigravity: "Antigravity ACP", claude: "Claude Code CLI", deepseek: "DeepSeek Harness ACP" };
+const providerHome = {
+  codex: ["Codex home", "~/.codex"],
+  antigravity: ["Gemini directory", "~/.gemini"],
+  claude: ["Claude config directory", "~/.claude"],
+  deepseek: ["DeepSeek Harness home", "~/.dsh"],
+} as const;
 type Paths = Pick<ProviderSettings, "executable" | "home" | "appDataDir">;
 const pathsOf = ({ executable, home, appDataDir }: Paths): Paths => ({ executable, home, appDataDir });
 const hasPaths = (paths: Paths) => !!(paths.executable || paths.home || paths.appDataDir);
 
-function connection(settings?: ProviderSettings, status?: ProviderStatus, checking?: boolean, failure?: string) {
+function connection(provider: Provider, settings?: ProviderSettings, status?: ProviderStatus, checking?: boolean, failure?: string) {
   if (!settings) return { label: "Loading settings", tone: "checking" };
   if (!settings.enabled) return { label: "Disabled", tone: "disabled" };
   if (checking) return { label: "Checking…", tone: "checking" };
@@ -53,7 +62,7 @@ function connection(settings?: ProviderSettings, status?: ProviderStatus, checki
   if (!status) return { label: "Not checked", tone: "checking" };
   if (!status.available) return { label: "CLI not found", tone: "error" };
   if (status.signedIn) return { label: "Connected", tone: "connected" };
-  return { label: "Not signed in", tone: "warning" };
+  return { label: provider === "deepseek" ? "API key not detected" : "Not signed in", tone: "warning" };
 }
 
 function Shortcuts({ modifier }: { modifier: string }) {
@@ -85,7 +94,7 @@ export function Settings({ close, onChanged, modifier, permissionMode, onPermiss
   onConversationWidthChanged: (width: ConversationWidth) => void;
 }) {
   const notify = useNotify();
-  const probeIds = useRef({ codex: 0, antigravity: 0, claude: 0 });
+  const probeIds = useRef({ codex: 0, antigravity: 0, claude: 0, deepseek: 0 });
   const operation = useRef(false);
   const [section, setSection] = useState<Section>("general");
   const [selectedProvider, setSelectedProvider] = useState<Provider>("codex");
@@ -351,7 +360,7 @@ export function Settings({ close, onChanged, modifier, permissionMode, onPermiss
               <Switch label={`Enable ${providerName[provider]}`} checked={saved.enabled} disabled={blocked}
                 onCheckedChange={(enabled) => void persist({ enabled }, "instant")} />
             </div>
-            <p className="settings-help">{provider === "codex" ? "Codex app-server" : provider === "antigravity" ? "Antigravity ACP" : "Claude Code CLI"}</p>
+            <p className="settings-help">{providerCli[provider]}</p>
           </section>
           <section className="settings-card provider-auth" aria-label="Subscription and connection">
             <div className="settings-card-head">
@@ -360,11 +369,12 @@ export function Settings({ close, onChanged, modifier, permissionMode, onPermiss
                 onClick={() => void refresh(provider)}><RefreshCw size={16} className={checking[provider] ? "spin" : undefined} /></IconButton>
             </div>
             {(() => {
-              const info = connection(saved, status, checking[provider], probeErrors[provider]);
+              const info = connection(provider, saved, status, checking[provider], probeErrors[provider]);
               return <span className="provider-status" data-tone={info.tone}><i className="provider-dot" data-tone={info.tone} />{info.label}</span>;
             })()}
             <p className="settings-help">{connected && status?.authentication
               ? `${authNames[status.authentication.type] ?? status.authentication.type}${status.authentication.plan ? " · " + status.authentication.plan : ""}`
+              : provider === "deepseek" ? "Set DEEPSEEK_API_KEY in the Harness home’s .env file or configure a key in DeepSeek Harness."
               : "Uses the account signed in through the local CLI."}</p>
             {(probeErrors[provider] || status?.error) && <p className="provider-error" role="alert">{probeErrors[provider] || status?.error}</p>}
             {provider === "antigravity" && <div className="settings-account">
@@ -373,7 +383,7 @@ export function Settings({ close, onChanged, modifier, permissionMode, onPermiss
                 value={saved.googleMethod} options={accountTypes} disabled={blocked}
                 onChange={(googleMethod) => void persist({ googleMethod }, "instant")} />
             </div>}
-            {login?.status === "waiting" ? <div className="provider-waiting">
+            {provider !== "deepseek" && (login?.status === "waiting" ? <div className="provider-waiting">
               <p role="status"><span className="working-dot" /> Finish sign-in in your browser.</p>
               <div className="provider-actions">
                 {login.url && <a className="button primary" href={login.url} target="_blank" rel="noreferrer">Continue in browser <ArrowUpRight size={14} /></a>}
@@ -385,16 +395,16 @@ export function Settings({ close, onChanged, modifier, permissionMode, onPermiss
                 {connected ? "Sign in again" : provider === "codex" ? "Sign in with ChatGPT" : provider === "claude" ? "Sign in with Claude"
                   : saved.googleMethod === "oauth-business" ? "Sign in with Gemini Enterprise" : "Sign in with Google"}
               </Button>
-            </div>}
+            </div>)}
             {login?.status === "failed" && <p className="provider-error" role="alert">{login.error}</p>}
           </section>
           <Collapsible className="settings-card settings-advanced" defaultOpen={hasPaths(saved) || dirty}
             label={<><strong>CLI &amp; Directories</strong><span>{hasPaths(draft) ? "Custom paths" : "Using defaults"}</span></>}>
             <div className="settings-fields">
-              <PathInput label="CLI executable" value={draft.executable} placeholder={`Use ${provider === "antigravity" ? "agy" : provider} from PATH`}
+              <PathInput label="CLI executable" value={draft.executable} placeholder={`Use ${providerExecutable[provider]} from PATH`}
                 disabled={blocked} browse="file" onChange={(value) => changePath(provider, saved, "executable", value)} />
-              <PathInput label={provider === "codex" ? "Codex home" : provider === "claude" ? "Claude config directory" : "Gemini directory"} value={draft.home}
-                placeholder={`~/.${provider === "antigravity" ? "gemini" : provider}`} disabled={blocked} browse="directory"
+              <PathInput label={providerHome[provider][0]} value={draft.home}
+                placeholder={providerHome[provider][1]} disabled={blocked} browse="directory"
                 onChange={(value) => changePath(provider, saved, "home", value)} />
               {provider === "antigravity" && <PathInput label="Application data directory name" value={draft.appDataDir}
                 placeholder="antigravity-cli" disabled={blocked} maxLength={100} onChange={(value) => changePath(provider, saved, "appDataDir", value)} />}

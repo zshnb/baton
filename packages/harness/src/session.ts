@@ -33,7 +33,7 @@ export function formatTurnPrompt({ prompt, inlineContext, images }: TurnInput): 
 }
 export type ApprovalDecision = "allow" | "deny" | "cancel";
 export type PermissionMode = "auto" | "full-access";
-export type SessionOpenOptions = { restoreArchived?: boolean };
+export type SessionOpenOptions = { restoreArchived?: boolean; imageModel?: string };
 type Answers = Record<string, string[]>;
 export type Question = {
   id: string;
@@ -57,7 +57,7 @@ export type TurnEvent =
   | Done;
 
 export interface HarnessDriver {
-  readonly kind: "codex" | "antigravity" | "claude";
+  readonly kind: "codex" | "antigravity" | "claude" | "deepseek";
   probe(cwd: string): Promise<Probe>;
   signIn?(cwd: string, options: LoginOptions): Promise<void>;
   readNativeHistory?(cwd: string, nativeSessionId: string): Promise<NativeTranscriptTurn[]>;

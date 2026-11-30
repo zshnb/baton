@@ -55,7 +55,9 @@ test("M3 reruns at the original base, previews without writing, and applies the 
       forkSources.delete(id);
     },
   });
-  const service = createApi({ directory, drivers: { codex: driver("codex"), antigravity: driver("antigravity"), claude: driver("claude") } });
+  const service = createApi({ directory, drivers: {
+    codex: driver("codex"), antigravity: driver("antigravity"), claude: driver("claude"), deepseek: driver("deepseek"),
+  } });
   const server = createServer((req, res) => service.handle(req, res, () => res.writeHead(404).end()));
   server.listen(0, "127.0.0.1");
   await once(server, "listening");

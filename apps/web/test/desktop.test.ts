@@ -11,13 +11,20 @@ import { fileURLToPath } from "node:url";
 test("the desktop service gates requests, persists appearance across launches and exits with the parent pipe", { timeout: 8_000 }, async () => {
   const root = await mkdtemp(join(tmpdir(), "baton-desktop-test-"));
   const web = join(root, "web");
+  const nvm = join(root, "nvm");
+  const cliBin = join(nvm, "versions", "node", "v24.9.0", "bin");
+  const oldBin = join(root, "old");
+  await mkdir(cliBin, { recursive: true });
+  await mkdir(oldBin);
+  await writeFile(join(oldBin, "node"), "#!/bin/sh\nexit 99\n", { mode: 0o700 });
+  await writeFile(join(cliBin, "dsh"), "#!/usr/bin/env node\nprocess.exit(42);\n", { mode: 0o700 });
   await mkdir(join(web, "assets"), { recursive: true });
   await writeFile(join(web, "index.html"), '<meta name="color-scheme" content="light dark" /><title>Baton</title>');
   await writeFile(join(web, "assets", "sample.js"), "export {};");
   await writeFile(join(web, "assets", "sample.wasm"), Buffer.from([0, 97, 115, 109]));
   async function run(check: (origin: string, prefix: string, theme: string | null) => Promise<void>) {
     const child = spawn(process.execPath, [fileURLToPath(new URL("../server/desktop.ts", import.meta.url)), web], {
-      env: { ...process.env, BATON_DATA_DIR: join(root, "data") },
+      env: { ...process.env, HOME: root, BATON_DATA_DIR: join(root, "data"), NVM_DIR: nvm, PATH: oldBin },
       stdio: ["pipe", "pipe", "inherit"],
     });
     const exited = once(child, "exit");
@@ -64,6 +71,8 @@ test("the desktop service gates requests, persists appearance across launches an
       assert.deepEqual(new Uint8Array(await wasm.arrayBuffer()), Uint8Array.of(0, 97, 115, 109));
       const workspace = await fetch(`${prefix}/api`);
       assert.deepEqual(await workspace.json(), { projects: [], threads: [] });
+      const deepseek = await fetch(`${prefix}/api/providers/deepseek/status`);
+      assert.equal((await deepseek.json()).error, "dsh exited (42)");
       assert.equal((await setTheme(origin, "dark")).status, 404);
       assert.equal((await setTheme(prefix, "auto")).status, 400);
       assert.deepEqual(await (await setTheme(prefix, "dark")).json(), { theme: "dark" });

@@ -5,7 +5,7 @@ import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
-import { AntigravityDriver, ClaudeDriver, CodexDriver } from "@baton/harness";
+import { AntigravityDriver, ClaudeDriver, CodexDriver, DeepSeekDriver } from "@baton/harness";
 import { createApi } from "../server/api.ts";
 import { Store } from "../server/store.ts";
 import type { CommandOutputFrame, Opened, StreamMessage, Turn } from "../src/types.ts";
@@ -68,7 +68,9 @@ test("streams Codex message boundaries, thinking and command output and steers t
       notify("turn/completed", { turn: { id: "turn", status: "completed" } });
     });
   `]);
-  const service = createApi({ directory, drivers: { codex, antigravity: new AntigravityDriver(), claude: new ClaudeDriver() } });
+  const service = createApi({ directory, drivers: {
+    codex, antigravity: new AntigravityDriver(), claude: new ClaudeDriver(), deepseek: new DeepSeekDriver([join(directory, "unused-dsh")]),
+  } });
   const server = createServer((req, res) => service.handle(req, res, () => res.writeHead(404).end()));
   server.listen(0, "127.0.0.1");
   await once(server, "listening");

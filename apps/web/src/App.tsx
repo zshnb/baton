@@ -56,10 +56,10 @@ const tooManyImages = (files: File[]) => files.length > maxImages || files.reduc
 const imageLimit = "Attach up to 4 images, 5 MB in total.";
 
 function routePrompt(text: string): { prompt: string; provider?: Provider } {
-  const prefix = /^@(codex|agy|claude)(?:\s+|$)/i.exec(text);
+  const prefix = /^@(codex|agy|claude|deepseek)(?:\s+|$)/i.exec(text);
   if (!prefix) return { prompt: text };
-  const name = prefix[1].toLowerCase();
-  return { prompt: text.slice(prefix[0].length).trim(), provider: name === "agy" ? "antigravity" : name === "claude" ? "claude" : "codex" };
+  const name = prefix[1].toLowerCase() as "codex" | "agy" | "claude" | "deepseek";
+  return { prompt: text.slice(prefix[0].length).trim(), provider: name === "agy" ? "antigravity" : name };
 }
 
 function OpenProject({ close, onOpen }: { close: () => void; onOpen: (folder?: string) => Promise<void> }) {

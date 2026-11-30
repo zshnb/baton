@@ -2,8 +2,9 @@ import type { HarnessDriver, Probe, TurnEvent } from "@baton/harness";
 import type { ImageType } from "./images.ts";
 
 export type Provider = HarnessDriver["kind"];
-export const providerIds = ["codex", "antigravity", "claude"] as const satisfies readonly Provider[];
-export const providerName: Record<Provider, string> = { codex: "Codex", antigravity: "Antigravity", claude: "Claude Code" };
+export const providerIds = ["codex", "antigravity", "claude", "deepseek"] as const satisfies readonly Provider[];
+export const providerName: Record<Provider, string> = { codex: "Codex", antigravity: "Antigravity", claude: "Claude Code", deepseek: "DeepSeek" };
+export const providerExecutable: Record<Provider, string> = { codex: "codex", antigravity: "agy", claude: "claude", deepseek: "dsh" };
 export const queueModes = ["queue", "steer", "off"] as const;
 export type QueueMode = typeof queueModes[number];
 export const conversationWidths = ["standard", "wide", "full"] as const;

@@ -40,7 +40,7 @@ const response = z.object({
   answers: z.record(z.string(), z.array(z.string().max(4_000)).max(12)).optional(),
 });
 
-type SessionEntry = { session: HarnessSession; record: NativeSessionRecord; permissionMode: PermissionMode; timeout?: ReturnType<typeof setTimeout> };
+type SessionEntry = { session: HarnessSession; record: NativeSessionRecord; permissionMode: PermissionMode; imageModel?: string; timeout?: ReturnType<typeof setTimeout> };
 type SyncResult = NativeSyncResult & { codexHistory?: { sessionId: string; turnIds: string[] } };
 type Active = {
   projectId: string;
@@ -173,8 +173,8 @@ export function createApi(options: {
   function models(project: Project): Promise<Catalog> {
     const cached = catalogCache.get(project.id);
     if (cached && cached.expires > Date.now()) return cached.value;
-    const value = Promise.all([probe("codex", project.path), probe("antigravity", project.path), probe("claude", project.path)])
-      .then(([codex, antigravity, claude]) => ({ codex, antigravity, claude }));
+    const value = Promise.all(providerId.options.map(async (provider) => [provider, await probe(provider, project.path)] as const))
+      .then((entries) => Object.fromEntries(entries) as Catalog);
     catalogCache.set(project.id, { expires: Date.now() + 90_000, value });
     return value;
   }
@@ -279,8 +279,8 @@ export function createApi(options: {
   }
 
   async function deleteNativeSessions(project: Project, sessions: NativeSessionRecord[]): Promise<NativeSessionRecord[]> {
-    // Claude Code has no per-session deletion command.
-    let pending = sessions.filter(({ provider }) => provider !== "claude");
+    // Claude Code and DeepSeek Harness have no per-session deletion command.
+    let pending = sessions.filter(({ provider }) => provider !== "claude" && provider !== "deepseek");
     while (pending.length) {
       const referenced: NativeSessionRecord[] = [];
       for (const session of pending) {
@@ -584,6 +584,7 @@ export function createApi(options: {
     run.send({ type: "turn", turn });
 
     const key = `${thread.id}:${turn.branchAnchorId ?? ""}:${input.provider}`;
+    const imageModel = input.provider === "deepseek" && images.length ? input.model : undefined;
     let entry = warm.get(key);
     clearTimeout(entry?.timeout);
     let continuedInNewSession = false;
@@ -592,6 +593,7 @@ export function createApi(options: {
     try {
       run.signal.signal.throwIfAborted();
       if (entry && (entry.permissionMode !== permissionMode
+        || (imageModel !== undefined && entry.imageModel !== imageModel)
         || (input.resumeCodexThread && entry.session.nativeSessionId !== input.resumeCodexThread))) {
         const previousSession = entry.session;
         entry = undefined;
@@ -613,9 +615,10 @@ export function createApi(options: {
             }
           }
         }
-        const session = forked ?? await harness.openSession(project.path, saved?.nativeSessionId, permissionMode, {
-          restoreArchived: !!input.resumeCodexThread,
-        }).catch(async (error: unknown) => {
+        const open = (nativeId?: string) => harness.openSession(project.path, nativeId, permissionMode, {
+          restoreArchived: !!input.resumeCodexThread, imageModel,
+        });
+        const session = forked ?? await open(saved?.nativeSessionId).catch(async (error: unknown) => {
           if (saved && error instanceof NativeSessionActiveWriterError) {
             if (codexHistory?.sessionId !== saved.nativeSessionId) {
               throw new Error("Baton could not verify that the previous Codex turn had finished. Your message was not sent.");
@@ -644,7 +647,7 @@ export function createApi(options: {
             const label = "Continued in a new Codex session with recent Baton history";
             turn.activities.push({ kind: "tool", label });
             run.send({ type: "activity", label });
-            return harness.openSession(project.path, undefined, permissionMode);
+            return open();
           }
           if (input.resumeCodexThread) {
             throw new Error(`thread/resume: thread ${input.resumeCodexThread} is still unavailable for retry. ${errorMessage(error)}`, { cause: error });
@@ -658,9 +661,9 @@ export function createApi(options: {
             detail: "Baton will restore recent history into a new session.",
           });
           run.send({ type: "activity", label });
-          return harness.openSession(project.path, undefined, permissionMode);
+          return open();
         });
-        entry = { session, permissionMode, record: saved ?? {
+        entry = { session, permissionMode, imageModel, record: saved ?? {
           threadId: thread.id, provider: input.provider, profile,
           nativeSessionId: session.nativeSessionId, throughTurnId: null, branchAnchorId: turn.branchAnchorId,
         } };

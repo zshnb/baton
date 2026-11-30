@@ -246,6 +246,7 @@ kbd { color: var(--quiet); font: 11.5px var(--mono); white-space: nowrap; }
 [data-provider="codex"] { --provider-bg: var(--codex-bg); --provider-border: var(--codex-border); }
 [data-provider="antigravity"] { --provider-bg: var(--agy-bg); --provider-border: var(--agy-border); }
 [data-provider="claude"] { --provider-bg: #d977571f; --provider-border: #d9775766; }
+[data-provider="deepseek"] { --provider-bg: var(--agy-bg); --provider-border: var(--agy-border); }
 .provider-mark {
   display: inline-block; flex: none; width: 24px; height: 24px;
   background: center / contain no-repeat;
@@ -254,6 +255,8 @@ kbd { color: var(--quiet); font: 11.5px var(--mono); white-space: nowrap; }
 :root[data-theme="dark"] .provider-mark.codex { background-image: url("./assets/codex-dark.png"); }
 .provider-mark.antigravity { background-image: url("./assets/antigravity.png"); }
 .provider-mark.claude { display: inline-grid; place-items: center; color: #d97757; }
+/* https://github.com/deepseek-ai/awesome-deepseek-integration/blob/172dc8b74a0d549f4bce9850f7fe6a25b37a5ac7/docs/_logo%20svg/ICON.svg */
+.provider-mark.deepseek { background-image: url("./assets/deepseek.png"); }
 .provider-mark.small { width: 20px; height: 20px; }
 .inline-diff { min-height: 28px; padding-inline: 7px; }
 .stat { display: inline-flex; gap: 5px; font: 550 11.5px var(--mono); white-space: nowrap; }
@@ -345,9 +348,9 @@ kbd { color: var(--quiet); font: 11.5px var(--mono); white-space: nowrap; }
   width: min(344px, var(--available-width, calc(100vw - 20px)));
   max-height: min(380px, var(--available-height, 58dvh)); overflow: auto; padding: 10px;
 }
-.provider-switch { display: flex; gap: 5px; }
+.provider-switch { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 5px; }
 .provider-switch button {
-  display: flex; align-items: center; justify-content: center; gap: 6px; flex: 1; padding: 5px;
+  display: flex; align-items: center; justify-content: center; gap: 6px; padding: 5px;
   border: 1px solid transparent; border-radius: 999px; background: var(--subtle); font-size: 12px; font-weight: 550;
 }
 .provider-switch button[aria-pressed="true"] { border-color: var(--provider-border); background: var(--provider-bg); }
