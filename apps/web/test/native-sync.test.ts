@@ -189,6 +189,8 @@ test("sending continues past a Codex writer lock without replaying the message o
 
 test("imports external turns on focus and before send, then hands them to the other agent once", { timeout: 15_000 }, async () => {
   const storage = await mkdtemp(join(tmpdir(), "baton-sync-test-"));
+  const antigravityPlan = "Antigravity plan opening\n" + "a".repeat(5_000) + "\ncrystal lake";
+  const codexPlan = "Codex plan opening\n" + "b".repeat(5_000) + "\nCodex plan conclusion";
   const histories: Record<Provider, NativeTranscriptTurn[]> = { codex: [], antigravity: [], claude: [] };
   const injected: HistoryItem[][] = [];
   const inline: string[] = [];
@@ -200,6 +202,7 @@ test("imports external turns on focus and before send, then hands them to the ot
     kind,
     async probe() { return { available: true, signedIn: true, models: [] }; },
     async deleteNativeSession(_cwd, id) {
+      if (codexDeleted && id === "codex-native") throw new NativeSessionUnavailableError("Already deleted");
       assert.equal(id, kind === "codex" ? "codex-replacement" : "antigravity-native");
       deletion.started.resolve();
       await deletion.released.promise;
@@ -225,7 +228,7 @@ test("imports external turns on focus and before send, then hands them to the ot
         async *startTurn(input) {
           if (input.inlineContext) inline.push(input.inlineContext);
           const key = String(histories[kind].length + 1);
-          const answer = "Reply to " + input.prompt;
+          const answer = input.prompt === "Use the updated reply" ? codexPlan : "Reply to " + input.prompt;
           histories[kind].push({ key, prompt: formatTurnPrompt(input), answer });
           yield { kind: "assistant_text", text: answer };
           yield { kind: "done", status: "completed", nativeTurnId: kind === "codex" ? key : undefined };
@@ -275,21 +278,24 @@ test("imports external turns on focus and before send, then hands them to the ot
     assert.ok(injected[0].some(({ text }) => text.includes("Baton Antigravity")));
     assert.ok(!injected[0].some(({ text }) => text.includes("opal leaf")));
 
-    for (const key of ["2", "3"]) histories.antigravity.push({ key, prompt: "Same external prompt", answer: "crystal lake" });
+    for (const key of ["2", "3"]) histories.antigravity.push({ key, prompt: "Same external prompt", answer: antigravityPlan });
     const messages = await run("codex", "Switch from the external agent");
     const preflight = messages.find((item) => item.type === "history");
     assert.ok(preflight?.type === "history");
     assert.equal(preflight.turns.filter((turn) => turn.external).length, 3);
-    assert.equal(injected.at(-1)?.filter(({ text }) => text === "crystal lake").length, 2);
+    assert.deepEqual(injected.at(-1)?.filter(({ role }) => role === "assistant").map(({ text }) => text),
+      [antigravityPlan.slice(-4_000), antigravityPlan]);
     assert.equal((await sync()).changed, 0);
 
     histories.antigravity[2].answer += " at dusk";
     assert.equal((await sync()).changed, 1);
     await run("codex", "Use the updated reply");
-    assert.ok(injected.at(-1)?.some(({ text }) => text === "crystal lake at dusk"));
+    assert.ok(injected.at(-1)?.some(({ text }) => text.endsWith("crystal lake at dusk")));
     await run("antigravity", "Switch to Antigravity");
     assert.ok(inline.at(-1)?.includes("opal leaf"));
     assert.ok(!inline.at(-1)?.includes("crystal lake"));
+    const handedOff = JSON.parse(inline.at(-1)!.split("\n")[1]) as HistoryItem[];
+    assert.deepEqual(handedOff.at(-1), { role: "assistant", text: codexPlan });
     const final = await sync();
     assert.equal(final.changed, 0);
     assert.equal(final.turns.filter((turn) => turn.external).length, 3);

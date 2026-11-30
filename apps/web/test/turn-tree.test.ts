@@ -1,0 +1,194 @@
+import assert from "node:assert/strict";
+import { randomUUID } from "node:crypto";
+import { once } from "node:events";
+import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { createServer } from "node:http";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { test } from "node:test";
+import type { HarnessDriver, HarnessSession } from "@baton/harness";
+import { createApi } from "../server/api.ts";
+import { checkpointTree, changesBetween, snapshot } from "../server/git.ts";
+import { Store } from "../server/store.ts";
+import type { Change, Opened, Provider, StreamMessage, ThreadView, VariantDiff } from "../src/types.ts";
+
+test("M3 reruns at the original base, previews without writing, and applies the selected branch tip", async (t) => {
+  const directory = await mkdtemp(join(tmpdir(), "baton-turn-tree-"));
+  const forks: { source: string; turn: string }[] = [];
+  const starts: { id: string; prompt: string; before: string; context?: string }[] = [];
+  const closed = new Set<string>();
+  const deleted: string[] = [];
+  const held = Promise.withResolvers<void>();
+  const release = Promise.withResolvers<void>();
+  function session(cwd: string, id: string = randomUUID()): HarnessSession {
+    return {
+      nativeSessionId: id,
+      async setModel() {},
+      async *startTurn({ prompt, inlineContext }) {
+        const file = join(cwd, "workspace.txt");
+        const before = await readFile(file, "utf8").catch(() => "");
+        starts.push({ id, prompt, before, context: inlineContext });
+        if (prompt === "Hold") { held.resolve(); await release.promise; }
+        await writeFile(file, before + prompt + "\n");
+        if (prompt === "Fail") throw new Error("Fixture failed.");
+        yield { kind: "assistant_text", text: "Reply to " + prompt };
+        yield { kind: "done", status: "completed", nativeTurnId: "native-" + prompt };
+      },
+      respondApproval() {}, respondUserInput() {}, async interrupt() {}, async close() { closed.add(id); },
+    };
+  }
+  const driver = (kind: Provider): HarnessDriver => ({
+    kind, async probe() { return { available: true, signedIn: true, models: [] }; },
+    async openSession(cwd, id) { return session(cwd, id); },
+    async forkSession(cwd, source, turn) {
+      assert.ok(closed.has(source), "Baton must close its warm source session before forking");
+      forks.push({ source, turn });
+      return session(cwd);
+    },
+    async deleteNativeSession(_cwd, id) { deleted.push(id); },
+  });
+  const service = createApi({ directory, drivers: { codex: driver("codex"), antigravity: driver("antigravity"), claude: driver("claude") } });
+  const server = createServer((req, res) => service.handle(req, res, () => res.writeHead(404).end()));
+  server.listen(0, "127.0.0.1");
+  await once(server, "listening");
+  t.after(async () => {
+    release.resolve();
+    await service.close();
+    server.closeAllConnections();
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+    await rm(directory, { recursive: true, force: true });
+  });
+  const address = server.address();
+  assert.ok(address && typeof address !== "string");
+  const url = `http://127.0.0.1:${address.port}/api`;
+  const post = (path: string, body: unknown = {}) => fetch(url + path, {
+    method: "POST", headers: { "Content-Type": "application/json", "X-Baton": "1" }, body: JSON.stringify(body),
+  });
+  const { thread, project } = await (await post("/scratch")).json() as Opened;
+  t.after(() => rm(project.path, { recursive: true, force: true }));
+  const file = join(project.path, "workspace.txt");
+  const contents = () => readFile(file, "utf8");
+  const view = async () => await (await fetch(`${url}/threads/${thread.id}`)).json() as ThreadView;
+  async function run(prompt: string, provider: Provider = "codex", rerunOfTurnId?: string) {
+    const response = await post("/turns", { threadId: thread.id, provider, modelLabel: provider, prompt, rerunOfTurnId });
+    const data = await response.text();
+    assert.equal(response.status, 200, data);
+    const messages = data.trimEnd().split("\n").map((row) => JSON.parse(row) as StreamMessage);
+    const end = messages.at(-1);
+    assert.ok(end?.type === "finished", data);
+    return { ...end, history: messages.find((event) => event.type === "history")?.turns };
+  }
+  const prefix = await run("Prefix");
+  const original = await run("Original");
+  const tip = await run("Original child");
+  await writeFile(file, "uncommitted user work\n");
+  const variant = await run("Variant", "antigravity", original.turn.id);
+  assert.ok(closed.has(starts[0].id), "rerun must close the previous branch's warm session");
+  assert.equal(starts.at(-1)?.before, "Prefix\n");
+  assert.deepEqual(variant.view?.turns.map(({ prompt }) => prompt), ["Prefix", "Variant"]);
+  assert.equal(variant.view?.turns[1].variants?.length, 2);
+  assert.ok(variant.view?.backupRef);
+  const saved = variant.view.backupRef;
+  assert.match(saved, /^refs\/baton\/safety\//);
+  const savedDiff = await changesBetween(project.path, variant.turn.afterCheckpoint!, saved);
+  assert.match(savedDiff[0].patch, /uncommitted user work/);
+  const followup = await run("Follow up");
+  assert.deepEqual(forks, [{ source: starts[0].id, turn: "native-Prefix" }]);
+  assert.match(starts.at(-1)?.context ?? "", /Variant/);
+  assert.doesNotMatch(starts.at(-1)?.context ?? "", /Original/);
+  const beforePreview = await contents();
+  const preview = await (await fetch(`${url}/turns/${original.turn.id}/branch`)).json() as ThreadView;
+  assert.equal(preview.turns.at(-1)?.id, tip.turn.id);
+  assert.equal(preview.activeLeafTurnId, followup.turn.id);
+  assert.equal(await contents(), beforePreview);
+  const cumulative = async (query = "") => {
+    const response = await fetch(`${url}/diff?threadId=${thread.id}${query}`);
+    assert.equal(response.status, 200);
+    return await response.json() as Change[];
+  };
+  const activeChanges = await cumulative();
+  assert.match(activeChanges[0].patch, /\+Prefix[\s\S]*\+Variant[\s\S]*\+Follow up/);
+  const branchQuery = `&leafId=${tip.turn.id}`;
+  const previewChanges = await cumulative(branchQuery);
+  assert.match(previewChanges[0].patch, /\+Original child/);
+  assert.doesNotMatch(previewChanges[0].patch, /\+Variant/);
+  assert.deepEqual(await cumulative(branchQuery + "&file=workspace.txt"), previewChanges);
+  assert.deepEqual(await cumulative("&statsOnly=1"), activeChanges.map((change) => ({ ...change, patch: "" })));
+  const other = await (await post("/threads", { projectId: project.id })).json() as Opened["thread"];
+  assert.equal((await fetch(`${url}/diff?threadId=${other.id}&leafId=${tip.turn.id}`)).status, 404);
+  const diff = await (await fetch(`${url}/diff?left=${original.turn.id}&right=${variant.turn.id}`)).json() as VariantDiff;
+  assert.equal(diff.applied, "right");
+  assert.match(diff.divergence[0].patch, /-Original[\s\S]*\+Variant/);
+  const holding = run("Hold");
+  await held.promise;
+  try {
+    assert.equal((await post(`/turns/${original.turn.id}/apply`)).status, 409);
+    assert.equal(await contents(), beforePreview);
+  } finally { release.resolve(); }
+  const heldTurn = await holding;
+  const branchDisk = await contents();
+  const failed = await run("Fail", "antigravity", original.turn.id);
+  assert.equal(failed.turn.status, "failed");
+  assert.equal((await view()).activeLeafTurnId, heldTurn.turn.id);
+  assert.equal(await contents(), branchDisk);
+  const rejected = await post(`/turns/${failed.turn.id}/apply`);
+  assert.equal(rejected.status, 409);
+  const apply = await post(`/turns/${original.turn.id}/apply`);
+  assert.equal(apply.status, 200);
+  assert.equal(await contents(), "Prefix\nOriginal\nOriginal child\n");
+  assert.equal((await view()).activeLeafTurnId, tip.turn.id);
+  const drop = await post(`/turns/${variant.turn.id}/delete-variant`);
+  assert.equal(drop.status, 200);
+  assert.equal(await contents(), "Prefix\nOriginal\nOriginal child\n");
+  assert.ok(deleted.includes(starts.find(({ prompt }) => prompt === "Variant")!.id));
+  await assert.rejects(checkpointTree(project.path, variant.turn.afterCheckpoint!));
+  const rollback = await post(`/turns/${original.turn.id}/rollback`);
+  assert.equal(rollback.status, 200);
+  assert.equal((await view()).activeLeafTurnId, prefix.turn.id);
+  assert.equal(await contents(), "Prefix\n");
+  assert.ok(!deleted.includes(starts[0].id), "the surviving native prefix must not be deleted");
+  const resumed = await run("After rollback");
+  assert.notEqual(starts.at(-1)?.id, starts[0].id);
+  assert.equal(resumed.turn.parentId, prefix.turn.id);
+  assert.deepEqual(forks.at(-1), { source: starts[0].id, turn: "native-Prefix" });
+  assert.equal(forks.length, 2, "continuing the initial branch after rollback must fork again");
+  assert.doesNotMatch(starts.at(-1)?.context ?? "", /Prefix|Original/);
+
+  const reopened = new Store(directory);
+  reopened.setRecovery(project.id, resumed.turn.afterCheckpoint!);
+  reopened.close();
+  await writeFile(file, "an edit left after an interrupted workspace switch\n");
+  const recovered = await run("Recovered");
+  assert.equal(starts.at(-1)?.before, "Prefix\nAfter rollback\n");
+  assert.ok(recovered.view?.backupRef);
+  const recoveryDiff = await changesBetween(project.path, resumed.turn.afterCheckpoint!, recovered.view.backupRef);
+  assert.match(recoveryDiff[0].patch, /an edit left after an interrupted workspace switch/);
+
+  const stale = new Store(directory);
+  const staleVariant = { ...prefix.turn, id: randomUUID(), status: "running" as const };
+  const staleRoot = { ...staleVariant, id: randomUUID(), variantGroupId: randomUUID() };
+  try {
+    assert.ok(stale.start(staleVariant, project.id, [], true));
+    assert.ok(stale.start(staleRoot, project.id, [], true));
+  } finally { stale.close(); }
+  const interrupted = await view();
+  assert.equal(interrupted.turns[0].variants?.find(({ id }) => id === staleVariant.id)?.status, "interrupted");
+  assert.equal(interrupted.detachedRoots?.find(({ id }) => id === staleRoot.id)?.status, "interrupted");
+  const rerun = await run("Rerun with variants in history", "codex", recovered.turn.id);
+  assert.equal(rerun.history?.[0].canRerun, true);
+  assert.equal(rerun.history?.[0].variants?.length, 2);
+  assert.equal(rerun.turn.status, "completed");
+
+  const pendingRecovery = new Store(directory);
+  pendingRecovery.setRecovery(project.id, rerun.turn.afterCheckpoint!);
+  pendingRecovery.close();
+  await writeFile(file, "edits to preserve before deleting\n");
+  const deletion = await post(`/threads/${thread.id}/delete`);
+  assert.equal(deletion.status, 200);
+  const { backupRef } = await deletion.json() as { backupRef?: string };
+  assert.ok(backupRef);
+  assert.match(await contents(), /Rerun with variants in history/);
+  const deletionBackup = await changesBetween(project.path, await snapshot(project.path), backupRef);
+  assert.match(deletionBackup[0].patch, /\+edits to preserve before deleting/);
+  assert.equal((await fetch(`${url}/threads/${thread.id}`)).status, 404);
+});

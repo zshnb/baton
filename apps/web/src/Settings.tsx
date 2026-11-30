@@ -2,14 +2,14 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import type { PermissionMode } from "@baton/harness";
 import { ArrowUpRight, Check, Keyboard, Monitor, RefreshCw, ShieldAlert, ShieldCheck, X } from "lucide-react";
 import { api } from "./client.ts";
-import { ProviderMark, providerName } from "./Conversation.tsx";
+import { ProviderMark } from "./Conversation.tsx";
 import { Button, IconButton, RadioChoices, Select, Switch } from "./components/ui/Controls.tsx";
 import { Collapsible, Dialog, DialogClose } from "./components/ui/Overlays.tsx";
 import { useNotify } from "./components/ui/Feedback.tsx";
 import { PathInput } from "./components/ui/PathInput.tsx";
 import { currentTheme, setTheme, themes, type Theme } from "./theme.ts";
 import type { LoginState, Provider, ProviderSettings, ProviderStatus, ProvidersResponse, QueueMode } from "./types.ts";
-import { providerIds as providers } from "./types.ts";
+import { providerIds as providers, providerName } from "./types.ts";
 
 const permissionOptions = [
   { value: "auto", label: "Auto", detail: "Uses the agent’s standard safety checks and asks for approval when required.", icon: <ShieldCheck size={15} aria-hidden="true" /> },

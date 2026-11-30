@@ -25,5 +25,6 @@ export default defineConfig({
   plugins: [baton()],
   server: { host: "127.0.0.1", port: 4173, strictPort: true, cors: false },
   preview: { host: "127.0.0.1", port: 4173, strictPort: true, cors: false },
+  worker: { format: "es" },
   esbuild: { jsx: "automatic" },
 });

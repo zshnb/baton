@@ -34,7 +34,11 @@ npm run dev
 
 打开 [本地界面](http://127.0.0.1:4173)，然后使用 **Open project** 输入本地 Git 仓库路径，或创建临时仓库。发送前可以从输入框切换模型，执行期间的审批和提问会出现在对话里。单击回复旁的变更统计可查看本轮的真实 Git Diff。
 
-项目、对话和 Diff 保存在 `~/.baton/baton.sqlite`。可用 `BATON_DATA_DIR` 切换存储目录。构建后的本地界面可通过 `npm run build` 和 `npm run preview` 启动。
+M3 使用新的 `~/.baton/baton-m3.sqlite` 保存项目、对话和设置。此前版本的 `baton.sqlite` 保留在原处，新版从空工作区开始。使用 `BATON_DATA_DIR` 可切换存储目录。构建后的本地界面可通过 `npm run build` 和 `npm run preview` 启动。
+
+在有 checkpoint 的本地轮次上，点 **Rerun** 可选择模型并修改消息。成功的重跑会成为当前分支。点变体胶囊可只读预览回复和 Diff，点 **Apply to workspace** 才会切换到所选分支的末端。**Compare** 支持比较同组变体及其共同基线，**Changes** 可查看整条活跃分支的累计改动。
+
+Checkpoint 保存于仓库的 `refs/baton/checkpoints/`。切换前发现工作区含额外改动时，Baton 将其保存在 `refs/baton/safety/`。提示中的恢复命令会把备份导出到一个新目录。切换保留 Git 暂存区，遇到会覆盖的忽略文件会停止。
 
 ## 命令行原型
 

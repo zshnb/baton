@@ -7,9 +7,9 @@ import { Collapsible } from "./components/ui/Overlays.tsx";
 import { useCopy } from "./components/ui/Feedback.tsx";
 import { apiUrl, streamCommandOutput } from "./client.ts";
 import type { CommandOutput, Interaction, Provider, Turn } from "./types.ts";
+import { providerName } from "./types.ts";
 import { Stat, totals } from "./Diff.tsx";
-
-export const providerName: Record<Provider, string> = { codex: "Codex", antigravity: "Antigravity", claude: "Claude Code" };
+import { replyMarkdown } from "./markdown.ts";
 
 export function BatonMark() {
   return <span className="brand-mark" aria-hidden="true"><i></i><i></i></span>;
@@ -92,8 +92,7 @@ function CopyButton({ text, label, showLabel = false }: { text: string; label: s
 }
 
 const markdownComponents: Components = {
-  a: ({ children, href }) => <a href={href} target="_blank" rel="noreferrer">{children}</a>,
-  img: ({ alt }) => <span>{alt || "Image"}</span>,
+  ...replyMarkdown.components,
   pre: ({ children, node }) => {
     const code = node?.children[0];
     if (code?.type !== "element" || code.tagName !== "code") return <pre>{children}</pre>;
@@ -141,7 +140,8 @@ function CommandLog({ turnId, commandId }: { turnId: string; commandId: string }
   </>;
 }
 
-export function Conversation({ turns, pending, selectedDiff, interactions, respond, showDiff, opening, retryCodex }: {
+export function Conversation({ turns, pending, selectedDiff, interactions, respond, showDiff, opening, retryCodex,
+  rerun, previewVariant, compareVariants, rollback, branchLocked }: {
   turns: Turn[];
   pending?: PendingTurn;
   selectedDiff: string | null;
@@ -150,6 +150,11 @@ export function Conversation({ turns, pending, selectedDiff, interactions, respo
   showDiff: (turnId: string) => void;
   opening: boolean;
   retryCodex?: (turn: Turn, nativeSessionId: string) => void;
+  rerun: (turn: Turn) => void;
+  previewVariant: (id: string, applied: boolean) => void;
+  compareVariants: (turn: Turn) => void;
+  rollback?: (turn: Turn) => void;
+  branchLocked: boolean;
 }) {
   const scroll = useRef<HTMLDivElement>(null);
   const stick = useRef(true);
@@ -197,6 +202,16 @@ export function Conversation({ turns, pending, selectedDiff, interactions, respo
             </div>
             <div className="message-assistant">
               <div className="assistant-content">
+                {turn.variants && <div className="variant-strip" role="group" aria-label="Turn variants">
+                  {turn.variants.map((variant) => <Button key={variant.id} variant={variant.id === turn.id ? "secondary" : "ghost"}
+                    aria-pressed={variant.id === turn.id} disabled={branchLocked}
+                    onClick={() => previewVariant(variant.id, variant.applied)}>
+                    {providerName[variant.provider]} · {variant.modelLabel}
+                    <Stat {...variant} />{variant.applied ? " ✓" : ""}{variant.status === "completed" ? "" : ` · ${variant.status}`}
+                  </Button>)}
+                  {turn.variants.filter(({ canCompare }) => canCompare).length > 1 &&
+                    <Button variant="ghost" onClick={() => compareVariants(turn)}>Compare</Button>}
+                </div>}
                 <div className="assistant-header">
                   <div className="identity"><ProviderMark provider={turn.provider} /><strong>{providerName[turn.provider]}</strong>
                     <span className="identity-model">{turn.modelLabel}</span>
@@ -207,7 +222,8 @@ export function Conversation({ turns, pending, selectedDiff, interactions, respo
                   </button>}
                 </div>
                 {!!turn.reasoning && <Collapsible className="activity activity-group" label="Thinking">
-                  <div className="thinking markdown"><Markdown skipHtml components={markdownComponents}>{turn.reasoning}</Markdown></div>
+                  <div className="thinking markdown"><Markdown {...replyMarkdown} components={markdownComponents}
+                    remarkRehypeOptions={{ clobberPrefix: `thinking-${turn.id}-` }}>{turn.reasoning}</Markdown></div>
                 </Collapsible>}
                 {turn.activities.length > 0 && (
                   <Collapsible className="activity activity-group"
@@ -228,7 +244,8 @@ export function Conversation({ turns, pending, selectedDiff, interactions, respo
                     })}</div>
                   </Collapsible>
                 )}
-                {turn.answer && <div className="markdown"><Markdown skipHtml components={markdownComponents}>{turn.answer}</Markdown></div>}
+                {turn.answer && <div className="markdown"><Markdown {...replyMarkdown} components={markdownComponents}
+                  remarkRehypeOptions={{ clobberPrefix: `answer-${turn.id}-` }}>{turn.answer}</Markdown></div>}
                 {turn.status === "running" && <div className="turn-state" role="status">
                   <span className="working-dot" aria-hidden="true" />
                   <span className="turn-state-label">
@@ -245,13 +262,15 @@ export function Conversation({ turns, pending, selectedDiff, interactions, respo
                     <Button disabled={!retryCodex} onClick={() => retryCodex?.(turn, retryId)}>Restore and retry in Baton</Button>
                   </div>
                 </div> : turn.status !== "running" && turn.error && <div className="turn-error">{turn.error}</div>}
-                {turn.status === "completed" && <div className="turn-actions">
+                {turn.status !== "running" && <div className="turn-actions">
                   {turn.answer && <CopyButton text={turn.answer} label="Copy reply" />}
                   {!!turn.changes.length && <IconButton label="Toggle changes for this turn" tooltip="View changes" onClick={() => showDiff(turn.id)}
                     aria-pressed={selectedDiff === turn.id}><GitCompareArrows size={15} /></IconButton>}
                   {turn.completedAt && !turn.error && !turn.external && <span>
                     {Math.max(1, Math.round((turn.completedAt - turn.createdAt) / 1_000))}s
                   </span>}
+                  {turn.canRerun && <Button variant="ghost" disabled={branchLocked} onClick={() => rerun(turn)}>Rerun</Button>}
+                  {turn.canRerun && rollback && <Button variant="ghost" disabled={branchLocked} onClick={() => rollback(turn)}>Roll back</Button>}
                 </div>}
               </div>
             </div>

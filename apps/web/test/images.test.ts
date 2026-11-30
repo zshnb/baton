@@ -139,7 +139,7 @@ for (const provider of ["codex", "antigravity"] as const) {
       assert.notEqual(retried.images?.[0].id, sent.images?.[0].id);
       await sync(2);
     }
-    const saved = await (await fetch(`${base}/threads/${thread.id}`)).json() as Turn[];
+    const { turns: saved } = await (await fetch(`${base}/threads/${thread.id}`)).json() as { turns: Turn[] };
     assert.deepEqual(saved[0].images, sent.images);
     await service.close();
     const reopened = new Store(storage);

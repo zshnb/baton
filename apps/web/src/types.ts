@@ -3,16 +3,18 @@ import type { ImageType } from "./images.ts";
 
 export type Provider = HarnessDriver["kind"];
 export const providerIds = ["codex", "antigravity", "claude"] as const satisfies readonly Provider[];
+export const providerName: Record<Provider, string> = { codex: "Codex", antigravity: "Antigravity", claude: "Claude Code" };
 export const queueModes = ["queue", "steer", "off"] as const;
 export type QueueMode = typeof queueModes[number];
 export type Project = { id: string; name: string; path: string; branch: string };
-export type Thread = { id: string; projectId: string; title: string };
+export type Thread = { id: string; projectId: string; title: string; activeLeafTurnId?: string | null; initialCheckpoint?: string | null };
 export type NativeSessionRecord = {
   threadId: string;
   provider: Provider;
   profile: string;
   nativeSessionId: string;
   throughTurnId: string | null;
+  branchAnchorId?: string;
   forkedThroughNativeTurnId?: string | null;
 };
 export type NativeSessionLink = {
@@ -30,10 +32,24 @@ export const maxCommandTail = 16_384;
 export type SteeredMessage = { id: string; prompt: string; createdAt: number };
 export type Interaction = Extract<TurnEvent, { kind: "approval" | "question" }>;
 export type ImageAttachment = { id: string; name: string; mimeType: ImageType };
+export type TurnVariantSummary = Pick<Turn, "id" | "provider" | "modelLabel" | "status"> & {
+  additions: number; deletions: number; applied: boolean; canApply: boolean; canCompare: boolean;
+};
+export type ThreadView = {
+  activeLeafTurnId: string | null; initialCheckpoint: string | null; turns: Turn[];
+  detachedRoots?: TurnVariantSummary[]; backupRef?: string;
+};
+export type VariantDiff = { left: Change[]; right: Change[]; divergence: Change[]; applied: "left" | "right" | null };
 export type Turn = {
   id: string;
   parentId: string | null;
   threadId: string;
+  variantGroupId?: string;
+  branchAnchorId?: string;
+  baseCheckpoint?: string | null;
+  afterCheckpoint?: string | null;
+  variants?: TurnVariantSummary[];
+  canRerun?: boolean;
   provider: Provider;
   model: string;
   modelLabel: string;
@@ -78,7 +94,7 @@ export type StreamMessage =
   | { type: "activity"; label: string }
   | { type: "interaction"; interaction: Interaction }
   | { type: "resolved"; requestId: string }
-  | { type: "finished"; turn: Turn };
+  | { type: "finished"; turn: Turn; view?: ThreadView };
 export type NativeSyncResult = { changed: number; turns: Turn[] };
 
 export function updateCommand(activities: Activity[], activity: Activity): Activity[] {

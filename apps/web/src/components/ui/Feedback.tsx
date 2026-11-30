@@ -13,6 +13,7 @@ function Notifications() {
           {toast.type === "error" ? <CircleAlert size={16} aria-hidden="true" /> : <Check size={16} aria-hidden="true" />}
           <div><Toast.Title /><Toast.Description /></div>
         </Toast.Content>
+        {toast.actionProps && <Toast.Action className="button" />}
       </Toast.Root>)}
     </Toast.Viewport>
   </Toast.Portal>;

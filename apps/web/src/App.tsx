@@ -5,15 +5,18 @@ import { open as pickFolder } from "@tauri-apps/plugin-dialog";
 import { ChevronDown, ChevronRight, FolderGit2, FolderOpen, GitBranch, GitCompareArrows, History, LoaderCircle, PanelLeftClose, PanelLeftOpen, Plus, Settings2, Trash2, X } from "lucide-react";
 import { api, ApiError, streamTurn } from "./client.ts";
 import { Composer, reasoningEffort, selectedModel, type ModelSelection } from "./Composer.tsx";
-import { BatonMark, Conversation, providerName, type PendingTurn } from "./Conversation.tsx";
+import { BatonMark, Conversation, type PendingTurn } from "./Conversation.tsx";
 import { Diff, Stat, totals } from "./Diff.tsx";
 import { Button, IconButton, Input, Tooltip } from "./components/ui/Controls.tsx";
 import { Dialog, DialogClose } from "./components/ui/Overlays.tsx";
+import { useCopy, useNotify } from "./components/ui/Feedback.tsx";
+import { RerunDialog } from "./RerunDialog.tsx";
 import { NativeSessions } from "./NativeSessions.tsx";
 import { Settings } from "./Settings.tsx";
 import { encodeImage, fileImageType, maxImageBytes, maxImages } from "./images.ts";
-import type { Catalog, Interaction, NativeSyncResult, Opened, Project, Provider, QueueMode, Thread, Turn, Workspace } from "./types.ts";
-import { providerIds, updateCommand } from "./types.ts";
+import { shellWord } from "./shell.ts";
+import type { Catalog, Change, Interaction, NativeSyncResult, Opened, Project, Provider, QueueMode, Thread, ThreadView, Turn, TurnVariantSummary, Workspace } from "./types.ts";
+import { providerIds, providerName, updateCommand } from "./types.ts";
 
 const empty: Workspace = { projects: [], threads: [] };
 const lastThread = "baton.lastThread";
@@ -45,6 +48,7 @@ type OutgoingTurn = {
     reasoning?: string;
     resumeCodexThread?: string;
     retryTurnId?: string;
+    rerunOfTurnId?: string;
   };
 };
 type Queues = Partial<Record<string, OutgoingTurn[]>>;
@@ -184,6 +188,7 @@ export function App() {
   const [workspace, setWorkspace] = useState<Workspace>(empty);
   const [selected, setSelected] = useState("");
   const [records, setRecords] = useState<Record<string, Turn[]>>({});
+  const [detachedRoots, setDetachedRoots] = useState<Record<string, TurnVariantSummary[]>>({});
   const [drafts, setDrafts] = useState<Record<string, string>>({});
   const [imageDrafts, setImageDrafts] = useState<Record<string, File[]>>({});
   const [model, setModel] = useState<ModelSelection>({ provider: "codex", model: "" });
@@ -193,6 +198,16 @@ export function App() {
   const [modelRevision, setModelRevision] = useState(0);
   const [collapsed, setCollapsed] = useState(() => window.innerWidth < 720);
   const [drawer, setDrawer] = useState<string | null>(null);
+  const [threadStats, setThreadStats] = useState<{ key: string; totals: ReturnType<typeof totals> }>();
+  const [comparison, setComparison] = useState<TurnVariantSummary[]>();
+  const [preview, setPreview] = useState<{ threadId: string; target: Turn; view: ThreadView }>();
+  const [rerunTurn, setRerunTurn] = useState<Turn>();
+  const [branchPending, setBranchPending] = useState(false);
+  const [confirmBranch, setConfirmBranch] = useState<{ id: string; action: "rollback" | "delete-variant" }>();
+  const branchBusy = useRef(false);
+  const previewRequest = useRef(0);
+  const notify = useNotify();
+  const copy = useCopy();
   const [dialog, setDialog] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [nativeThread, setNativeThread] = useState<string | null>(null);
@@ -220,7 +235,9 @@ export function App() {
   const queued = queues[current.id] ?? [];
   const steeringId = steeringIds[current.id];
   const deletingCurrent = deleting === current.id;
-  const composerLocked = deletingCurrent || moving === current.id || !records[current.id];
+  const branchLocked = sending || queued.length > 0 || deletingCurrent || moving === current.id || branchPending;
+  const branchPreview = preview?.threadId === current.id ? preview : undefined;
+  const composerLocked = deletingCurrent || moving === current.id || !records[current.id] || !!branchPreview || branchPending;
   const draft = drafts[current.id] ?? "";
   const routedDraft = routePrompt(draft.trim());
   const draftImages = imageDrafts[current.id] ?? [];
@@ -229,13 +246,16 @@ export function App() {
   const visibleError = error || sendErrors[current.id];
   const models = catalog?.id === project.id ? catalog.value : undefined;
   const turns = records[current.id] ?? noTurns;
+  const displayedTurns = branchPreview?.view.turns ?? turns;
   const canSteerDraft = !!(run?.steerable && routedDraft.prompt && !draftImages.length
     && (!routedDraft.provider || routedDraft.provider === run.provider));
   const steerByDefault = queueMode === "steer" && canSteerDraft && (routedDraft.provider ?? model.provider) === run?.provider
     && (model.provider !== run.provider || !model.model || model.model === turns.at(-1)?.model);
   const queueing = sending || queued.length > 0;
   const latest = turns.findLast((turn) => turn.changes.length) ?? turns.at(-1);
-  const viewed = drawer === "latest" ? latest : turns.find(({ id }) => id === drawer);
+  const viewed = drawer === "thread" ? latest : displayedTurns.find(({ id }) => id === drawer);
+  const checkpoint = turns.findLast(({ afterCheckpoint }) => !!afterCheckpoint)?.afterCheckpoint;
+  const statsKey = `${current.id}:${checkpoint ?? ""}`;
   const overlay = mac && isTauri();
   const refreshModels = useCallback(() => {
     setCatalog(undefined);
@@ -272,6 +292,9 @@ export function App() {
   }, []);
 
   function setThread(thread: Thread) {
+    previewRequest.current++;
+    setPreview(undefined);
+    setComparison(undefined);
     selectedThread.current = thread.id;
     setSelected(thread.id);
     localStorage.setItem(lastThread, thread.id);
@@ -290,11 +313,18 @@ export function App() {
     return () => { cancelled = true; };
   }, []);
 
+  function rememberRoots(threadId: string, view: ThreadView) {
+    setDetachedRoots((state) => ({ ...state, [threadId]: view.detachedRoots ?? [] }));
+  }
+
   useEffect(() => {
     if (noThread || records[current.id]) return;
     let cancelled = false;
-    void api<Turn[]>(`/threads/${current.id}`).then((data) => {
-      if (!cancelled) setRecords((state) => state[current.id] ? state : { ...state, [current.id]: data });
+    void api<ThreadView>(`/threads/${current.id}`).then((data) => {
+      if (!cancelled) {
+        rememberRoots(current.id, data);
+        setRecords((state) => state[current.id] ? state : { ...state, [current.id]: data.turns });
+      }
     }).catch((failure) => {
       if (!cancelled) setError(message(failure));
     });
@@ -302,7 +332,16 @@ export function App() {
   }, [current.id, noThread, records]);
 
   useEffect(() => {
-    if (noThread || deletingCurrent || sending) return;
+    if (noThread) return;
+    let cancelled = false;
+    void api<Change[]>(`/diff?threadId=${current.id}&statsOnly=1`).then((changes) => {
+      if (!cancelled) setThreadStats(changes.length ? { key: statsKey, totals: totals(changes) } : undefined);
+    }).catch(() => { if (!cancelled) setThreadStats(undefined); });
+    return () => { cancelled = true; };
+  }, [current.id, noThread, statsKey]);
+
+  useEffect(() => {
+    if (noThread || deletingCurrent || sending || branchPending) return;
     let cancelled = false;
     let pending = false;
     let timer: ReturnType<typeof setTimeout> | undefined;
@@ -340,13 +379,13 @@ export function App() {
       window.removeEventListener("baton:focus", check);
       document.removeEventListener("visibilitychange", check);
     };
-  }, [current.id, noThread, deletingCurrent, sending]);
+  }, [current.id, noThread, deletingCurrent, sending, branchPending]);
 
   useEffect(() => {
     if (noThread || sending || !records[current.id]?.some(({ status }) => status === "running")) return;
     let cancelled = false;
     const refresh = setTimeout(() => {
-      void api<Turn[]>(`/threads/${current.id}`).then((data) => {
+      void api<ThreadView>(`/threads/${current.id}`).then(({ turns: data }) => {
         if (!cancelled) setRecords((state) => ({ ...state, [current.id]: data }));
       }).catch((failure) => { if (!cancelled) setError(message(failure)); });
     }, 1_000);
@@ -369,7 +408,7 @@ export function App() {
 
   function pick(thread: Thread) {
     setError("");
-    setDrawer((value) => value ? "latest" : null);
+    setDrawer((value) => thread.id && value ? "thread" : null);
     if (window.innerWidth < 720) setCollapsed(true);
     setThread(thread);
   }
@@ -441,7 +480,8 @@ export function App() {
     setDeleting(thread.id);
     setError("");
     try {
-      await api(`/threads/${thread.id}/delete`, {});
+      const { backupRef } = await api<{ backupRef?: string }>(`/threads/${thread.id}/delete`, {});
+      showBackup(backupRef, workspace.projects.find(({ id }) => id === thread.projectId)?.path);
       setWorkspace((state) => ({ ...state, threads: state.threads.filter(({ id }) => id !== thread.id) }));
       setRecords(({ [thread.id]: removed, ...state }) => state);
       setDrafts(({ [thread.id]: removed, ...state }) => state);
@@ -506,7 +546,7 @@ export function App() {
     const text = retry?.turn.prompt ?? draft.trim();
     const sentFiles = retry ? [] : draftImages;
     const hasImages = !!(retry ? retry.turn.images?.length : sentFiles.length);
-    if (composerLocked || noThread || steering.current.has(current.id) || (!text && !hasImages)) return;
+    if (composerLocked || branchBusy.current || noThread || steering.current.has(current.id) || (!text && !hasImages)) return;
     const waiting = queueRef.current[current.id] ?? [];
     const queueing = inFlight.current.has(current.id) || waiting.length > 0;
     if (retry && queueing) return;
@@ -575,6 +615,66 @@ export function App() {
     steering.current.set(threadId, task);
   }
 
+  function showBackup(ref?: string, path?: string) {
+    if (!ref) return;
+    notify({ title: "Workspace edits backed up", description: ref,
+      actionProps: path ? { children: "Copy recovery command", onClick: () => {
+        void copy(`(set -o pipefail && recovery_dir=$(mktemp -d) && git -C ${shellWord(path)} archive ${shellWord(ref)} | tar -x -C "$recovery_dir" && printf '%s\\n' "$recovery_dir")`,
+          "Recovery command copied");
+      } } : undefined,
+    });
+  }
+
+  function closePreview() {
+    previewRequest.current++;
+    setPreview(undefined);
+    setDrawer(null);
+    setComparison(undefined);
+  }
+
+  async function previewVariant(id: string, applied: boolean) {
+    if (branchBusy.current || inFlight.current.has(current.id)) return;
+    if (applied) { closePreview(); return; }
+    const request = ++previewRequest.current;
+    try {
+      const result = await api<ThreadView>(`/turns/${id}/branch`);
+      if (request !== previewRequest.current || inFlight.current.has(current.id) || branchBusy.current) return;
+      const target = result.turns.find((turn) => turn.id === id);
+      if (!target) throw new Error("The selected variant is unavailable.");
+      setPreview({ threadId: current.id, target, view: result });
+      setDrawer(id);
+      setComparison(undefined);
+    } catch (failure) { if (request === previewRequest.current) setSendError(message(failure)); }
+  }
+
+  async function changeBranch(id: string, action: "apply" | "rollback" | "delete-variant") {
+    if (branchLocked || branchBusy.current || inFlight.current.has(current.id) || queueRef.current[current.id]?.length) return;
+    branchBusy.current = true;
+    setBranchPending(true);
+    setSendError("");
+    try {
+      const result = await api<ThreadView>(`/turns/${id}/${action}`, {});
+      setRecords((state) => ({ ...state, [current.id]: result.turns }));
+      rememberRoots(current.id, result);
+      if (selectedThread.current === current.id) closePreview();
+      setConfirmBranch(undefined);
+      showBackup(result.backupRef, project.path);
+    } catch (failure) { setSendError(message(failure)); }
+    finally { branchBusy.current = false; setBranchPending(false); }
+  }
+
+  function submitRerun(selection: ModelSelection, modelLabel: string, prompt: string) {
+    if (!rerunTurn || !permissionMode || branchLocked || branchBusy.current
+      || inFlight.current.has(current.id) || queueRef.current[current.id]?.length) return;
+    closePreview();
+    setRerunTurn(undefined);
+    void runMessage({
+      id: crypto.randomUUID(), text: prompt, files: [], originalImages: rerunTurn.images,
+      input: { threadId: current.id, projectId: project.id, provider: selection.provider, prompt,
+        model: selection.model, modelLabel, reasoning: selection.reasoning, permissionMode, rerunOfTurnId: rerunTurn.id },
+    });
+  }
+
   async function runMessage(job: OutgoingTurn, fromQueue = false) {
     const { input, files, originalImages } = job;
     const { threadId, provider, model, modelLabel, prompt, retryTurnId } = input;
@@ -636,7 +736,14 @@ export function App() {
               ? [...active.requests, event.interaction] : active.requests.filter(({ requestId }) => requestId !== event.requestId) }));
             break;
           case "finished":
-            updateTurn(() => event.turn);
+            if (event.view) {
+              update(() => event.view!.turns);
+              rememberRoots(threadId, event.view);
+              showBackup(event.view.backupRef, workspace.projects.find(({ id }) => id === input.projectId)?.path);
+            } else updateTurn(() => event.turn);
+            if (input.rerunOfTurnId && event.turn.status !== "completed") {
+              setSendErrors((state) => ({ ...state, [threadId]: event.turn.error ?? "Rerun did not complete." }));
+            }
             completed = event.turn.status === "completed";
             if (completed && isTauri() && window.Notification.permission !== "denied") {
               new window.Notification("Baton", { body: "Your reply is ready." });
@@ -654,11 +761,11 @@ export function App() {
       setSendErrors((state) => ({ ...state, [threadId]: message(failure) }));
       if (failure instanceof ApiError && failure.code === "permission_mode_changed") void refreshPermission();
       if (turnId) {
-        try { const latest = await api<Turn[]>(`/threads/${threadId}`); update(() => latest); }
+        try { const latest = await api<ThreadView>(`/threads/${threadId}`); update(() => latest.turns); rememberRoots(threadId, latest); }
         catch { /* Preserve the output already streamed when the local service is gone. */ }
       } else if (fromQueue) {
         updateQueue(threadId, (items) => [job, ...items]);
-      } else if (!retryTurnId) {
+      } else if (!retryTurnId && !input.rerunOfTurnId) {
         setDrafts((state) => ({ ...state, [threadId]: [job.text, state[threadId]].filter(Boolean).join("\n\n") }));
         if (files.length) setImageDrafts((state) => ({
           ...state, [threadId]: [...files, ...(state[threadId] ?? [])],
@@ -695,8 +802,8 @@ export function App() {
           <IconButton label="Native sessions" disabled={sending || deletingCurrent}
             onClick={() => setNativeThread(current.id)}><History size={17} /></IconButton>
           <button type="button" className="changes-button" aria-label="Toggle changes" aria-expanded={!!drawer}
-            onClick={() => setDrawer(drawer ? null : "latest")}>
-            <GitCompareArrows size={16} /><span>Changes</span>{!!latest?.changes.length && <Stat {...totals(latest.changes)} />}
+            onClick={() => { setComparison(undefined); setDrawer(drawer ? null : "thread"); }}>
+            <GitCompareArrows size={16} /><span>Changes</span>{threadStats?.key === statsKey && <Stat {...threadStats.totals} />}
           </button>
         </div>}
       </header>
@@ -704,13 +811,29 @@ export function App() {
         <BatonMark />
         <h2>{workspace.projects.length ? "Start a conversation" : "Open a project to get started"}</h2>
         <Button onClick={() => workspace.projects.length ? void newThread() : setDialog(true)}>{workspace.projects.length ? "New thread" : "Open project"}</Button>
-      </div></div> : <Conversation key={current.id} turns={turns} pending={pending} opening={!records[current.id]}
-        selectedDiff={drawer ? viewed?.id ?? null : null} interactions={run ?? null}
-        retryCodex={sending || deletingCurrent || queued.length ? undefined : (turn, nativeSessionId) => send({ turn, nativeSessionId })}
-        showDiff={(id) => setDrawer(viewed?.id === id ? null : id)}
+      </div></div> : <Conversation key={current.id} turns={displayedTurns} pending={pending} opening={!records[current.id]}
+        selectedDiff={drawer === "thread" ? null : viewed?.id ?? null} interactions={run ?? null}
+        retryCodex={branchLocked || branchPreview ? undefined : (turn, nativeSessionId) => send({ turn, nativeSessionId })}
+        rerun={setRerunTurn} branchLocked={branchLocked}
+        previewVariant={(id, applied) => void previewVariant(id, applied)}
+        compareVariants={(turn) => { setDrawer(turn.id); setComparison(turn.variants); }}
+        rollback={branchPreview ? undefined : (turn) => setConfirmBranch({ id: turn.id, action: "rollback" })}
+        showDiff={(id) => { setComparison(undefined); setDrawer(viewed?.id === id ? null : id); }}
         respond={async (turnId, requestId, payload) => { await api(`/turns/${turnId}/respond`, { requestId, ...payload }); }} />}
       {visibleError && <div role="alert" className="error-banner">{visibleError}<IconButton label="Dismiss error"
         onClick={() => error ? setError("") : setSendError("")}><X size={15} /></IconButton></div>}
+      {!branchPreview && !!detachedRoots[current.id]?.length && <div className="variant-preview" aria-label="Saved branches">
+        <span>Saved branches</span>
+        {detachedRoots[current.id].map((root) => <Button key={root.id} disabled={branchLocked}
+          onClick={() => void previewVariant(root.id, false)}>{providerName[root.provider]} · {root.modelLabel}</Button>)}
+      </div>}
+      {branchPreview && <div className="variant-preview" role="status">
+        <span>Previewing {branchPreview.target.modelLabel}. Apply to continue from this workspace checkpoint.</span>
+        <Button onClick={closePreview}>Back to active branch</Button>
+        <Button variant="primary" disabled={branchLocked || branchPreview.target.status !== "completed" || !branchPreview.target.afterCheckpoint}
+          onClick={() => void changeBranch(branchPreview.target.id, "apply")}>Apply to workspace</Button>
+        <Button disabled={branchLocked} onClick={() => setConfirmBranch({ id: branchPreview.target.id, action: "delete-variant" })}>Delete variant</Button>
+      </div>}
       {!noThread && <Composer draft={draft} setDraft={setDraft} selection={model} setSelection={setModel} catalog={models}
         images={draftImages} addImages={addImages}
         removeImage={(index) => setImageDrafts((state) => ({
@@ -749,7 +872,26 @@ export function App() {
           void api(`/turns/${run.turnId}/stop`, {}).catch((failure) => setSendError(message(failure)));
         } : undefined} submit={() => send()} />}
     </main>
-    {drawer && <Diff key={viewed?.id ?? current.id} changes={viewed?.changes ?? []} close={() => setDrawer(null)} overlay={overlay} />}
+    {drawer && <Diff key={`${current.id}:${drawer}:${comparison ? "compare" : "changes"}`}
+      changes={viewed?.changes ?? []} turnId={viewed?.id} threadId={current.id} variants={comparison}
+      initialScope={drawer === "thread" ? "thread" : "turn"} checkpoint={checkpoint}
+      leafId={drawer === "thread" ? undefined : branchPreview?.view.turns.at(-1)?.id}
+      initialLeft={viewed?.id} apply={branchLocked ? undefined : (id) => void changeBranch(id, "apply")}
+      close={() => { setDrawer(null); setComparison(undefined); }} overlay={overlay} />}
+    {rerunTurn && <RerunDialog turn={rerunTurn} catalog={models} close={() => setRerunTurn(undefined)} submit={submitRerun} />}
+    {confirmBranch && <Dialog className="open-dialog" title={confirmBranch.action === "rollback" ? "Roll back conversation" : "Delete variant"}
+      close={() => setConfirmBranch(undefined)} pending={branchPending}>
+      <h2>{confirmBranch.action === "rollback" ? "Roll back conversation" : "Delete variant"}</h2>
+      <p>{confirmBranch.action === "rollback"
+        ? "Restore the workspace to before this turn and delete this turn and its descendants."
+        : "Permanently delete this variant and its descendants."}</p>
+      <div className="dialog-actions">
+        <Button disabled={branchPending} onClick={() => setConfirmBranch(undefined)}>Cancel</Button>
+        <Button variant="primary" loading={branchPending} onClick={() => void changeBranch(confirmBranch.id, confirmBranch.action)}>
+          {confirmBranch.action === "rollback" ? "Roll back and delete" : "Delete variant"}
+        </Button>
+      </div>
+    </Dialog>}
     {dialog && <OpenProject close={() => setDialog(false)} onOpen={openProject} />}
     {nativeThread && <NativeSessions threadId={nativeThread} close={() => setNativeThread(null)} />}
     {settingsOpen && <Settings close={() => { setSettingsOpen(false); refreshModels(); }} onChanged={refreshModels} modifier={modifier}

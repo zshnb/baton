@@ -1,11 +1,11 @@
 import { useEffect, useState } from "react";
 import { ArrowUpRight, Copy, X } from "lucide-react";
 import { api } from "./client.ts";
-import { ProviderMark, providerName } from "./Conversation.tsx";
+import { ProviderMark } from "./Conversation.tsx";
 import { Button, IconButton } from "./components/ui/Controls.tsx";
 import { Dialog, DialogClose } from "./components/ui/Overlays.tsx";
 import { useCopy } from "./components/ui/Feedback.tsx";
-import type { NativeSessionLink } from "./types.ts";
+import { providerName, type NativeSessionLink } from "./types.ts";
 
 export function NativeSessions({ threadId, close }: { threadId: string; close: () => void }) {
   const copy = useCopy();

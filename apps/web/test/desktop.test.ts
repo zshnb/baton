@@ -14,6 +14,7 @@ test("the desktop service gates requests, persists appearance across launches an
   await mkdir(join(web, "assets"), { recursive: true });
   await writeFile(join(web, "index.html"), '<meta name="color-scheme" content="light dark" /><title>Baton</title>');
   await writeFile(join(web, "assets", "sample.js"), "export {};");
+  await writeFile(join(web, "assets", "sample.wasm"), Buffer.from([0, 97, 115, 109]));
   async function run(check: (origin: string, prefix: string, theme: string | null) => Promise<void>) {
     const child = spawn(process.execPath, [fileURLToPath(new URL("../server/desktop.ts", import.meta.url)), web], {
       env: { ...process.env, BATON_DATA_DIR: join(root, "data") },
@@ -53,10 +54,14 @@ test("the desktop service gates requests, persists appearance across launches an
       const page = await fetch(`${prefix}/`);
       assert.equal(page.status, 200);
       assert.match(page.headers.get("content-security-policy") ?? "", /frame-ancestors 'none'/);
+      assert.match(page.headers.get("content-security-policy") ?? "", /script-src 'self'; style-src 'self' 'unsafe-inline'; worker-src 'self' blob:/);
       assert.match(await page.text(), /content="light dark" data-desktop/);
       const asset = await fetch(`${prefix}/assets/sample.js`);
       assert.match(asset.headers.get("content-type") ?? "", /javascript/);
       assert.equal(await asset.text(), "export {};");
+      const wasm = await fetch(`${prefix}/assets/sample.wasm`);
+      assert.equal(wasm.headers.get("content-type"), "application/wasm");
+      assert.deepEqual(new Uint8Array(await wasm.arrayBuffer()), Uint8Array.of(0, 97, 115, 109));
       const workspace = await fetch(`${prefix}/api`);
       assert.deepEqual(await workspace.json(), { projects: [], threads: [] });
       assert.equal((await setTheme(origin, "dark")).status, 404);

@@ -1,4 +1,5 @@
 import { execFile } from "node:child_process";
+import { randomUUID } from "node:crypto";
 import { cp, mkdtemp, realpath, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { basename, join, resolve } from "node:path";
@@ -58,10 +59,60 @@ export async function snapshot(cwd: string): Promise<string> {
   }
 }
 
-export async function changesBetween(cwd: string, before: string, after: string): Promise<Change[]> {
+export async function saveCheckpoint(cwd: string, ref: string, tree: string): Promise<string> {
+  await git(cwd, ["update-ref", ref, tree]);
+  return ref;
+}
+
+export function saveSafetyCheckpoint(cwd: string, tree: string): Promise<string> {
+  return saveCheckpoint(cwd, `refs/baton/safety/${Date.now()}-${randomUUID()}`, tree);
+}
+
+export async function deleteCheckpoints(cwd: string, refs: ReadonlySet<string>): Promise<void> {
+  for (const ref of refs) await git(cwd, ["update-ref", "-d", ref]);
+}
+
+export async function deleteThreadCheckpoints(cwd: string, threadId: string): Promise<void> {
+  const refs = await git(cwd, ["for-each-ref", "--format=%(refname)", `refs/baton/checkpoints/${threadId}/`], gitEnv, 4 * 1024 * 1024);
+  await deleteCheckpoints(cwd, new Set(refs.split("\n").filter(Boolean)));
+}
+
+export async function checkpointTree(cwd: string, ref: string): Promise<string> {
+  return (await git(cwd, ["rev-parse", "--verify", `${ref}^{tree}`])).trim();
+}
+
+export async function restoreCheckpoint(cwd: string, from: string, target: string): Promise<void> {
+  if (!/^[a-f0-9]{40,64}$/.test(from)) throw new Error("Invalid source checkpoint tree.");
+  const tree = await checkpointTree(cwd, target);
+  if (from === tree) return;
+  const directory = await mkdtemp(join(tmpdir(), "baton-restore-"));
+  const env = { ...gitEnv, GIT_INDEX_FILE: join(directory, "index") };
+  try {
+    // The two-tree merge checks the worktree before overwriting and leaves the user's index alone.
+    await git(cwd, ["read-tree", from], env);
+    await git(cwd, ["update-index", "--refresh"], env);
+    const added = (await git(cwd, ["diff", "--no-renames", "--name-only", "--diff-filter=A", "-z", from, tree, "--"], env, 4 * 1024 * 1024))
+      .split("\0").filter(Boolean);
+    if (added.length) {
+      // Git allows ignored files to be overwritten by read-tree, so check collisions explicitly.
+      const ignored = (await git(cwd, ["ls-files", "--others", "--ignored", "--exclude-standard", "--directory", "-z"], env, 4 * 1024 * 1024))
+        .split("\0").filter(Boolean).map((path) => path.replace(/\/$/, "").toLowerCase());
+      const blocked = added.find((name) => {
+        const path = name.toLowerCase();
+        return ignored.some((entry) => path === entry || path.startsWith(entry + "/") || entry.startsWith(path + "/"));
+      });
+      if (blocked) throw new Error(`Checkpoint would overwrite an ignored path at ${blocked}. Move it before switching branches.`);
+    }
+    await git(cwd, ["read-tree", "-m", "-u", from, tree], env);
+  } finally {
+    await rm(directory, { recursive: true, force: true });
+  }
+}
+
+export async function changesBetween(cwd: string, before: string, after: string, file?: string, includePatches = true): Promise<Change[]> {
   if (before === after) return [];
   const base = ["--literal-pathspecs", "diff", "--no-ext-diff", "--no-textconv", "--no-renames"];
-  const stats = (await git(cwd, [...base, "--numstat", "-z", before, after, "--"], gitEnv, 4 * 1024 * 1024)).split("\0").filter(Boolean);
+  const stats = (await git(cwd, [...base, "--numstat", "-z", before, after, "--", ...(file ? [file] : [])], gitEnv, 4 * 1024 * 1024)).split("\0").filter(Boolean);
   const changes: Change[] = [];
   let remaining = 400_000;
   for (const entry of stats) {
@@ -70,16 +121,16 @@ export async function changesBetween(cwd: string, before: string, after: string)
     const [, added, removed, path] = match;
     const binary = added === "-";
     let patch = "";
-    // shortcut: cap stored patch text per turn; load large patches on demand when checkpoint refs are persisted.
-    if (!binary && remaining > 0 && Number(added) + Number(removed) <= 5_000) {
+    if (includePatches && !binary && (file === path || (remaining > 0 && Number(added) + Number(removed) <= 5_000))) {
       try {
-        const text = await git(cwd, [...base, "--unified=3", before, after, "--", path], gitEnv, 400_000);
-        if (text.length <= remaining) {
+        const text = await git(cwd, [...base, "--unified=3", before, after, "--", path], gitEnv, file ? 8 * 1024 * 1024 : 400_000);
+        if (file || text.length <= remaining) {
           patch = text;
           remaining -= text.length;
         }
       } catch (error) {
         if ((error as NodeJS.ErrnoException).code !== "ERR_CHILD_PROCESS_STDIO_MAXBUFFER") throw error;
+        if (file) throw new Error("The file patch exceeds the 8 MB preview limit.");
       }
     }
     changes.push({ path, additions: Number(added) || 0, deletions: Number(removed) || 0, binary, patch });

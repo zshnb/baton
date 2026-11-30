@@ -4,10 +4,10 @@ import { Toolbar } from "@base-ui/react/toolbar";
 import { ArrowUp, Check, ChevronDown, CornerUpRight, FolderGit2, ListPlus, LoaderCircle, Paperclip, ShieldAlert, ShieldCheck, Square, X } from "lucide-react";
 import { Button, IconButton, Select, Tooltip } from "./components/ui/Controls.tsx";
 import { Popover } from "./components/ui/Overlays.tsx";
-import { ProviderMark, providerName } from "./Conversation.tsx";
+import { ProviderMark } from "./Conversation.tsx";
 import { fileImageType, imageTypes } from "./images.ts";
 import type { Catalog, Project, Provider } from "./types.ts";
-import { providerIds } from "./types.ts";
+import { providerIds, providerName } from "./types.ts";
 
 export type ModelSelection = { provider: Provider; model: string; reasoning?: string };
 

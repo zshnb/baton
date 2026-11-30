@@ -2,6 +2,7 @@ import { homedir } from "node:os";
 import { isAbsolute, join, resolve } from "node:path";
 import { AntigravityDriver, ClaudeDriver, CodexDriver, type HarnessDriver } from "@baton/harness";
 import { z } from "zod";
+import { shellWord } from "../src/shell.ts";
 import type { NativeSessionLink, NativeSessionRecord, Provider, ProviderSettings } from "../src/types.ts";
 import { providerIds } from "../src/types.ts";
 
@@ -47,8 +48,6 @@ export function configuredDriver(provider: Provider, settings: ProviderSettings,
     "--sandbox",
   ], join(resolve(homedir(), home), appDataDir));
 }
-
-const shellWord = (value: string) => "'" + value.replaceAll("'", "'\"'\"'") + "'";
 
 export function nativeLink(session: NativeSessionRecord, settings: ProviderSettings, cwd: string): NativeSessionLink {
   const { nativeSessionId, provider } = session;

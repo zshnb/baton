@@ -19,10 +19,11 @@ const prefix = `/${secret}/`;
 const api = createApi({ desktop: true });
 const mime: Record<string, string> = {
   html: "text/html; charset=utf-8", js: "text/javascript; charset=utf-8",
-  css: "text/css; charset=utf-8", woff2: "font/woff2", png: "image/png", svg: "image/svg+xml",
+  css: "text/css; charset=utf-8", woff2: "font/woff2", png: "image/png", svg: "image/svg+xml", wasm: "application/wasm",
 };
 const csp = [
-  "default-src 'none'", "script-src 'self'", "style-src 'self'", "connect-src 'self' ipc: http://ipc.localhost",
+  "default-src 'none'", "script-src 'self'", "style-src 'self' 'unsafe-inline'", "worker-src 'self' blob:",
+  "connect-src 'self' ipc: http://ipc.localhost",
   "img-src 'self' blob:", "font-src 'self'", "base-uri 'none'", "frame-ancestors 'none'", "form-action 'self'",
 ].join("; ");
 
@@ -44,7 +45,7 @@ const server = createServer((request, response) => {
       return;
     }
     const pathname = request.url!.split("?")[0];
-    const asset = /^\/assets\/([A-Za-z0-9_.-]+\.(js|css|woff2|png|svg))$/.exec(pathname);
+    const asset = /^\/assets\/([A-Za-z0-9_.-]+\.(js|css|woff2|png|svg|wasm))$/.exec(pathname);
     const route = pathname === "/" || pathname === "/index.html"
       ? { file: "index.html", type: "html" }
       : asset && { file: `assets/${asset[1]}`, type: asset[2] };

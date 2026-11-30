@@ -5,10 +5,10 @@ import { join } from "node:path";
 import { z } from "zod";
 import { formatTurnPrompt, NativeSessionActiveWriterError, NativeSessionUnavailableError, type HarnessDriver, type HarnessSession, type HistoryItem, type PermissionMode } from "@baton/harness";
 import { imageTypes, maxImageBytes, maxImages, type ImageType } from "../src/images.ts";
-import type { Catalog, Interaction, LoginState, NativeSessionRecord, NativeSyncResult, Project, Provider, ProviderStatus, StreamMessage, Thread, Turn } from "../src/types.ts";
+import type { Catalog, Interaction, LoginState, NativeSessionRecord, NativeSyncResult, Project, Provider, ProviderStatus, StreamMessage, Thread, ThreadView, Turn } from "../src/types.ts";
 import { queueModes, updateCommand } from "../src/types.ts";
 import { CommandOutputHub } from "./command-output.ts";
-import { changesBetween, locateProject, scratchProject, snapshot } from "./git.ts";
+import { changesBetween, checkpointTree, deleteCheckpoints, deleteThreadCheckpoints, locateProject, restoreCheckpoint, saveCheckpoint, saveSafetyCheckpoint, scratchProject, snapshot } from "./git.ts";
 import { configuredDriver, defaultProviderSettings, nativeLink, providerConfig, providerId, providerProfile } from "./providers.ts";
 import { Store, type StoredImage } from "./store.ts";
 
@@ -25,6 +25,7 @@ const newTurn = z.object({
   permissionMode: permissionModes.optional(),
   resumeCodexThread: z.uuid().optional(),
   retryTurnId: z.uuid().optional(),
+  rerunOfTurnId: z.uuid().optional(),
   prompt: z.string().trim().max(25_000),
   images: z.array(z.object({
     name: z.string().trim().min(1).max(255),
@@ -117,15 +118,16 @@ function errorMessage(error: unknown): string {
   return (error instanceof Error ? error.message : String(error)).slice(0, 1_000);
 }
 
-function historyItems(turns: Turn[]): HistoryItem[] {
+function historyItems(turns: Turn[], fullReplyId?: string): HistoryItem[] {
   return turns.slice(-12).flatMap((turn) => {
     const files = turn.changes.slice(0, 12).map((change) =>
       `${change.path} (+${change.additions}/-${change.deletions})`);
     const steers = turn.steers?.map(({ prompt }) => prompt).join("\n").slice(-4_000);
+    const reply = turn.id === fullReplyId ? turn.answer : turn.answer.slice(-4_000);
     return [
       { role: "user", text: turn.prompt.slice(0, 4_000) + (turn.images?.length ? "\n[Images were attached to this message.]" : "")
         + (steers ? `\nAdditional instructions sent during the turn:\n${steers}` : "") },
-      { role: "assistant", text: turn.answer.slice(-4_000) || "Turn completed." },
+      { role: "assistant", text: reply || "Turn completed." },
       ...(files.length ? [{ role: "user" as const, text: `Git changes from that turn: ${files.join(", ")}` }] : []),
     ];
   });
@@ -140,8 +142,9 @@ export function createApi(options: {
   const commandOutput = new CommandOutputHub();
   const warm = new Map<string, SessionEntry>();
   const active = new Map<string, Active>();
+  const workspaceOperations = new Map<string, Promise<void>>();
   const syncing = new Map<string, { threadId: string; result: Promise<SyncResult> }>();
-  const deleting = new Map<string, Promise<void>>();
+  const deleting = new Map<string, Promise<{ backupRef?: string }>>();
   const logins = new Map<Provider, LoginJob>();
   const catalogCache = new Map<string, { expires: number; value: Promise<Catalog> }>();
   let closing: Promise<void> | undefined;
@@ -177,7 +180,7 @@ export function createApi(options: {
   }
 
   function requireIdleProvider(provider: Provider): void {
-    if (syncing.size || login(provider).status === "waiting" || [...active.values()].some((run) => run.provider === provider)) {
+    if (workspaceOperations.size || syncing.size || login(provider).status === "waiting" || [...active.values()].some((run) => run.provider === provider)) {
       throw new HttpError(409, "Finish the current turn or sign-in before changing this provider.");
     }
   }
@@ -237,10 +240,8 @@ export function createApi(options: {
 
   function closeThreadSessions(threadId: string): Promise<void>[] {
     const sessions: Promise<void>[] = [];
-    for (const provider of providerId.options) {
-      const key = `${threadId}:${provider}`;
-      const entry = warm.get(key);
-      if (!entry) continue;
+    for (const [key, entry] of warm) {
+      if (entry.record.threadId !== threadId) continue;
       clearTimeout(entry.timeout);
       warm.delete(key);
       sessions.push(entry.session.close());
@@ -252,42 +253,169 @@ export function createApi(options: {
     if (deleting.has(id)) throw new HttpError(409, "This thread is being deleted.");
   }
 
-  function deleteThread(id: string): Promise<void> {
+  function deleteThread(id: string): Promise<{ backupRef?: string }> {
     const existing = deleting.get(id);
     if (existing) return existing;
     if ([...active.values()].some((run) => run.threadId === id)) {
       throw new HttpError(409, "Finish the current turn before deleting this thread.");
     }
     const thread = store.thread(id);
-    if (!thread) return Promise.resolve();
+    if (!thread) return Promise.resolve({});
+    if (workspaceOperations.has(thread.projectId)) throw new HttpError(409, "This repository has a workspace operation in progress.");
+    const project = store.project(thread.projectId)!;
     const pendingSync = syncing.get(thread.projectId);
-    const result = (async () => {
+    const remove = async () => {
       if (pendingSync?.threadId === id) await Promise.allSettled([pendingSync.result]);
       await Promise.all(closeThreadSessions(id));
-      const project = store.project(thread.projectId)!;
-      for (const { provider, profile, nativeSessionId } of store.nativeSessions(id)) {
-        // Claude Code has no per-session deletion command.
-        if (provider === "claude") continue;
-        try {
-          const harness = driver(provider, profile);
-          if (!harness.deleteNativeSession) throw new Error("This driver does not support native deletion.");
-          await harness.deleteNativeSession(project.path, nativeSessionId);
-        } catch (error) {
-          if (error instanceof NativeSessionUnavailableError) continue;
-          throw new HttpError(502, `Could not delete the ${provider} conversation. ${errorMessage(error)}`);
-        }
-      }
+      await deleteNativeSessions(project, store.nativeSessions(id));
       store.deleteThread(id);
-    })().finally(() => deleting.delete(id));
+      await deleteThreadCheckpoints(project.path, id);
+      return {};
+    };
+    const result = (store.recovery(project.id) ? mutateWorkspace(project, thread, remove) : remove())
+      .finally(() => deleting.delete(id));
     deleting.set(id, result);
     return result;
+  }
+
+  async function deleteNativeSessions(project: Project, sessions: NativeSessionRecord[]): Promise<void> {
+    for (const { provider, profile, nativeSessionId } of sessions) {
+      // Claude Code has no per-session deletion command.
+      if (provider === "claude") continue;
+      try {
+        const harness = driver(provider, profile);
+        if (!harness.deleteNativeSession) throw new Error("This driver does not support native deletion.");
+        await harness.deleteNativeSession(project.path, nativeSessionId);
+      } catch (error) {
+        if (error instanceof NativeSessionUnavailableError) continue;
+        throw new HttpError(502, `Could not delete the ${provider} conversation. ${errorMessage(error)}`);
+      }
+    }
+  }
+
+  function checkpointRef(turn: Turn, phase: "base" | "after"): string {
+    return `refs/baton/checkpoints/${turn.threadId}/${turn.id}/${phase}`;
+  }
+
+  function view(threadId: string, leaf?: string): ThreadView {
+    const result = store.view(threadId, leaf);
+    const abandoned = (turn: Pick<Turn, "status" | "id">) => turn.status === "running" && !active.has(turn.id);
+    const normalize = (variant: NonNullable<Turn["variants"]>[number]) => abandoned(variant)
+      ? { ...variant, status: "interrupted" as const } : variant;
+    result.turns = result.turns.map((turn) => ({
+      ...turn,
+      ...(turn.variants && { variants: turn.variants.map(normalize) }),
+      ...(abandoned(turn) && { status: "interrupted", error: "The last local server stopped during this turn.",
+        canRerun: !turn.external && !!turn.baseCheckpoint }),
+    }));
+    if (result.detachedRoots) result.detachedRoots = result.detachedRoots.map(normalize);
+    return result;
+  }
+
+  function latestCheckpoint(threadId: string, leaf?: string): string | null | undefined {
+    return store.turns(threadId, leaf).findLast(({ afterCheckpoint }) => !!afterCheckpoint)?.afterCheckpoint
+      ?? store.thread(threadId)?.initialCheckpoint;
+  }
+
+  async function recoverWorkspace(project: Project): Promise<string | undefined> {
+    const recovery = store.recovery(project.id);
+    if (!recovery) return;
+    const actual = await snapshot(project.path);
+    let backup: string | undefined;
+    if (actual !== await checkpointTree(project.path, recovery)) {
+      backup = await saveSafetyCheckpoint(project.path, actual);
+      await restoreCheckpoint(project.path, actual, recovery);
+    }
+    store.clearRecovery(project.id);
+    return backup;
+  }
+
+  async function prepareSwitch(project: Project, actual: string, expected?: string | null) {
+    const dirty = !expected || actual !== await checkpointTree(project.path, expected);
+    const recovery = dirty ? await saveSafetyCheckpoint(project.path, actual) : expected!;
+    store.setRecovery(project.id, recovery);
+    return { recovery, backupRef: dirty ? recovery : undefined };
+  }
+
+  async function mutateWorkspace<T extends { backupRef?: string }>(
+    project: Project, thread: Thread, operation: () => Promise<T>,
+  ): Promise<T & { backupRef?: string }> {
+    requireThreadNotDeleting(thread.id);
+    if (workspaceOperations.has(project.id) || syncing.has(project.id)
+      || [...active.values()].some((run) => run.projectId === project.id)) {
+      throw new HttpError(409, "Finish the current operation in this repository first.", "repository_busy");
+    }
+    const done = Promise.withResolvers<void>();
+    workspaceOperations.set(project.id, done.promise);
+    try {
+      const backupRef = await recoverWorkspace(project);
+      const result = await operation();
+      return { ...result, backupRef: result.backupRef ?? backupRef };
+    } catch (error) {
+      await recoverWorkspace(project).catch((failure: unknown) => {
+        throw new Error(`Could not restore the workspace. Recovery checkpoint: ${store.recovery(project.id)}. ${errorMessage(failure)}`);
+      });
+      throw error;
+    } finally {
+      workspaceOperations.delete(project.id);
+      done.resolve();
+    }
+  }
+
+  async function changeBranch(turn: Turn, thread: Thread, project: Project, action: string): Promise<ThreadView> {
+    return mutateWorkspace(project, thread, async () => {
+      await Promise.all(closeThreadSessions(thread.id));
+      if (action === "apply") {
+        const tip = store.branchTip(turn.id);
+        const branch = store.turns(thread.id, tip);
+        const target = branch.findLast(({ afterCheckpoint }) => !!afterCheckpoint)?.afterCheckpoint;
+        if (turn.status !== "completed" || !turn.afterCheckpoint || !target) {
+          throw new HttpError(409, "Only completed checkpointed variants can be applied.");
+        }
+        const actual = await snapshot(project.path);
+        const { backupRef } = await prepareSwitch(project, actual, latestCheckpoint(thread.id));
+        await restoreCheckpoint(project.path, actual, target);
+        store.apply(thread.id, tip, project.id);
+        return { ...view(thread.id), backupRef };
+      }
+      if (turn.external || !turn.baseCheckpoint) throw new HttpError(409, "This turn has no workspace checkpoint.");
+      const subtree = store.subtree(turn.id);
+      const removed = new Set(subtree.map(({ id }) => id));
+      const activePath = store.turns(thread.id);
+      const onMain = activePath.some(({ id }) => id === turn.id);
+      if (onMain !== (action === "rollback")) throw new HttpError(409, "The selected branch changed. Refresh the thread and try again.");
+      const anchors = new Set(subtree.filter(({ id, branchAnchorId }) => id === branchAnchorId).map(({ id }) => id));
+      const sessions: NativeSessionRecord[] = [];
+      const retired: NativeSessionRecord[] = [];
+      for (const entry of store.nativeSessions(thread.id)) {
+        const ids = [...store.nativeTurnIds(entry)];
+        const ownBranchRemoved = anchors.has(entry.branchAnchorId ?? "");
+        if (!ownBranchRemoved && !(entry.throughTurnId && removed.has(entry.throughTurnId))
+          && !ids.some((id) => removed.has(id))) continue;
+        if (ids.some((id) => !removed.has(id))) retired.push(entry);
+        else sessions.push(entry);
+      }
+      let backupRef: string | undefined;
+      if (onMain) {
+        const actual = await snapshot(project.path);
+        ({ backupRef } = await prepareSwitch(project, actual, latestCheckpoint(thread.id)));
+        await restoreCheckpoint(project.path, actual, turn.baseCheckpoint);
+      }
+      await deleteNativeSessions(project, sessions);
+      store.deleteBranch(turn, subtree, sessions, retired, project.id);
+      const kept = new Set(store.threadCheckpoints(thread.id));
+      const refs = new Set(subtree.flatMap(({ baseCheckpoint, afterCheckpoint }) =>
+        [baseCheckpoint, afterCheckpoint].filter((ref): ref is string => !!ref && !kept.has(ref))));
+      await deleteCheckpoints(project.path, refs);
+      return { ...view(thread.id), backupRef };
+    });
   }
 
   function synchronize(thread: Thread, project: Project): Promise<SyncResult> {
     requireThreadNotDeleting(thread.id);
     const existing = syncing.get(project.id);
     if (existing?.threadId === thread.id) return existing.result;
-    if (existing || [...active.values()].some((run) => run.projectId === project.id)) {
+    if (workspaceOperations.has(project.id) || existing || [...active.values()].some((run) => run.projectId === project.id)) {
       throw new HttpError(409, "Finish the current operation in this repository before syncing.", "repository_busy");
     }
     const result = (async () => {
@@ -319,7 +447,7 @@ export function createApi(options: {
           }
           changed += imported;
           if (!transcript || imported) {
-            const key = `${thread.id}:${provider}`;
+            const key = `${thread.id}:${record.branchAnchorId ?? ""}:${provider}`;
             const entry = warm.get(key);
             if (entry) {
               clearTimeout(entry.timeout);
@@ -343,7 +471,7 @@ export function createApi(options: {
     if (input.retryTurnId && (!input.resumeCodexThread || images.length)) {
       throw new HttpError(400, "Retry with the original message attachments.");
     }
-    if (!input.prompt && !images.length && !input.retryTurnId) throw new HttpError(400, "Enter a message or attach an image.");
+    if (!input.prompt && !images.length && !input.retryTurnId && !input.rerunOfTurnId) throw new HttpError(400, "Enter a message or attach an image.");
     if (input.projectId && input.projectId !== project.id) {
       throw new HttpError(409, "This thread changed projects. Reopen it before sending a message.");
     }
@@ -360,17 +488,27 @@ export function createApi(options: {
     if ([...active.values()].some((run) => run.projectId === project.id)) {
       throw new HttpError(409, "Another turn is running in this repository.");
     }
+    if (workspaceOperations.has(project.id) || syncing.has(project.id)) {
+      throw new HttpError(409, "Finish the current operation in this repository first.", "repository_busy");
+    }
     const permissionMode = store.permissionMode();
     if (input.permissionMode && input.permissionMode !== permissionMode) {
       throw new HttpError(409, "The global permission mode changed. Review the displayed mode and send again.", "permission_mode_changed");
     }
     const profile = providerProfile(input.provider, settings(input.provider));
-    const linkedSession = store.nativeSession(thread.id, input.provider, profile);
+    const linkedSession = input.rerunOfTurnId ? undefined : store.nativeSession(thread.id, input.provider, profile);
     if (input.resumeCodexThread && (input.provider !== "codex"
       || linkedSession?.nativeSessionId !== input.resumeCodexThread)) {
       throw new HttpError(409, "This Baton thread is no longer linked to the Codex conversation you are retrying.");
     }
-    const chain = store.turns(thread.id);
+    const original = input.rerunOfTurnId && store.turn(input.rerunOfTurnId);
+    if (input.rerunOfTurnId && (!original || original.threadId !== thread.id || original.external || !original.baseCheckpoint
+      || (original.status === "running" && active.has(original.id)) || input.retryTurnId || input.resumeCodexThread)) {
+      throw new HttpError(409, "This turn cannot be rerun.");
+    }
+    const rerun = original || undefined;
+    const chain = rerun && !rerun.parentId ? [] : view(thread.id, rerun?.parentId ?? undefined).turns;
+    if (rerun && !images.length) images = store.turnImages(rerun.id).map((image) => ({ ...image, id: randomUUID() }));
     if (input.retryTurnId) {
       const original = chain.find(({ id }) => id === input.retryTurnId);
       if (!original || original.provider !== "codex" || original.prompt !== input.prompt) {
@@ -379,9 +517,11 @@ export function createApi(options: {
       images = store.turnImages(original.id).map((image) => ({ ...image, id: randomUUID() }));
       if (!input.prompt && !images.length) throw new HttpError(400, "Enter a message or attach an image.");
     }
+    if (!input.prompt && !images.length) throw new HttpError(400, "Enter a message or attach an image.");
     const previous = chain.filter(({ status }) => status === "completed");
+    const id = randomUUID();
     const turn: Turn = {
-      id: randomUUID(), parentId: chain.at(-1)?.id ?? null, threadId: thread.id,
+      id, variantGroupId: rerun?.variantGroupId ?? id, branchAnchorId: rerun ? id : store.branchAnchor(thread.id), parentId: chain.at(-1)?.id ?? null, threadId: thread.id,
       provider: input.provider, model: input.model, modelLabel: input.modelLabel, prompt: input.prompt,
       ...(images.length ? { images: images.map(({ id, name, mimeType }) => ({ id, name, mimeType })) } : {}),
       answer: "", activities: [], changes: [], status: "running", error: null,
@@ -394,8 +534,38 @@ export function createApi(options: {
         if (!res.destroyed && !res.writableEnded) res.write(JSON.stringify(event) + "\n");
       },
     };
-    if (!store.start(turn, project.id, images)) throw new HttpError(409, "This thread changed while the turn was starting.");
     active.set(turn.id, run);
+    let before: string | undefined;
+    let backupRef: string | undefined;
+    let switched = false;
+    let started = false;
+    try {
+      if (rerun) await Promise.all(closeThreadSessions(thread.id));
+      backupRef = await recoverWorkspace(project);
+      const actual = await snapshot(project.path);
+      if (rerun) {
+        const backup = await prepareSwitch(project, actual, latestCheckpoint(thread.id));
+        switched = true;
+        backupRef = backup.backupRef ?? backupRef;
+        await restoreCheckpoint(project.path, actual, rerun.baseCheckpoint!);
+        before = await checkpointTree(project.path, rerun.baseCheckpoint!);
+      } else before = actual;
+      if (res.destroyed) {
+        if (switched) await recoverWorkspace(project);
+        return;
+      }
+      turn.baseCheckpoint = await saveCheckpoint(project.path, checkpointRef(turn, "base"), before);
+      if (!store.start(turn, project.id, images, !!rerun)) throw new HttpError(409, "This thread changed while the turn was starting.");
+      started = true;
+    } catch (error) {
+      if (switched) await recoverWorkspace(project);
+      throw error;
+    } finally {
+      if (!started) {
+        active.delete(turn.id);
+        run.done.resolve();
+      }
+    }
     res.writeHead(200, {
       "Content-Type": "application/x-ndjson; charset=utf-8",
       "Cache-Control": "no-store, no-transform",
@@ -404,15 +574,13 @@ export function createApi(options: {
     run.send({ type: "history", turns: chain });
     run.send({ type: "turn", turn });
 
-    const key = `${thread.id}:${input.provider}`;
+    const key = `${thread.id}:${turn.branchAnchorId ?? ""}:${input.provider}`;
     let entry = warm.get(key);
     clearTimeout(entry?.timeout);
-    let before: string | undefined;
     let continuedInNewSession = false;
     let inheritedTurns: Set<string> | undefined;
     let origin: { wirePrompt: string; nativeKey?: string } | undefined;
     try {
-      before = await snapshot(project.path);
       run.signal.signal.throwIfAborted();
       if (entry && (entry.permissionMode !== permissionMode
         || (input.resumeCodexThread && entry.session.nativeSessionId !== input.resumeCodexThread))) {
@@ -425,7 +593,18 @@ export function createApi(options: {
       if (!entry) {
         let saved = linkedSession;
         const harness = driver(input.provider);
-        const session = await harness.openSession(project.path, saved?.nativeSessionId, permissionMode, {
+        let forked: HarnessSession | undefined;
+        if (previous.length && !saved && input.provider === "codex" && harness.forkSession) {
+          const common = store.nativeForkPoint(previous, profile);
+          if (common) {
+            forked = await harness.forkSession(project.path, common.nativeSessionId, common.nativeKey, permissionMode);
+            if (forked) {
+              saved = { threadId: thread.id, provider: input.provider, profile, nativeSessionId: forked.nativeSessionId,
+                throughTurnId: common.id, forkedThroughNativeTurnId: common.nativeKey, branchAnchorId: turn.branchAnchorId };
+            }
+          }
+        }
+        const session = forked ?? await harness.openSession(project.path, saved?.nativeSessionId, permissionMode, {
           restoreArchived: !!input.resumeCodexThread,
         }).catch(async (error: unknown) => {
           if (saved && error instanceof NativeSessionActiveWriterError) {
@@ -474,25 +653,27 @@ export function createApi(options: {
         });
         entry = { session, permissionMode, record: saved ?? {
           threadId: thread.id, provider: input.provider, profile,
-          nativeSessionId: session.nativeSessionId, throughTurnId: null,
+          nativeSessionId: session.nativeSessionId, throughTurnId: null, branchAnchorId: turn.branchAnchorId,
         } };
         warm.set(key, entry);
         // Claude preselects its ID and creates the native session during the turn.
-        if (!saved && !continuedInNewSession && input.provider !== "claude") store.saveNativeSession(entry.record);
+        if (!saved && !rerun && !continuedInNewSession && input.provider !== "claude") store.saveNativeSession(entry.record);
       }
       run.session = entry.session;
       run.signal.signal.throwIfAborted();
       if (input.model) await entry.session.setModel(input.model, input.reasoning);
       const throughTurnId = continuedInNewSession ? entry.record.throughTurnId
-        : store.nativeSession(thread.id, input.provider, entry.record.profile)?.throughTurnId ?? null;
+        : store.nativeSession(thread.id, input.provider, entry.record.profile, turn.branchAnchorId)?.throughTurnId ?? entry.record.throughTurnId;
       const seen = previous.findIndex(({ id }) => id === throughTurnId);
       const missing = previous.slice(seen + 1);
       const alreadyNative = inheritedTurns ?? store.nativeTurnIds(entry.record);
-      const delta = historyItems(missing.filter(({ id }) => !alreadyNative.has(id)));
+      const latest = previous.at(-1);
+      const fullReplyId = latest && (latest.provider !== input.provider || latest.model !== input.model) ? latest.id : undefined;
+      const delta = historyItems(missing.filter(({ id }) => !alreadyNative.has(id)), fullReplyId);
       if (delta.length && entry.session.injectHistory) {
         await entry.session.injectHistory(delta);
         entry.record = { ...entry.record, throughTurnId: missing.at(-1)!.id };
-        if (!continuedInNewSession) store.saveNativeSession(entry.record);
+        if (!rerun && !continuedInNewSession) store.saveNativeSession(entry.record);
       }
       if (continuedInNewSession) {
         if (before !== await snapshot(project.path)) {
@@ -583,15 +764,28 @@ export function createApi(options: {
         }
         if (before) {
           try {
-            turn.changes = await changesBetween(project.path, before, await snapshot(project.path));
+            const after = await snapshot(project.path);
+            turn.afterCheckpoint = await saveCheckpoint(project.path, checkpointRef(turn, "after"), after);
+            turn.changes = await changesBetween(project.path, before, after);
           } catch (error) {
+            if (rerun && !turn.afterCheckpoint) turn.status = "failed";
             turn.error = [turn.error, `Could not capture Git changes. ${errorMessage(error)}`].filter(Boolean).join(" ");
           }
         }
         turn.completedAt = Date.now();
         await run.steering?.catch(() => {});
         if (origin && turn.steers?.length) origin.wirePrompt = [origin.wirePrompt, ...turn.steers.map(({ prompt }) => prompt)].join("\n");
-        store.finish(turn, entry?.record, origin);
+        if (rerun && run.signal.signal.aborted && turn.status === "completed") {
+          turn.status = "interrupted";
+          turn.error = "Turn stopped.";
+        }
+        if (rerun && turn.status !== "completed") {
+          if (entry) await entry.session.close();
+          warm.delete(key);
+          const recovery = store.recovery(project.id)!;
+          await restoreCheckpoint(project.path, await snapshot(project.path), recovery);
+        }
+        store.finish(turn, entry?.record, origin, rerun ? project.id : undefined);
         if (entry && warm.get(key) === entry) {
           entry.record.throughTurnId = turn.id;
           const session = entry.session;
@@ -600,10 +794,11 @@ export function createApi(options: {
             void session.close();
           }, 15 * 60_000).unref();
         }
-        run.send({ type: "finished", turn });
+        run.send({ type: "finished", turn, view: { ...view(thread.id), backupRef } });
       } catch (error) {
         warm.delete(key);
         await entry?.session.close();
+        if (rerun) await recoverWorkspace(project);
         throw error;
       } finally {
         active.delete(turn.id);
@@ -628,6 +823,48 @@ export function createApi(options: {
         if (!commandOutput.subscribe(turnId, commandId, res)) throw new HttpError(404, "Command output is no longer available.");
         return;
       }
+      if (url.pathname === "/api/diff") {
+        const file = z.string().min(1).max(4096).refine((path) => !path.includes("\0")).optional()
+          .parse(url.searchParams.get("file") ?? undefined);
+        const { turnId, threadId, left, right, leafId, statsOnly } = z.object({
+          turnId: z.uuid().optional(), threadId: z.uuid().optional(), left: z.uuid().optional(), right: z.uuid().optional(),
+          leafId: z.uuid().optional(), statsOnly: z.literal("1").optional(),
+        }).parse(Object.fromEntries(url.searchParams));
+        if (((leafId || statsOnly) && !threadId) || (statsOnly && file)) {
+          throw new HttpError(400, "Branch and stats filters require a thread diff.");
+        }
+        const load = (id: string) => {
+          const turn = store.turn(id);
+          if (!turn) throw new HttpError(404, "Turn not found.");
+          return turn;
+        };
+        if (left && right && left !== right && !turnId && !threadId) {
+          const a = load(left), b = load(right);
+          if (a.threadId !== b.threadId || a.variantGroupId !== b.variantGroupId
+            || !a.baseCheckpoint || !b.baseCheckpoint || !a.afterCheckpoint || !b.afterCheckpoint) {
+            throw new HttpError(409, "Select two checkpointed variants from the same turn.");
+          }
+          const { project } = projectsThread(a.threadId);
+          const diff = (from: string, to: string) => changesBetween(project.path, from, to, file);
+          const [leftChanges, rightChanges, divergence] = await Promise.all([
+            diff(a.baseCheckpoint, a.afterCheckpoint), diff(a.baseCheckpoint, b.afterCheckpoint), diff(a.afterCheckpoint, b.afterCheckpoint),
+          ]);
+          const applied = store.turns(a.threadId).find(({ id }) => id === left || id === right)?.id;
+          return json(res, { left: leftChanges, right: rightChanges, divergence, applied: applied === left ? "left" : applied === right ? "right" : null });
+        }
+        if (left || right || !!turnId === !!threadId) throw new HttpError(400, "Select a turn, thread, or two variants.");
+        const turn = turnId ? load(turnId) : undefined;
+        const { project, thread } = projectsThread(turn?.threadId ?? threadId!);
+        if (leafId && load(leafId).threadId !== thread.id) throw new HttpError(404, "Turn not found in this thread.");
+        const base = turn ? turn.baseCheckpoint : thread.initialCheckpoint;
+        const after = turn ? turn.afterCheckpoint : latestCheckpoint(thread.id, leafId);
+        return json(res, base && after ? await changesBetween(project.path, base, after, file, !statsOnly) : []);
+      }
+      if (path[1] === "turns" && path.length === 4 && path[3] === "branch") {
+        const turn = store.turn(z.uuid().parse(path[2]));
+        if (!turn) throw new HttpError(404, "Turn not found.");
+        return json(res, view(turn.threadId, store.branchTip(turn.id)));
+      }
       if (url.pathname === "/api/permissions") return json(res, { permissionMode: store.permissionMode() });
       if (url.pathname === "/api/queue-mode") return json(res, { queueMode: store.queueMode() });
       if (path[1] === "images" && path.length === 3) {
@@ -651,8 +888,7 @@ export function createApi(options: {
       }
       if (path[1] === "threads" && path[2]) {
         const { thread } = projectsThread(path[2]);
-        return json(res, store.turns(thread.id).map((turn) => turn.status === "running" && !active.has(turn.id)
-          ? { ...turn, status: "interrupted", error: "The last local server stopped during this turn." } : turn));
+        return json(res, view(thread.id));
       }
       if (path[1] === "models") {
         const project = store.project(url.searchParams.get("project") ?? "");
@@ -718,18 +954,17 @@ export function createApi(options: {
           return json(res, moved);
         }
         if (path.length === 4 && path[3] === "delete") {
-          await deleteThread(z.uuid().parse(path[2]));
-          return json(res, {});
+          return json(res, await deleteThread(z.uuid().parse(path[2])));
         }
         if (path[2] && path[3] === "sync-native") {
           const { thread, project } = projectsThread(path[2]);
-          const { changed, turns } = await synchronize(thread, project);
-          return json(res, { changed, turns });
+          const { changed } = await synchronize(thread, project);
+          return json(res, { changed, turns: view(thread.id).turns });
         }
         if (path[2] && path[3] === "native-sessions") {
           const { thread, project } = projectsThread(path[2]);
           requireThreadNotDeleting(thread.id);
-          if ([...active.values()].some((run) => run.threadId === thread.id)) {
+          if (workspaceOperations.has(project.id) || [...active.values()].some((run) => run.projectId === project.id)) {
             throw new HttpError(409, "Finish the current turn before opening a native session.");
           }
           const links = [];
@@ -749,6 +984,12 @@ export function createApi(options: {
       }
       if (path[1] === "turns" && !path[2]) return serveTurn(newTurn.parse(data), res);
       if (path[1] === "turns" && path[2]) {
+        if (path.length === 4 && ["apply", "rollback", "delete-variant"].includes(path[3])) {
+          const turn = store.turn(z.uuid().parse(path[2]));
+          if (!turn) throw new HttpError(404, "Turn not found.");
+          const { project, thread } = projectsThread(turn.threadId);
+          return json(res, await changeBranch(turn, thread, project, path[3]));
+        }
         const run = active.get(path[2]);
         if (!run) throw new HttpError(404, "This turn has ended.");
         if (path[3] === "stop") {
@@ -799,6 +1040,7 @@ export function createApi(options: {
         await Promise.all([...logins.values()].map((job) => job.settled.promise));
         await Promise.allSettled([...syncing.values()].map(({ result }) => result));
         await Promise.allSettled(deleting.values());
+        await Promise.allSettled(workspaceOperations.values());
         for (const run of active.values()) stop(run);
         await Promise.all([...active.values()].map((run) => run.done.promise));
         await Promise.all([...warm.values()].map(({ session, timeout }) => {
