@@ -385,6 +385,7 @@ export class Store {
       const chain = this.turns(session.threadId);
       let parent = chain.at(-1)?.id ?? null;
       let changed = 0;
+      const updateAnswer = this.#db.prepare("UPDATE turns SET answer = ? WHERE id = ?");
       for (const native of transcript) {
         const promptHash = fingerprint(native.prompt);
         const answerHash = fingerprint(native.answer);
@@ -397,8 +398,15 @@ export class Store {
               throw new Error("Antigravity history changed before its last synced message. Baton kept the existing conversation.");
             }
           }
+          if (existing.answer === native.legacyJoinedAnswer) {
+            updateAnswer.run(native.answer, existing.id);
+            this.#db.prepare("UPDATE native_turn_origins SET answerHash = ? WHERE turnId = ?").run(answerHash, existing.id);
+            changed++;
+            continue;
+          }
           if (existing.external && existing.answerHash !== answerHash) {
-            if (!normalize(native.answer).startsWith(normalize(existing.answer))) {
+            const saved = normalize(existing.answer);
+            if (!normalize(native.answer).startsWith(saved) && !normalize(native.legacyJoinedAnswer ?? "").startsWith(saved)) {
               throw new Error("A synced native reply was rewritten. Baton kept the existing conversation.");
             }
             this.#db.prepare("UPDATE turns SET answer = ?, completedAt = COALESCE(?, completedAt) WHERE id = ?")
@@ -427,10 +435,14 @@ export class Store {
         const match = unlinked.findIndex((row) => {
           const promptMatches = row.promptHash ? row.promptHash === promptHash
             : fingerprint(row.prompt) === fingerprint(session.provider === "antigravity" ? legacyPrompt(native.prompt) : native.prompt);
-          return promptMatches && normalize(row.answer) === normalize(native.answer);
+          return promptMatches && (row.answer === native.legacyJoinedAnswer || normalize(row.answer) === normalize(native.answer));
         });
         if (match >= 0) {
           const [row] = unlinked.splice(match, 1);
+          if (row.answer === native.legacyJoinedAnswer) {
+            updateAnswer.run(native.answer, row.id);
+            changed++;
+          }
           this.#saveOrigin(row.id, session.nativeSessionId, native.key, promptHash, answerHash, 0);
           continue;
         }

@@ -36,6 +36,7 @@ const historyPage = z.object({
   nextCursor: z.string().nullish(),
 });
 const userText = z.array(z.object({ type: z.string(), text: z.string().optional() }));
+const agentMessageSeparator = "\n\n";
 function missingThread(error: unknown): boolean {
   return error instanceof RpcError && error.code === -32600 &&
     /no rollout found for thread id|thread not (?:found|loaded)/i.test(error.message);
@@ -242,10 +243,12 @@ export class CodexDriver implements HarnessDriver {
           if (native.status !== "completed") continue;
           const prompt = native.items.filter(({ type }) => type === "userMessage").flatMap(({ content }) =>
             userText.parse(content).filter(({ type }) => type === "text").map(({ text }) => text ?? "")).join("\n");
-          const answer = native.items.filter(({ type }) => type === "agentMessage")
-            .map(({ text }) => z.string().parse(text)).join("");
+          const messages = native.items.filter(({ type }) => type === "agentMessage")
+            .map(({ text }) => z.string().parse(text)).filter(Boolean);
+          const answer = messages.join(agentMessageSeparator);
           if (prompt.trim() && answer.trim()) turns.push({
             key: native.id, prompt, answer,
+            ...(messages.length > 1 && { legacyJoinedAnswer: messages.join("") }),
             createdAt: native.startedAt == null ? undefined : native.startedAt * 1_000,
             completedAt: native.completedAt == null ? undefined : native.completedAt * 1_000,
           });
@@ -282,6 +285,7 @@ class HarnessSessionCodex extends Session {
   #reasoning?: string;
   #turnId?: string;
   #start?: Promise<unknown>;
+  #agentMessageId?: string;
   #summaryParts = new Set<string>();
   #summaryItems = new Set<string>();
 
@@ -312,6 +316,7 @@ class HarnessSessionCodex extends Session {
 
   protected async begin(input: TurnInput): Promise<void> {
     this.#turnId = undefined;
+    this.#agentMessageId = undefined;
     this.#summaryParts.clear();
     this.#summaryItems.clear();
     const text = formatTurnPrompt(input);
@@ -382,8 +387,11 @@ class HarnessSessionCodex extends Session {
     if (params.turnId !== this.#turnId || !this.#turnId) return;
 
     if (typeof params.delta === "string") {
-      if (method === "item/agentMessage/delta") {
-        this.emit({ kind: "assistant_text", text: params.delta });
+      if (method === "item/agentMessage/delta" && params.delta) {
+        const itemId = typeof params.itemId === "string" ? params.itemId : undefined;
+        const separate = this.#agentMessageId !== undefined && itemId !== undefined && this.#agentMessageId !== itemId;
+        this.#agentMessageId = itemId ?? this.#agentMessageId;
+        this.emit({ kind: "assistant_text", text: separate ? agentMessageSeparator + params.delta : params.delta });
       } else if (method === "item/reasoning/summaryTextDelta" && typeof params.itemId === "string") {
         this.#summary(params.delta, params.itemId, params.summaryIndex);
       } else if (method === "item/commandExecution/outputDelta" && typeof params.itemId === "string") {

@@ -25,7 +25,7 @@ async function* messages<T>(response: Response): AsyncGenerator<T> {
   }
 }
 
-test("streams Codex thinking and command output separately and steers the active native turn", { timeout: 10_000 }, async (t) => {
+test("streams Codex message boundaries, thinking and command output and steers the active native turn", { timeout: 10_000 }, async (t) => {
   const directory = await mkdtemp(join(tmpdir(), "baton-live-turn-"));
   const codex = new CodexDriver([process.execPath, "-e", `
     const assert = require("node:assert/strict");
@@ -41,6 +41,9 @@ test("streams Codex thinking and command output separately and steers the active
       if (method === "turn/start") {
         send({ id, result: { turn: { id: "turn" } } });
         notify("turn/started", { turn: { id: "turn" } });
+        notify("item/agentMessage/delta", { itemId: "first-progress", delta: "I will " });
+        notify("item/agentMessage/delta", { itemId: "first-progress", delta: "investigate." });
+        notify("item/agentMessage/delta", { itemId: "empty", delta: "" });
         notify("item/started", { item: command });
         notify("item/commandExecution/outputDelta", { itemId: "command", delta: "live output" });
         notify("item/reasoning/textDelta", { itemId: "thought", delta: "raw reasoning" });
@@ -60,7 +63,8 @@ test("streams Codex thinking and command output separately and steers the active
       notify("item/commandExecution/outputDelta", { itemId: "command", delta: "x".repeat(17000) + "final output" });
       notify("item/completed", { item: { ...command, aggregatedOutput: "native output payload", exitCode: 0 } });
       notify("item/reasoning/summaryTextDelta", { itemId: "thought", summaryIndex: 1, delta: "Second thought." });
-      notify("item/agentMessage/delta", { delta: "Done." });
+      notify("item/agentMessage/delta", { itemId: "second-progress", delta: "Found it." });
+      notify("item/agentMessage/delta", { itemId: "answer", delta: "Done.\\n\\n- Verified" });
       notify("turn/completed", { turn: { id: "turn", status: "completed" } });
     });
   `]);
@@ -83,9 +87,11 @@ test("streams Codex thinking and command output separately and steers the active
       threadId: thread.id, provider: "codex", modelLabel: "Test", prompt: "Do the work",
     }));
     let turnId = "";
+    let streamedAnswer = "";
     for (let next = await events.next(); !next.done; next = await events.next()) {
       const event = next.value;
       if (event.type === "turn") turnId = event.turn.id;
+      if (event.type === "text") streamedAnswer += event.text;
       if (event.type === "reasoning") {
         assert.equal(event.text, "First thought.");
         break;
@@ -105,9 +111,12 @@ test("streams Codex thinking and command output separately and steers the active
     const tailEvents: StreamMessage[] = [];
     for await (const event of events) {
       tailEvents.push(event);
+      if (event.type === "text") streamedAnswer += event.text;
       if (event.type === "finished") finished = event.turn;
     }
     assert.ok(finished);
+    assert.equal(streamedAnswer, "I will investigate.\n\nFound it.\n\nDone.\n\n- Verified");
+    assert.equal(finished.answer, streamedAnswer);
     assert.equal(finished.reasoning, "First thought.\n\nSecond thought.");
     assert.deepEqual(finished.steers?.map(({ prompt }) => prompt), ["Use the smaller solution"]);
     assert.equal(tailEvents.filter(({ type }) => type === "steer").length, 1);

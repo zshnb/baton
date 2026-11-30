@@ -6,10 +6,59 @@ import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
-import { AntigravityDriver, formatTurnPrompt, NativeSessionActiveWriterError, NativeSessionUnavailableError, type HarnessDriver, type HarnessSession, type HistoryItem, type NativeTranscriptTurn } from "@baton/harness";
+import { AntigravityDriver, CodexDriver, formatTurnPrompt, NativeSessionActiveWriterError, NativeSessionUnavailableError, type HarnessDriver, type HarnessSession, type HistoryItem, type NativeTranscriptTurn } from "@baton/harness";
 import type { NativeSessionRecord, NativeSyncResult, Opened, Provider, StreamMessage, Thread, Turn } from "../src/types.ts";
 import { createApi } from "../server/api.ts";
 import { Store } from "../server/store.ts";
+
+test("Codex sync restores message boundaries in older replies and imports new replies with paragraphs", async (t) => {
+  const directory = await mkdtemp(join(tmpdir(), "baton-codex-sync-"));
+  const store = new Store(directory);
+  t.after(async () => { store.close(); await rm(directory, { recursive: true, force: true }); });
+  const { project, thread } = store.openProject({ name: "Fixture", path: directory, branch: "main" });
+  const session: NativeSessionRecord = {
+    threadId: thread.id, provider: "codex", profile: "fixture", nativeSessionId: "native", throughTurnId: null,
+  };
+  const parts = ["I will investigate.", "Found it.", "Fixed.\n\n- Verified"];
+  const oldAnswer = parts.join("");
+  const answer = parts.join("\n\n");
+  const keys = ["linked", "unlinked", "imported", "new"];
+  const existingIds: string[] = [];
+  for (const key of keys.slice(0, 2)) {
+    const turn: Turn = {
+      id: randomUUID(), parentId: existingIds.at(-1) ?? null, threadId: thread.id,
+      provider: "codex", model: "", modelLabel: "Fixture", prompt: key, answer: oldAnswer, status: "completed",
+      activities: [], changes: [], error: null, createdAt: Date.now(), completedAt: Date.now(),
+    };
+    assert.equal(store.start(turn, project.id), true);
+    store.finish(turn, session, { wirePrompt: key, nativeKey: key === "linked" ? key : undefined });
+    existingIds.push(turn.id);
+  }
+  assert.equal(store.mergeNativeHistory(session, [{ key: "imported", prompt: "imported", answer: oldAnswer }]), 1);
+  const imported = store.turns(thread.id).at(-1)!;
+  const data = keys.map((key) => ({
+    id: key, status: "completed", items: [
+      { type: "userMessage", content: [{ type: "text", text: key }] },
+      ...parts.map((text, index) => ({ type: "agentMessage", phase: index === 2 ? "final_answer" : "commentary", text })),
+    ],
+  }));
+  const driver = new CodexDriver([process.execPath, "-e", `
+    require("node:readline").createInterface({ input: process.stdin }).on("line", (line) => {
+      const { id, method } = JSON.parse(line);
+      if (method === "initialized") return;
+      const result = method === "thread/turns/list" ? { data: ${JSON.stringify(data)} } : {};
+      console.log(JSON.stringify({ id, result }));
+    });
+  `]);
+  const history = await driver.readNativeHistory(directory, session.nativeSessionId);
+  assert.deepEqual(history.map((turn) => turn.answer), keys.map(() => answer));
+  assert.equal(store.mergeNativeHistory(session, history), keys.length);
+  const turns = store.turns(thread.id);
+  assert.deepEqual(turns.map((turn) => turn.answer), keys.map(() => answer));
+  assert.deepEqual(turns.slice(0, 3).map((turn) => turn.id), [...existingIds, imported.id]);
+  assert.equal(store.nativeSession(thread.id, "codex", session.profile)?.throughTurnId, existingIds[1]);
+  assert.equal(store.mergeNativeHistory(session, history), 0);
+});
 
 test("Antigravity history sync keeps interrupted retries and genuine native messages distinct", async (t) => {
   const directory = await mkdtemp(join(tmpdir(), "baton-retry-sync-"));
