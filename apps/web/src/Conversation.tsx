@@ -108,11 +108,10 @@ const markdownComponents: Components = {
 
 export type PendingTurn = Turn & { imagePreviews: { name: string; src: string }[] };
 
-export function Conversation({ turns, pending, selectedDiff, preview, interactions, respond, showDiff, opening, retryCodex }: {
+export function Conversation({ turns, pending, selectedDiff, interactions, respond, showDiff, opening, retryCodex }: {
   turns: Turn[];
   pending?: PendingTurn;
   selectedDiff: string | null;
-  preview: boolean;
   interactions: { turnId: string; requests: Interaction[]; activity?: string } | null;
   respond: (turnId: string, requestId: string, payload: ResponsePayload) => Promise<void>;
   showDiff: (turnId: string) => void;
@@ -131,8 +130,8 @@ export function Conversation({ turns, pending, selectedDiff, preview, interactio
     if (pending) stick.current = true;
   }, [pending]);
   useEffect(() => {
-    if (!preview && scroll.current && stick.current) scroll.current.scrollTop = scroll.current.scrollHeight;
-  }, [turns, pending, interactions, preview]);
+    if (scroll.current && stick.current) scroll.current.scrollTop = scroll.current.scrollHeight;
+  }, [turns, pending, interactions]);
 
   return (
     <div className="conversation" ref={scroll} onScroll={() => {

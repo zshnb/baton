@@ -37,7 +37,7 @@ function ImagePreview({ file, disabled, remove }: { file: File; disabled: boolea
   </li>;
 }
 
-export function Composer({ draft, setDraft, images, addImages, removeImage, selection, setSelection, routedProvider, projectPicker, catalog, loadingModels, sending, locked, stopTurn, submit, preview, permissionMode }: {
+export function Composer({ draft, setDraft, images, addImages, removeImage, selection, setSelection, routedProvider, projectPicker, catalog, loadingModels, sending, locked, stopTurn, submit, permissionMode }: {
   draft: string;
   setDraft: (value: string) => void;
   images: File[];
@@ -53,7 +53,6 @@ export function Composer({ draft, setDraft, images, addImages, removeImage, sele
   locked: boolean;
   stopTurn?: () => void;
   submit: () => void;
-  preview: boolean;
   permissionMode: PermissionMode | null;
 }) {
   const [open, setOpen] = useState(false);
@@ -78,7 +77,7 @@ export function Composer({ draft, setDraft, images, addImages, removeImage, sele
     <div className="composer-area">
       <form className={`composer${dropping ? " composer-dropping" : ""}`} onSubmit={(event) => {
         event.preventDefault();
-        if (!preview) editor.current?.focus();
+        editor.current?.focus();
         submit();
       }}
         onPaste={(event) => {
@@ -179,13 +178,13 @@ export function Composer({ draft, setDraft, images, addImages, removeImage, sele
             {stopTurn ? (
               <Tooltip text="Stop turn"><button className="send-button" type="button" aria-label="Stop turn" onClick={stopTurn}><Square size={12} fill="currentColor" /></button></Tooltip>
             ) : (
-              <Tooltip text={preview ? "Open a project to send" : "Send message"}><button className="send-button" type="submit"
-                aria-label="Send message" disabled={(!draft.trim() && !images.length) || sending || locked || (!preview && !permissionMode)}>{sending || locked ? <LoaderCircle size={19} className="spin" /> : <ArrowUp size={20} />}</button></Tooltip>
+              <Tooltip text={"Send message"}><button className="send-button" type="submit"
+                aria-label="Send message" disabled={(!draft.trim() && !images.length) || sending || locked || !permissionMode}>{sending || locked ? <LoaderCircle size={19} className="spin" /> : <ArrowUp size={20} />}</button></Tooltip>
             )}
           </div>
         </div>
       </form>
-      <div className="composer-note">{preview ? "Example thread · Open a local project to send messages" : "Shift + Enter for a new line"}</div>
+      <div className="composer-note">Shift + Enter for a new line</div>
     </div>
   );
 }

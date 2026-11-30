@@ -165,7 +165,6 @@ kbd { color: var(--quiet); font: 11.5px var(--mono); white-space: nowrap; }
 .project-heading { color: var(--muted); font-size: 12px; }
 .project-heading strong { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-weight: 600; }
 .project-heading:not(:only-child), .thread-button:not(:only-child) { padding-inline-end: 33px; }
-.preview-label { margin-inline-start: auto; color: var(--quiet); font-size: 10px; }
 .thread-list { margin-block: 2px 0; padding-inline-start: 12px; }
 .thread-button { font-size: 13.5px; }
 .thread-button span { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
