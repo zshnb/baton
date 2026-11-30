@@ -15,7 +15,7 @@ import { NativeSessions } from "./NativeSessions.tsx";
 import { Settings } from "./Settings.tsx";
 import { encodeImage, fileImageType, maxImageBytes, maxImages } from "./images.ts";
 import { shellWord } from "./shell.ts";
-import type { Catalog, Change, Interaction, NativeSyncResult, Opened, Project, Provider, QueueMode, Thread, ThreadView, Turn, TurnVariantSummary, Workspace } from "./types.ts";
+import type { Catalog, Change, ConversationWidth, Interaction, NativeSyncResult, Opened, Project, Provider, QueueMode, Thread, ThreadView, Turn, TurnVariantSummary, Workspace } from "./types.ts";
 import { providerIds, providerName, updateCommand } from "./types.ts";
 
 const empty: Workspace = { projects: [], threads: [] };
@@ -194,6 +194,7 @@ export function App() {
   const [model, setModel] = useState<ModelSelection>({ provider: "codex", model: "" });
   const [permissionMode, setPermissionMode] = useState<PermissionMode | null>(null);
   const [queueMode, setQueueMode] = useState<QueueMode | null>(null);
+  const [conversationWidth, setConversationWidth] = useState<ConversationWidth>();
   const [catalog, setCatalog] = useState<{ id: string; value: Catalog }>();
   const [modelRevision, setModelRevision] = useState(0);
   const [collapsed, setCollapsed] = useState(() => window.innerWidth < 720);
@@ -287,6 +288,9 @@ export function App() {
     let cancelled = false;
     void api<{ queueMode: QueueMode }>("/queue-mode").then(({ queueMode }) => {
       if (!cancelled) setQueueMode((previous) => previous ?? queueMode);
+    }).catch(() => {});
+    void api<{ conversationWidth: ConversationWidth }>("/conversation-width").then(({ conversationWidth }) => {
+      if (!cancelled) setConversationWidth((previous) => previous ?? conversationWidth);
     }).catch(() => {});
     return () => { cancelled = true; };
   }, []);
@@ -781,7 +785,8 @@ export function App() {
     }
   }
 
-  return <div className={`app ${collapsed ? "sidebar-collapsed" : ""} ${drawer ? "with-diff" : ""} ${overlay ? "mac-overlay" : ""}`}>
+  return <div data-conversation-width={conversationWidth}
+    className={`app ${collapsed ? "sidebar-collapsed" : ""} ${drawer ? "with-diff" : ""} ${overlay ? "mac-overlay" : ""}`}>
     {!collapsed && <button type="button" tabIndex={-1} className="sidebar-scrim" aria-label="Close sidebar" onClick={toggleSidebar} />}
     <Sidebar workspace={workspace} current={current} collapsed={collapsed} overlay={overlay} runs={runs} pick={pick}
       deleting={deleting} deleteThread={(thread) => void deleteThread(thread)}
@@ -896,6 +901,7 @@ export function App() {
     {nativeThread && <NativeSessions threadId={nativeThread} close={() => setNativeThread(null)} />}
     {settingsOpen && <Settings close={() => { setSettingsOpen(false); refreshModels(); }} onChanged={refreshModels} modifier={modifier}
       permissionMode={permissionMode} onPermissionChanged={(mode) => { permissionRequest.current++; setPermissionMode(mode); }}
-      queueMode={queueMode} onQueueModeChanged={setQueueMode} />}
+      queueMode={queueMode} onQueueModeChanged={setQueueMode}
+      conversationWidth={conversationWidth ?? "standard"} onConversationWidthChanged={setConversationWidth} />}
   </div>;
 }

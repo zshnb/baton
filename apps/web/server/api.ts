@@ -6,7 +6,7 @@ import { z } from "zod";
 import { formatTurnPrompt, NativeSessionActiveWriterError, NativeSessionUnavailableError, type HarnessDriver, type HarnessSession, type HistoryItem, type PermissionMode } from "@baton/harness";
 import { imageTypes, maxImageBytes, maxImages, type ImageType } from "../src/images.ts";
 import type { Catalog, Interaction, LoginState, NativeSessionRecord, NativeSyncResult, Project, Provider, ProviderStatus, StreamMessage, Thread, ThreadView, Turn } from "../src/types.ts";
-import { queueModes, updateCommand } from "../src/types.ts";
+import { conversationWidths, queueModes, updateCommand } from "../src/types.ts";
 import { CommandOutputHub } from "./command-output.ts";
 import { changesBetween, checkpointTree, deleteCheckpoints, deleteThreadCheckpoints, locateProject, restoreCheckpoint, saveCheckpoint, saveSafetyCheckpoint, scratchProject, snapshot } from "./git.ts";
 import { configuredDriver, defaultProviderSettings, nativeLink, providerConfig, providerId, providerProfile } from "./providers.ts";
@@ -867,6 +867,7 @@ export function createApi(options: {
       }
       if (url.pathname === "/api/permissions") return json(res, { permissionMode: store.permissionMode() });
       if (url.pathname === "/api/queue-mode") return json(res, { queueMode: store.queueMode() });
+      if (url.pathname === "/api/conversation-width") return json(res, { conversationWidth: store.conversationWidth() });
       if (path[1] === "images" && path.length === 3) {
         const image = store.image(z.uuid().parse(path[2]));
         if (!image) throw new HttpError(404, "Image not found.");
@@ -909,6 +910,11 @@ export function createApi(options: {
       if (url.pathname === "/api/queue-mode") {
         const config = z.object({ queueMode: z.enum(queueModes) }).parse(data);
         store.saveQueueMode(config.queueMode);
+        return json(res, config);
+      }
+      if (url.pathname === "/api/conversation-width") {
+        const config = z.object({ conversationWidth: z.enum(conversationWidths) }).parse(data);
+        store.saveConversationWidth(config.conversationWidth);
         return json(res, config);
       }
       if (options.desktop && url.pathname === "/api/appearance") {

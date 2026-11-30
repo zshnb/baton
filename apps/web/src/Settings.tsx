@@ -8,7 +8,7 @@ import { Collapsible, Dialog, DialogClose } from "./components/ui/Overlays.tsx";
 import { useNotify } from "./components/ui/Feedback.tsx";
 import { PathInput } from "./components/ui/PathInput.tsx";
 import { currentTheme, setTheme, themes, type Theme } from "./theme.ts";
-import type { LoginState, Provider, ProviderSettings, ProviderStatus, ProvidersResponse, QueueMode } from "./types.ts";
+import type { ConversationWidth, LoginState, Provider, ProviderSettings, ProviderStatus, ProvidersResponse, QueueMode } from "./types.ts";
 import { providerIds as providers, providerName } from "./types.ts";
 
 const permissionOptions = [
@@ -19,6 +19,11 @@ const queueOptions = [
   { value: "queue", label: "Queue", detail: "Send follow-ups in order after the current turn succeeds." },
   { value: "steer", label: "Prefer Steer", detail: "Steer the running Codex turn when possible. Queue other follow-ups." },
   { value: "off", label: "Off", detail: "Keep new follow-ups in the composer while a turn is running." },
+] as const;
+const widthOptions = [
+  { value: "standard", label: "Standard" },
+  { value: "wide", label: "Wide" },
+  { value: "full", label: "Full width" },
 ] as const;
 const authNames: Record<string, string> = { chatgpt: "ChatGPT account", "claude.ai": "Claude account", apiKey: "API key", amazonBedrock: "Amazon Bedrock", gcp: "Google Cloud", local: "Local Antigravity account" };
 const accountTypes = [
@@ -59,7 +64,8 @@ function Shortcuts({ modifier }: { modifier: string }) {
   </section>)}</>;
 }
 
-export function Settings({ close, onChanged, modifier, permissionMode, onPermissionChanged, queueMode, onQueueModeChanged }: {
+export function Settings({ close, onChanged, modifier, permissionMode, onPermissionChanged, queueMode, onQueueModeChanged,
+  conversationWidth, onConversationWidthChanged }: {
   close: () => void;
   onChanged: () => void;
   modifier: string;
@@ -75,10 +81,12 @@ export function Settings({ close, onChanged, modifier, permissionMode, onPermiss
   const [data, setData] = useState<ProvidersResponse>();
   const [loadError, setLoadError] = useState("");
   const [drafts, setDrafts] = useState<Partial<Record<Provider, Paths>>>({});
+  conversationWidth: ConversationWidth;
+  onConversationWidthChanged: (width: ConversationWidth) => void;
   const [statuses, setStatuses] = useState<Partial<Record<Provider, ProviderStatus>>>({});
   const [checking, setChecking] = useState<Partial<Record<Provider, boolean>>>({});
   const [probeErrors, setProbeErrors] = useState<Partial<Record<Provider, string>>>({});
-  const [pending, setPending] = useState<"instant" | "paths" | "login" | "permission" | "queue">();
+  const [pending, setPending] = useState<"instant" | "paths" | "login" | "permission" | "queue" | "width">();
   const [appearance, setAppearance] = useState(currentTheme);
   const [appearancePending, setAppearancePending] = useState(false);
   const [systemDark, setSystemDark] = useState(() => matchMedia("(prefers-color-scheme: dark)").matches);
@@ -165,6 +173,18 @@ export function Settings({ close, onChanged, modifier, permissionMode, onPermiss
   const agyWaiting = data?.antigravity.login.status === "waiting";
   const claudeWaiting = data?.claude.login.status === "waiting";
   useEffect(() => {
+  async function changeConversationWidth(width: ConversationWidth) {
+    if (operation.current || width === conversationWidth) return;
+    operation.current = true;
+    setPending("width");
+    try {
+      const saved = await api<{ conversationWidth: ConversationWidth }>("/conversation-width", { conversationWidth: width });
+      onConversationWidthChanged(saved.conversationWidth);
+    } catch (failure) {
+      notify({ title: "Could not change conversation width", description: errorText(failure), type: "error" });
+    } finally { operation.current = false; setPending(undefined); }
+  }
+
     if (!codexWaiting && !agyWaiting && !claudeWaiting) return;
     let stopped = false;
     const timers = new Set<ReturnType<typeof setTimeout>>();
@@ -284,6 +304,14 @@ export function Settings({ close, onChanged, modifier, permissionMode, onPermiss
                 {appearance === theme && <Check size={13} className="theme-check" aria-hidden="true" />}
               </button>)}
             </div>
+          <section className="settings-card">
+            <div className="settings-card-head">
+              <h3 id="conversation-width-heading">Conversation width</h3>
+              <Select label="Conversation width" labelledBy="conversation-width-heading" value={conversationWidth}
+                options={widthOptions} disabled={!!pending} onChange={(width) => void changeConversationWidth(width)} />
+            </div>
+            <p className="settings-help">Adjusts the width of messages in the conversation.</p>
+          </section>
           </section>
           <section className="settings-card">
             <div className="settings-card-head">

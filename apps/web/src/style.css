@@ -111,7 +111,8 @@ kbd { color: var(--quiet); font: 11.5px var(--mono); white-space: nowrap; }
   --diff-width: 440px;
   --title-height: 52px;
   --title-inset: 78px;
-  --reading-width: min(100% - 48px, 768px);
+  --content-gutters: 48px;
+  --reading-width: min(100% - var(--content-gutters), 768px);
   height: 100vh;
   height: 100dvh;
   position: relative;
@@ -211,7 +212,12 @@ kbd { color: var(--quiet); font: 11.5px var(--mono); white-space: nowrap; }
 }
 
 .conversation { position: relative; grid-row: 2; overflow: hidden auto; overscroll-behavior: contain; min-width: 0; }
-.timeline { width: var(--reading-width); margin: 0 auto; padding: 30px 0 12px; }
+.timeline {
+  width: min(100% - var(--content-gutters), var(--conversation-max-width, 768px));
+  margin: 0 auto; padding: 30px 0 12px;
+}
+.app[data-conversation-width="wide"] .timeline { --conversation-max-width: 1040px; }
+.app[data-conversation-width="full"] .timeline { --conversation-max-width: 100%; }
 .turn + .turn { margin-top: 36px; }
 .message-user { display: flex; flex-direction: column; align-items: flex-end; margin-bottom: 12px; }
 .message-images { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 8px; max-width: min(78%, 520px); }
@@ -482,7 +488,7 @@ kbd { color: var(--quiet); font: 11.5px var(--mono); white-space: nowrap; }
   .diff-panel { position: fixed; inset: 0 0 0 auto; width: min(390px, 100% - 30px); box-shadow: var(--float-shadow); }
 }
 @media (width < 720px) {
-  .app, .app.with-diff { grid-template-columns: 0px minmax(0, 1fr) 0px; --reading-width: min(100% - 24px, 768px); }
+  .app, .app.with-diff { grid-template-columns: 0px minmax(0, 1fr) 0px; --content-gutters: 24px; }
   .sidebar { position: fixed; inset: 0 auto 0 0; width: min(var(--sidebar-size), 100% - 30px); z-index: 5; box-shadow: var(--float-shadow); transition: transform var(--ease); }
   .sidebar-collapsed .sidebar { transform: translateX(-100%); transition: transform var(--ease), visibility var(--ease); }
   .sidebar-scrim { display: block; position: fixed; inset: 0; z-index: 4; background: var(--backdrop); border: 0; }

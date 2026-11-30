@@ -111,6 +111,9 @@ test("streams edits and resumes provider sessions after restarting Baton without
     const queueMode = await request("/api/queue-mode", { queueMode: "steer" });
     assert.equal(queueMode.status, 200);
     assert.deepEqual(await queueMode.json(), { queueMode: "steer" });
+    assert.deepEqual(await (await fetch(url + "/api/conversation-width")).json(), { conversationWidth: "standard" });
+    assert.equal((await request("/api/conversation-width", { conversationWidth: "invalid" })).status, 400);
+    assert.deepEqual(await (await request("/api/conversation-width", { conversationWidth: "wide" })).json(), { conversationWidth: "wide" });
     const opened = await request("/api/projects", { folder: repo });
     assert.equal(opened.status, 200);
     const { project, thread } = await opened.json() as Opened;
@@ -182,6 +185,7 @@ test("streams edits and resumes provider sessions after restarting Baton without
     await service.close();
     service = createApi(options);
     assert.deepEqual(await (await fetch(url + "/api/queue-mode")).json(), { queueMode: "steer" });
+    assert.deepEqual(await (await fetch(url + "/api/conversation-width")).json(), { conversationWidth: "wide" });
     const third = await run("antigravity");
     const fourth = await run("codex");
     assert.equal(first.status, "completed");

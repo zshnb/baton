@@ -3,7 +3,7 @@ import { chmodSync, mkdirSync } from "node:fs";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import type { NativeTranscriptTurn, PermissionMode } from "@baton/harness";
-import type { Activity, Change, ImageAttachment, NativeSessionRecord, Opened, Project, Provider, ProviderSettings, QueueMode, SteeredMessage, Thread, ThreadView, Turn, Workspace } from "../src/types.ts";
+import type { Activity, Change, ConversationWidth, ImageAttachment, NativeSessionRecord, Opened, Project, Provider, ProviderSettings, QueueMode, SteeredMessage, Thread, ThreadView, Turn, Workspace } from "../src/types.ts";
 
 export type StoredImage = ImageAttachment & { data: Uint8Array };
 type TurnRow = Omit<Turn, "activities" | "changes" | "external" | "images" | "steers" | "variants" | "canRerun"> & {
@@ -78,6 +78,9 @@ export class Store {
       CREATE TABLE IF NOT EXISTS queue_preferences (
         id INTEGER PRIMARY KEY CHECK (id = 1), mode TEXT NOT NULL CHECK (mode IN ('queue', 'steer', 'off'))
       );
+      CREATE TABLE IF NOT EXISTS layout_preferences (
+        id INTEGER PRIMARY KEY CHECK (id = 1), width TEXT NOT NULL CHECK (width IN ('standard', 'wide', 'full'))
+      );
       CREATE TABLE IF NOT EXISTS harness_sessions (
         threadId TEXT NOT NULL REFERENCES threads(id), provider TEXT NOT NULL, profile TEXT NOT NULL,
         nativeSessionId TEXT NOT NULL, throughTurnId TEXT REFERENCES turns(id), forkedThroughNativeTurnId TEXT,
@@ -121,6 +124,15 @@ export class Store {
 
   saveQueueMode(mode: QueueMode): void {
     this.#db.prepare("INSERT OR REPLACE INTO queue_preferences VALUES (1, ?)").run(mode);
+  }
+
+  conversationWidth(): ConversationWidth {
+    const width = this.#db.prepare("SELECT width FROM layout_preferences WHERE id = 1").get()?.width;
+    return width === "wide" || width === "full" ? width : "standard";
+  }
+
+  saveConversationWidth(width: ConversationWidth): void {
+    this.#db.prepare("INSERT OR REPLACE INTO layout_preferences VALUES (1, ?)").run(width);
   }
 
   providerSettings(provider: Provider): Partial<ProviderSettings> {
