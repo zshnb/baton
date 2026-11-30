@@ -165,12 +165,12 @@ function Sidebar({ workspace, current, collapsed, overlay, toggle, pick, open, n
                 {thread.id in runs && <LoaderCircle className="spin" size={14} />}
                 <span>{thread.title}</span>
               </button></Tooltip>
-              <IconButton className="thread-delete"
+              {!(thread.id in runs) && <IconButton className="thread-delete"
                 label={`Permanently delete “${thread.title}”`}
                 tooltip="Delete this thread and linked Codex or Antigravity conversations"
-                disabled={deleting !== null || thread.id in runs} onClick={() => deleteThread(thread)}>
+                disabled={deleting !== null} onClick={() => deleteThread(thread)}>
                 <Trash2 size={15} aria-hidden="true" />
-              </IconButton>
+              </IconButton>}
             </div>)}
           </div>}
         </div>;
