@@ -13,6 +13,14 @@ PATH="$HOME/.cargo/bin:$PATH" npm run desktop:build
 
 在 `src-tauri/target/release/bundle/macos/` 打开 `Baton.app`。点击 **Open project** 后，可通过 macOS 文件夹选择器选择 Git 仓库。若显式指定 Rust 目标，目录路径会包含对应的目标三元组。该构建使用本机测试用的临时签名，分发版需配置 Developer ID 签名和公证。
 
+## 发布 macOS 版本
+
+把要发布的提交推送到 GitHub，然后在 **Releases** 发布版本，例如使用标签 `v0.1.0`。预发布可使用 `v0.2.0-beta.1` 这样的标签。
+
+GitHub Actions 会运行类型检查和测试，按标签版本构建 Apple Silicon 和 Intel 的 DMG。中英文更新日志从上一个可达的版本标签之后的提交生成，首版使用完整提交历史。构建完成后，两个 DMG 和 `CHANGELOG.md` 会附到 Release，更新日志也会加到正文，并保留已有的手写说明。
+
+DMG 使用临时签名，未经过 Apple 公证。macOS 可能要求在「系统设置 → 隐私与安全性」中手动允许打开。
+
 在侧栏底部的 **Settings → Providers** 启用 Codex 或 Antigravity，配置 CLI 的绝对路径及配置目录，或者检查当前连接。支持 ChatGPT、个人 Google 账号和 Gemini Enterprise 的浏览器登录。Baton 保存 provider 设置，各 CLI 管理自己的认证凭据。
 
 每条 Baton 对话会保存两个 provider 各自的原生会话 ID。重启后，Baton 会恢复原生会话，并补入该 provider 错过的 Baton 轮次。对话右上方的 **Native sessions → Open in Codex** 可以打开同一条原生会话，也可以复制 `codex resume` 或 `agy --conversation` 命令。在另一个客户端完成后再回到 Baton，避免同时向同一个原生会话发消息。完整的跨模型对话和 Diff 记录保留在 Baton。

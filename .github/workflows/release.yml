@@ -1,0 +1,128 @@
+name: Release
+
+on:
+  release:
+    types: [published]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.event.release.id }}
+  cancel-in-progress: false
+
+env:
+  RELEASE_TAG: ${{ github.event.release.tag_name }}
+
+jobs:
+  macos:
+    name: macOS (${{ matrix.arch }})
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: arm64
+            runner: macos-15
+            target: aarch64-apple-darwin
+          - arch: x64
+            runner: macos-15-intel
+            target: x86_64-apple-darwin
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version: "24"
+      - name: Install and test
+        run: |
+          npm ci
+          npm run check
+          npm test
+      - name: Build DMG
+        env:
+          TARGET: ${{ matrix.target }}
+          ARCH: ${{ matrix.arch }}
+          RUSTUP_TOOLCHAIN: stable
+        run: |
+          version=${RELEASE_TAG#v}
+          if [[ ! "$version" =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?$ ]]; then
+            echo "::error::Use a version tag such as v0.1.0 or v0.2.0-beta.1."
+            exit 1
+          fi
+          config=$(node -p 'JSON.stringify({version: process.argv[1]})' "$version")
+          ./node_modules/.bin/tauri build --bundles dmg --target "$TARGET" --ci --config "$config" -- --locked
+          set -- "src-tauri/target/$TARGET/release/bundle/dmg/"*.dmg
+          if [[ "$#" != 1 || ! -f "$1" ]]; then
+            echo "::error::Expected exactly one DMG from Tauri."
+            exit 1
+          fi
+          mkdir -p release
+          cp "$1" "release/Baton-${version}-macos-${ARCH}.dmg"
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        with:
+          name: release-macos-${{ matrix.arch }}
+          path: release/*.dmg
+          if-no-files-found: error
+          compression-level: 0
+
+  changelog:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+        with:
+          python-version: "3.11"
+      - name: Generate Chinese and English release notes
+        run: |
+          python -m pip install ctranslate2==4.9.1 sentencepiece==0.2.3
+          for pair in en_zh zh_en; do
+            curl -fsSL --retry 3 --max-time 120 "https://argos-net.com/v1/translate-${pair}-1_9.argosmodel" -o "$RUNNER_TEMP/$pair.argosmodel"
+          done
+          python scripts/release-notes.py "$RELEASE_TAG" "$RUNNER_TEMP" > CHANGELOG.md
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        with:
+          name: release-changelog
+          path: CHANGELOG.md
+          if-no-files-found: error
+
+  attach:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    needs: [macos, changelog]
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
+        with:
+          pattern: release-*
+          path: release
+          merge-multiple: true
+      - name: Attach installers and changelog
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          gh release view "$RELEASE_TAG" --json body --jq .body > existing.md
+          python - <<'PY' > release-notes.md
+          import re
+          from pathlib import Path
+
+          start, end = "<!-- baton-changelog:start -->", "<!-- baton-changelog:end -->"
+          existing = Path("existing.md").read_text(encoding="utf-8")
+          block = re.compile(rf"^{start}$.*?^{end}$\n?", re.MULTILINE | re.DOTALL)
+          notes = Path("release/CHANGELOG.md").read_text(encoding="utf-8").rstrip()
+          generated = f"{start}\n{notes}\n{end}"
+          if block.search(existing):
+              print(block.sub(lambda _: generated + "\n", existing, count=1).rstrip())
+          else:
+              print("\n\n".join(part for part in (existing.rstrip(), generated) if part))
+          PY
+          gh release upload "$RELEASE_TAG" release/*.dmg release/CHANGELOG.md --clobber
+          gh release edit "$RELEASE_TAG" --notes-file release-notes.md
