@@ -176,7 +176,7 @@ kbd { color: var(--quiet); font: 11.5px var(--mono); white-space: nowrap; }
 }
 .thread-delete:hover:not(:disabled) { color: var(--danger); background: var(--danger-bg); }
 @media (hover: hover) {
-  .project-new, .thread-delete { opacity: 0; }
+  .project-new, .icon-button.thread-delete { opacity: 0; }
   :is(.project-row, .thread-row):is(:hover, :focus-within) :is(.project-new, .thread-delete) { opacity: 1; }
 }
 .sidebar-footer { margin-block-start: auto; padding: 10px; }
