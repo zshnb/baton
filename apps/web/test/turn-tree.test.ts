@@ -6,15 +6,17 @@ import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
+import { NativeSessionReferencedError } from "@baton/harness";
 import type { HarnessDriver, HarnessSession } from "@baton/harness";
 import { createApi } from "../server/api.ts";
 import { checkpointTree, changesBetween, snapshot } from "../server/git.ts";
 import { Store } from "../server/store.ts";
-import type { Change, Opened, Provider, StreamMessage, ThreadView, VariantDiff } from "../src/types.ts";
+import type { Change, Opened, Provider, StreamMessage, ThreadView, VariantDiff, WorkspaceChange } from "../src/types.ts";
 
 test("M3 reruns at the original base, previews without writing, and applies the selected branch tip", async (t) => {
   const directory = await mkdtemp(join(tmpdir(), "baton-turn-tree-"));
   const forks: { source: string; turn: string }[] = [];
+  const forkSources = new Map<string, string>();
   const starts: { id: string; prompt: string; before: string; context?: string }[] = [];
   const closed = new Set<string>();
   const deleted: string[] = [];
@@ -43,9 +45,15 @@ test("M3 reruns at the original base, previews without writing, and applies the 
     async forkSession(cwd, source, turn) {
       assert.ok(closed.has(source), "Baton must close its warm source session before forking");
       forks.push({ source, turn });
-      return session(cwd);
+      const fork = session(cwd);
+      forkSources.set(fork.nativeSessionId, source);
+      return fork;
     },
-    async deleteNativeSession(_cwd, id) { deleted.push(id); },
+    async deleteNativeSession(_cwd, id) {
+      if ([...forkSources.values()].includes(id)) throw new NativeSessionReferencedError("Forked history still references it");
+      deleted.push(id);
+      forkSources.delete(id);
+    },
   });
   const service = createApi({ directory, drivers: { codex: driver("codex"), antigravity: driver("antigravity"), claude: driver("claude") } });
   const server = createServer((req, res) => service.handle(req, res, () => res.writeHead(404).end()));
@@ -137,8 +145,14 @@ test("M3 reruns at the original base, previews without writing, and applies the 
   assert.equal(apply.status, 200);
   assert.equal(await contents(), "Prefix\nOriginal\nOriginal child\n");
   assert.equal((await view()).activeLeafTurnId, tip.turn.id);
+  const followupSession = starts.find(({ prompt }) => prompt === "Follow up")!.id;
+  const survivingFork = randomUUID();
+  forkSources.set(survivingFork, followupSession);
   const drop = await post(`/turns/${variant.turn.id}/delete-variant`);
   assert.equal(drop.status, 200);
+  assert.equal((await drop.json() as ThreadView).retainedCodexHistory, true);
+  assert.ok(!deleted.includes(followupSession));
+  forkSources.delete(survivingFork);
   assert.equal(await contents(), "Prefix\nOriginal\nOriginal child\n");
   assert.ok(deleted.includes(starts.find(({ prompt }) => prompt === "Variant")!.id));
   await assert.rejects(checkpointTree(project.path, variant.turn.afterCheckpoint!));
@@ -184,11 +198,29 @@ test("M3 reruns at the original base, previews without writing, and applies the 
   pendingRecovery.close();
   await writeFile(file, "edits to preserve before deleting\n");
   const deletion = await post(`/threads/${thread.id}/delete`);
-  assert.equal(deletion.status, 200);
-  const { backupRef } = await deletion.json() as { backupRef?: string };
+  const result = await deletion.json() as WorkspaceChange;
+  assert.equal(deletion.status, 200, JSON.stringify(result));
+  const { backupRef } = result;
   assert.ok(backupRef);
+  assert.equal(result.retainedCodexHistory, undefined);
+  assert.ok(deleted.includes(starts[0].id));
+  assert.ok(deleted.includes(followupSession));
+  assert.equal(forkSources.size, 0);
   assert.match(await contents(), /Rerun with variants in history/);
   const deletionBackup = await changesBetween(project.path, await snapshot(project.path), backupRef);
   assert.match(deletionBackup[0].patch, /\+edits to preserve before deleting/);
   assert.equal((await fetch(`${url}/threads/${thread.id}`)).status, 404);
+
+  const nativeSessionId = randomUUID();
+  const externalFork = randomUUID();
+  forkSources.set(externalFork, nativeSessionId);
+  const sessions = new Store(directory);
+  sessions.saveNativeSession({ threadId: other.id, provider: "codex", profile: "{}", nativeSessionId, throughTurnId: null });
+  sessions.close();
+  const removed = await post(`/threads/${other.id}/delete`);
+  assert.equal(removed.status, 200);
+  assert.deepEqual(await removed.json(), { retainedCodexHistory: true });
+  assert.equal((await fetch(`${url}/threads/${other.id}`)).status, 404);
+  assert.equal(forkSources.get(externalFork), nativeSessionId);
+  assert.ok(!deleted.includes(nativeSessionId) && !deleted.includes(externalFork));
 });

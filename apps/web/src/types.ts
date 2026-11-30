@@ -37,9 +37,10 @@ export type ImageAttachment = { id: string; name: string; mimeType: ImageType };
 export type TurnVariantSummary = Pick<Turn, "id" | "provider" | "modelLabel" | "status"> & {
   additions: number; deletions: number; applied: boolean; canApply: boolean; canCompare: boolean;
 };
-export type ThreadView = {
+export type WorkspaceChange = { backupRef?: string; retainedCodexHistory?: boolean };
+export type ThreadView = WorkspaceChange & {
   activeLeafTurnId: string | null; initialCheckpoint: string | null; turns: Turn[];
-  detachedRoots?: TurnVariantSummary[]; backupRef?: string;
+  detachedRoots?: TurnVariantSummary[];
 };
 export type VariantDiff = { left: Change[]; right: Change[]; divergence: Change[]; applied: "left" | "right" | null };
 export type Turn = {

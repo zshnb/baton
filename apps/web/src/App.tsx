@@ -15,7 +15,7 @@ import { NativeSessions } from "./NativeSessions.tsx";
 import { Settings } from "./Settings.tsx";
 import { encodeImage, fileImageType, maxImageBytes, maxImages } from "./images.ts";
 import { shellWord } from "./shell.ts";
-import type { Catalog, Change, ConversationWidth, Interaction, NativeSyncResult, Opened, Project, Provider, QueueMode, Thread, ThreadView, Turn, TurnVariantSummary, Workspace } from "./types.ts";
+import type { Catalog, Change, ConversationWidth, Interaction, NativeSyncResult, Opened, Project, Provider, QueueMode, Thread, ThreadView, Turn, TurnVariantSummary, Workspace, WorkspaceChange } from "./types.ts";
 import { providerIds, providerName, updateCommand } from "./types.ts";
 
 const empty: Workspace = { projects: [], threads: [] };
@@ -484,8 +484,8 @@ export function App() {
     setDeleting(thread.id);
     setError("");
     try {
-      const { backupRef } = await api<{ backupRef?: string }>(`/threads/${thread.id}/delete`, {});
-      showBackup(backupRef, workspace.projects.find(({ id }) => id === thread.projectId)?.path);
+      const result = await api<WorkspaceChange>(`/threads/${thread.id}/delete`, {});
+      showWorkspaceChange(result, workspace.projects.find(({ id }) => id === thread.projectId)?.path);
       setWorkspace((state) => ({ ...state, threads: state.threads.filter(({ id }) => id !== thread.id) }));
       setRecords(({ [thread.id]: removed, ...state }) => state);
       setDrafts(({ [thread.id]: removed, ...state }) => state);
@@ -619,7 +619,10 @@ export function App() {
     steering.current.set(threadId, task);
   }
 
-  function showBackup(ref?: string, path?: string) {
+  function showWorkspaceChange({ backupRef: ref, retainedCodexHistory }: WorkspaceChange, path?: string) {
+    if (retainedCodexHistory) {
+      notify({ title: "Codex history kept", description: "Another Codex fork still uses this history." });
+    }
     if (!ref) return;
     notify({ title: "Workspace edits backed up", description: ref,
       actionProps: path ? { children: "Copy recovery command", onClick: () => {
@@ -662,7 +665,7 @@ export function App() {
       rememberRoots(current.id, result);
       if (selectedThread.current === current.id) closePreview();
       setConfirmBranch(undefined);
-      showBackup(result.backupRef, project.path);
+      showWorkspaceChange(result, project.path);
     } catch (failure) { setSendError(message(failure)); }
     finally { branchBusy.current = false; setBranchPending(false); }
   }
@@ -743,7 +746,7 @@ export function App() {
             if (event.view) {
               update(() => event.view!.turns);
               rememberRoots(threadId, event.view);
-              showBackup(event.view.backupRef, workspace.projects.find(({ id }) => id === input.projectId)?.path);
+              showWorkspaceChange(event.view, workspace.projects.find(({ id }) => id === input.projectId)?.path);
             } else updateTurn(() => event.turn);
             if (input.rerunOfTurnId && event.turn.status !== "completed") {
               setSendErrors((state) => ({ ...state, [threadId]: event.turn.error ?? "Rerun did not complete." }));

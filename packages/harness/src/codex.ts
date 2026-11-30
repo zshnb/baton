@@ -3,7 +3,7 @@ import { tmpdir } from "node:os";
 import { isAbsolute } from "node:path";
 import { z } from "zod";
 import { JsonlRpc, RpcError, type Command, type Params } from "./rpc.ts";
-import { formatTurnPrompt, NativeSessionActiveWriterError, NativeSessionUnavailableError, Session, type HarnessDriver, type HarnessSession, type HistoryItem, type LoginOptions, type Model, type NativeTranscriptTurn, type PermissionMode, type Probe, type SessionOpenOptions, type TurnInput } from "./session.ts";
+import { formatTurnPrompt, NativeSessionActiveWriterError, NativeSessionReferencedError, NativeSessionUnavailableError, Session, type HarnessDriver, type HarnessSession, type HistoryItem, type LoginOptions, type Model, type NativeTranscriptTurn, type PermissionMode, type Probe, type SessionOpenOptions, type TurnInput } from "./session.ts";
 
 const thread = z.object({ thread: z.object({ id: z.string().min(1) }) });
 const status = z.object({
@@ -272,6 +272,10 @@ export class CodexDriver implements HarnessDriver {
     try {
       await rpc.request("thread/delete", { threadId: nativeSessionId });
     } catch (error) {
+      if (error instanceof RpcError && error.code === -32600 &&
+        error.message === `thread/delete: cannot delete thread ${nativeSessionId}: forked history still references it`) {
+        throw new NativeSessionReferencedError(error.message, { cause: error });
+      }
       if (!(error instanceof RpcError && error.code === -32600 &&
         error.message === `thread/delete: no rollout found for thread id ${nativeSessionId}`)) throw error;
     } finally {

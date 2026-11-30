@@ -3,9 +3,9 @@ import type { IncomingMessage, ServerResponse } from "node:http";
 import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 import { z } from "zod";
-import { formatTurnPrompt, NativeSessionActiveWriterError, NativeSessionUnavailableError, type HarnessDriver, type HarnessSession, type HistoryItem, type PermissionMode } from "@baton/harness";
+import { formatTurnPrompt, NativeSessionActiveWriterError, NativeSessionReferencedError, NativeSessionUnavailableError, type HarnessDriver, type HarnessSession, type HistoryItem, type PermissionMode } from "@baton/harness";
 import { imageTypes, maxImageBytes, maxImages, type ImageType } from "../src/images.ts";
-import type { Catalog, Interaction, LoginState, NativeSessionRecord, NativeSyncResult, Project, Provider, ProviderStatus, StreamMessage, Thread, ThreadView, Turn } from "../src/types.ts";
+import type { Catalog, Interaction, LoginState, NativeSessionRecord, NativeSyncResult, Project, Provider, ProviderStatus, StreamMessage, Thread, ThreadView, Turn, WorkspaceChange } from "../src/types.ts";
 import { conversationWidths, queueModes, updateCommand } from "../src/types.ts";
 import { CommandOutputHub } from "./command-output.ts";
 import { changesBetween, checkpointTree, deleteCheckpoints, deleteThreadCheckpoints, locateProject, restoreCheckpoint, saveCheckpoint, saveSafetyCheckpoint, scratchProject, snapshot } from "./git.ts";
@@ -144,7 +144,7 @@ export function createApi(options: {
   const active = new Map<string, Active>();
   const workspaceOperations = new Map<string, Promise<void>>();
   const syncing = new Map<string, { threadId: string; result: Promise<SyncResult> }>();
-  const deleting = new Map<string, Promise<{ backupRef?: string }>>();
+  const deleting = new Map<string, Promise<WorkspaceChange>>();
   const logins = new Map<Provider, LoginJob>();
   const catalogCache = new Map<string, { expires: number; value: Promise<Catalog> }>();
   let closing: Promise<void> | undefined;
@@ -253,7 +253,7 @@ export function createApi(options: {
     if (deleting.has(id)) throw new HttpError(409, "This thread is being deleted.");
   }
 
-  function deleteThread(id: string): Promise<{ backupRef?: string }> {
+  function deleteThread(id: string): Promise<WorkspaceChange> {
     const existing = deleting.get(id);
     if (existing) return existing;
     if ([...active.values()].some((run) => run.threadId === id)) {
@@ -264,13 +264,13 @@ export function createApi(options: {
     if (workspaceOperations.has(thread.projectId)) throw new HttpError(409, "This repository has a workspace operation in progress.");
     const project = store.project(thread.projectId)!;
     const pendingSync = syncing.get(thread.projectId);
-    const remove = async () => {
+    const remove = async (): Promise<WorkspaceChange> => {
       if (pendingSync?.threadId === id) await Promise.allSettled([pendingSync.result]);
       await Promise.all(closeThreadSessions(id));
-      await deleteNativeSessions(project, store.nativeSessions(id));
+      const retained = await deleteNativeSessions(project, store.nativeSessions(id));
       store.deleteThread(id);
       await deleteThreadCheckpoints(project.path, id);
-      return {};
+      return retained.length ? { retainedCodexHistory: true } : {};
     };
     const result = (store.recovery(project.id) ? mutateWorkspace(project, thread, remove) : remove())
       .finally(() => deleting.delete(id));
@@ -278,19 +278,28 @@ export function createApi(options: {
     return result;
   }
 
-  async function deleteNativeSessions(project: Project, sessions: NativeSessionRecord[]): Promise<void> {
-    for (const { provider, profile, nativeSessionId } of sessions) {
-      // Claude Code has no per-session deletion command.
-      if (provider === "claude") continue;
-      try {
-        const harness = driver(provider, profile);
-        if (!harness.deleteNativeSession) throw new Error("This driver does not support native deletion.");
-        await harness.deleteNativeSession(project.path, nativeSessionId);
-      } catch (error) {
-        if (error instanceof NativeSessionUnavailableError) continue;
-        throw new HttpError(502, `Could not delete the ${provider} conversation. ${errorMessage(error)}`);
+  async function deleteNativeSessions(project: Project, sessions: NativeSessionRecord[]): Promise<NativeSessionRecord[]> {
+    // Claude Code has no per-session deletion command.
+    let pending = sessions.filter(({ provider }) => provider !== "claude");
+    while (pending.length) {
+      const referenced: NativeSessionRecord[] = [];
+      for (const session of pending) {
+        const { provider, profile, nativeSessionId } = session;
+        try {
+          const harness = driver(provider, profile);
+          if (!harness.deleteNativeSession) throw new Error("This driver does not support native deletion.");
+          await harness.deleteNativeSession(project.path, nativeSessionId);
+        } catch (error) {
+          if (error instanceof NativeSessionUnavailableError) continue;
+          if (error instanceof NativeSessionReferencedError) referenced.push(session);
+          else throw new HttpError(502, `Could not delete the ${provider} conversation. ${errorMessage(error)}`);
+        }
       }
+      // Retry after removing forks from this deletion set. Preserve history needed by any surviving fork.
+      if (referenced.length === pending.length) return referenced;
+      pending = referenced;
     }
+    return [];
   }
 
   function checkpointRef(turn: Turn, phase: "base" | "after"): string {
@@ -337,9 +346,9 @@ export function createApi(options: {
     return { recovery, backupRef: dirty ? recovery : undefined };
   }
 
-  async function mutateWorkspace<T extends { backupRef?: string }>(
+  async function mutateWorkspace<T extends WorkspaceChange>(
     project: Project, thread: Thread, operation: () => Promise<T>,
-  ): Promise<T & { backupRef?: string }> {
+  ): Promise<T> {
     requireThreadNotDeleting(thread.id);
     if (workspaceOperations.has(project.id) || syncing.has(project.id)
       || [...active.values()].some((run) => run.projectId === project.id)) {
@@ -401,13 +410,13 @@ export function createApi(options: {
         ({ backupRef } = await prepareSwitch(project, actual, latestCheckpoint(thread.id)));
         await restoreCheckpoint(project.path, actual, turn.baseCheckpoint);
       }
-      await deleteNativeSessions(project, sessions);
-      store.deleteBranch(turn, subtree, sessions, retired, project.id);
+      const retained = await deleteNativeSessions(project, sessions);
+      store.deleteBranch(turn, subtree, sessions.filter((session) => !retained.includes(session)), [...retired, ...retained], project.id);
       const kept = new Set(store.threadCheckpoints(thread.id));
       const refs = new Set(subtree.flatMap(({ baseCheckpoint, afterCheckpoint }) =>
         [baseCheckpoint, afterCheckpoint].filter((ref): ref is string => !!ref && !kept.has(ref))));
       await deleteCheckpoints(project.path, refs);
-      return { ...view(thread.id), backupRef };
+      return { ...view(thread.id), backupRef, ...(retained.length ? { retainedCodexHistory: true } : {}) };
     });
   }
 

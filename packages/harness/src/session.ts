@@ -15,6 +15,7 @@ export type LoginOptions = {
 export type HistoryItem = { role: "user" | "assistant"; text: string };
 export class NativeSessionUnavailableError extends Error {}
 export class NativeSessionActiveWriterError extends Error {}
+export class NativeSessionReferencedError extends Error {}
 export type NativeTranscriptTurn = {
   key: string;
   prompt: string;

@@ -5,10 +5,11 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { test } from "node:test";
-import { AntigravityDriver, CodexDriver, NativeSessionActiveWriterError, NativeSessionUnavailableError } from "../src/index.ts";
+import { AntigravityDriver, CodexDriver, NativeSessionActiveWriterError, NativeSessionReferencedError, NativeSessionUnavailableError } from "../src/index.ts";
 
-test("Codex permanently deletes the requested thread and tolerates an already deleted rollout", async () => {
+test("Codex deletion tolerates a missing rollout and identifies history protected by a fork", async () => {
   const nativeId = randomUUID();
+  const referencedId = randomUUID();
   const driver = new CodexDriver([process.execPath, "-e", `
     const assert = require("node:assert/strict");
     require("node:readline").createInterface({ input: process.stdin }).on("line", (line) => {
@@ -16,11 +17,15 @@ test("Codex permanently deletes the requested thread and tolerates an already de
       if (method === "initialized") return;
       if (method === "initialize") return console.log(JSON.stringify({ id, result: {} }));
       assert.equal(method, "thread/delete");
-      assert.equal(params.threadId, ${JSON.stringify(nativeId)});
-      console.log(JSON.stringify({ id, error: { code: -32600, message: "no rollout found for thread id " + params.threadId } }));
+      assert.ok([${JSON.stringify(nativeId)}, ${JSON.stringify(referencedId)}].includes(params.threadId));
+      const message = params.threadId === ${JSON.stringify(referencedId)}
+        ? "cannot delete thread " + params.threadId + ": forked history still references it"
+        : "no rollout found for thread id " + params.threadId;
+      console.log(JSON.stringify({ id, error: { code: -32600, message } }));
     });
   `]);
   await driver.deleteNativeSession(process.cwd(), nativeId);
+  await assert.rejects(driver.deleteNativeSession(process.cwd(), referencedId), NativeSessionReferencedError);
 });
 
 test("Antigravity deletes only the linked local transcript, summary, search index and artifacts", async (t) => {
