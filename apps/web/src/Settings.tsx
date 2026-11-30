@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import type { PermissionMode } from "@baton/harness";
-import { ArrowUpRight, Check, Keyboard, Monitor, RefreshCw, ShieldAlert, ShieldCheck, X } from "lucide-react";
+import { ArrowUpRight, Check, Keyboard, Monitor, Plug, RefreshCw, ShieldAlert, ShieldCheck, X } from "lucide-react";
 import { api } from "./client.ts";
 import { ProviderMark } from "./Conversation.tsx";
 import { Button, IconButton, RadioChoices, Select, Switch } from "./components/ui/Controls.tsx";
@@ -32,7 +32,15 @@ const accountTypes = [
 ] as const;
 const errorText = (error: unknown) => error instanceof Error ? error.message : String(error);
 const themeLabels = { system: "System", light: "Light", dark: "Dark" } as const;
-type Section = "general" | "shortcuts" | Provider;
+const sections = [
+  { id: "general", label: "General", Icon: Monitor },
+  { id: "shortcuts", label: "Shortcuts", Icon: Keyboard },
+  { id: "providers", label: "Providers", Icon: Plug },
+] as const;
+type Section = typeof sections[number]["id"];
+const providerOptions = providers.map((value) => ({
+  value, label: providerName[value], icon: <ProviderMark provider={value} small />,
+}));
 type Paths = Pick<ProviderSettings, "executable" | "home" | "appDataDir">;
 const pathsOf = ({ executable, home, appDataDir }: Paths): Paths => ({ executable, home, appDataDir });
 const hasPaths = (paths: Paths) => !!(paths.executable || paths.home || paths.appDataDir);
@@ -73,16 +81,17 @@ export function Settings({ close, onChanged, modifier, permissionMode, onPermiss
   onPermissionChanged: (mode: PermissionMode) => void;
   queueMode: QueueMode | null;
   onQueueModeChanged: (mode: QueueMode) => void;
+  conversationWidth: ConversationWidth;
+  onConversationWidthChanged: (width: ConversationWidth) => void;
 }) {
   const notify = useNotify();
   const probeIds = useRef({ codex: 0, antigravity: 0, claude: 0 });
   const operation = useRef(false);
   const [section, setSection] = useState<Section>("general");
+  const [selectedProvider, setSelectedProvider] = useState<Provider>("codex");
   const [data, setData] = useState<ProvidersResponse>();
   const [loadError, setLoadError] = useState("");
   const [drafts, setDrafts] = useState<Partial<Record<Provider, Paths>>>({});
-  conversationWidth: ConversationWidth;
-  onConversationWidthChanged: (width: ConversationWidth) => void;
   const [statuses, setStatuses] = useState<Partial<Record<Provider, ProviderStatus>>>({});
   const [checking, setChecking] = useState<Partial<Record<Provider, boolean>>>({});
   const [probeErrors, setProbeErrors] = useState<Partial<Record<Provider, string>>>({});
@@ -91,7 +100,7 @@ export function Settings({ close, onChanged, modifier, permissionMode, onPermiss
   const [appearancePending, setAppearancePending] = useState(false);
   const [systemDark, setSystemDark] = useState(() => matchMedia("(prefers-color-scheme: dark)").matches);
 
-  const provider = section === "general" || section === "shortcuts" ? undefined : section;
+  const provider = section === "providers" ? selectedProvider : undefined;
   const saved = provider && data?.[provider].settings;
   const draft = provider && saved ? drafts[provider] ?? pathsOf(saved) : undefined;
   const login = provider && data?.[provider].login;
@@ -164,15 +173,6 @@ export function Settings({ close, onChanged, modifier, permissionMode, onPermiss
     } finally { operation.current = false; setPending(undefined); }
   }
 
-  function setLogin(kind: Provider, result: LoginState, fromPoll = false) {
-    setData((previous) => previous && (!fromPoll || previous[kind].login.status === "waiting")
-      ? { ...previous, [kind]: { ...previous[kind], login: result } } : previous);
-  }
-
-  const codexWaiting = data?.codex.login.status === "waiting";
-  const agyWaiting = data?.antigravity.login.status === "waiting";
-  const claudeWaiting = data?.claude.login.status === "waiting";
-  useEffect(() => {
   async function changeConversationWidth(width: ConversationWidth) {
     if (operation.current || width === conversationWidth) return;
     operation.current = true;
@@ -185,6 +185,15 @@ export function Settings({ close, onChanged, modifier, permissionMode, onPermiss
     } finally { operation.current = false; setPending(undefined); }
   }
 
+  function setLogin(kind: Provider, result: LoginState, fromPoll = false) {
+    setData((previous) => previous && (!fromPoll || previous[kind].login.status === "waiting")
+      ? { ...previous, [kind]: { ...previous[kind], login: result } } : previous);
+  }
+
+  const codexWaiting = data?.codex.login.status === "waiting";
+  const agyWaiting = data?.antigravity.login.status === "waiting";
+  const claudeWaiting = data?.claude.login.status === "waiting";
+  useEffect(() => {
     if (!codexWaiting && !agyWaiting && !claudeWaiting) return;
     let stopped = false;
     const timers = new Set<ReturnType<typeof setTimeout>>();
@@ -260,8 +269,8 @@ export function Settings({ close, onChanged, modifier, permissionMode, onPermiss
     } finally { operation.current = false; setPending(undefined); }
   }
 
-  const title = provider ? providerName[provider] : section === "shortcuts" ? "Shortcuts" : "General";
-  const subtitle = provider ? "Manage your local CLI and account connection."
+  const title = section === "providers" ? "Providers" : section === "shortcuts" ? "Shortcuts" : "General";
+  const subtitle = section === "providers" ? "Manage local CLIs and account connections."
     : section === "shortcuts" ? "Move through your workspace with the keyboard." : "Manage appearance, permissions, and your local workspace.";
   const blocked = !!pending || loginPending;
 
@@ -269,20 +278,10 @@ export function Settings({ close, onChanged, modifier, permissionMode, onPermiss
     <nav className="settings-nav" aria-label="Settings sections">
       <h2>Settings</h2>
       <div className="settings-nav-items">
-        <button type="button" aria-current={section === "general" ? "page" : undefined} disabled={!!pending} onClick={() => setSection("general")}>
-          <Monitor size={17} /><span>General</span>
-        </button>
-        <button type="button" aria-current={section === "shortcuts" ? "page" : undefined} disabled={!!pending} onClick={() => setSection("shortcuts")}>
-          <Keyboard size={17} /><span>Shortcuts</span>
-        </button>
-        <h3>Providers</h3>
-        {providers.map((kind) => {
-          const info = connection(data?.[kind].settings, statuses[kind], checking[kind], probeErrors[kind]);
-          return <button key={kind} type="button" aria-current={section === kind ? "page" : undefined}
-            aria-label={`${providerName[kind]}, ${info.label}`} disabled={!!pending} onClick={() => setSection(kind)}>
-            <ProviderMark provider={kind} small /><span>{providerName[kind]}</span><i className="provider-dot" data-tone={info.tone} aria-hidden="true" />
-          </button>;
-        })}
+        {sections.map(({ id, label, Icon }) => <button key={id} type="button" aria-current={section === id ? "page" : undefined}
+          disabled={!!pending} onClick={() => setSection(id)}>
+          <Icon size={17} aria-hidden="true" /><span>{label}</span>
+        </button>)}
       </div>
       <span className="settings-nav-foot">Baton Desktop</span>
     </nav>
@@ -304,6 +303,7 @@ export function Settings({ close, onChanged, modifier, permissionMode, onPermiss
                 {appearance === theme && <Check size={13} className="theme-check" aria-hidden="true" />}
               </button>)}
             </div>
+          </section>
           <section className="settings-card">
             <div className="settings-card-head">
               <h3 id="conversation-width-heading">Conversation width</h3>
@@ -311,7 +311,6 @@ export function Settings({ close, onChanged, modifier, permissionMode, onPermiss
                 options={widthOptions} disabled={!!pending} onChange={(width) => void changeConversationWidth(width)} />
             </div>
             <p className="settings-help">Adjusts the width of messages in the conversation.</p>
-          </section>
           </section>
           <section className="settings-card">
             <div className="settings-card-head">
@@ -337,13 +336,22 @@ export function Settings({ close, onChanged, modifier, permissionMode, onPermiss
           </section>
         </>}
         {section === "shortcuts" && <Shortcuts modifier={modifier} />}
-        {provider && saved && draft && <form className="settings-provider-form" id="settings-provider-paths"
+        {provider && <section className="settings-card">
+          <div className="settings-card-head">
+            <h3 id="provider-heading">Provider</h3>
+            <Select label="Provider" labelledBy="provider-heading" value={provider} options={providerOptions}
+              disabled={!!pending} onChange={setSelectedProvider} />
+          </div>
+        </section>}
+        {provider && saved && draft && <form key={provider} className="settings-provider-form" id="settings-provider-paths"
           onSubmit={(event) => { event.preventDefault(); if (dirty) void persist(draft, "paths"); }}>
-          <section className="settings-card settings-provider">
-            <ProviderMark provider={provider} />
-            <div><h3>{title}</h3><p className="settings-help">{provider === "codex" ? "Codex app-server" : provider === "antigravity" ? "Antigravity ACP" : "Claude Code CLI"}</p></div>
-            <div className="provider-toggle"><span>Enabled</span><Switch label={`Enable ${title}`} checked={saved.enabled}
-              disabled={blocked} onCheckedChange={(enabled) => void persist({ enabled }, "instant")} /></div>
+          <section className="settings-card">
+            <div className="settings-card-head">
+              <h3>Enabled</h3>
+              <Switch label={`Enable ${providerName[provider]}`} checked={saved.enabled} disabled={blocked}
+                onCheckedChange={(enabled) => void persist({ enabled }, "instant")} />
+            </div>
+            <p className="settings-help">{provider === "codex" ? "Codex app-server" : provider === "antigravity" ? "Antigravity ACP" : "Claude Code CLI"}</p>
           </section>
           <section className="settings-card provider-auth" aria-label="Subscription and connection">
             <div className="settings-card-head">
