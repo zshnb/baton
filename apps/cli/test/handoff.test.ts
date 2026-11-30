@@ -13,7 +13,8 @@ test("replays bidirectional approvals, questions, native injection and the warm-
   const fixture = (name: string) => fileURLToPath(new URL(`../../../packages/harness/test/${name}`, import.meta.url));
   const agy = new AntigravityDriver([process.execPath, fixture("replay.mjs"), fixture("fixtures/antigravity.json")]);
   const codex = new CodexDriver([process.execPath, fixture("replay.mjs"), fixture("fixtures/codex.json")]);
-  const counts = { approvals: 0, questions: 0, commands: 0, changes: 0 };
+  const counts = { approvals: 0, questions: 0, changes: 0 };
+  const commandOutput: string[] = [];
   const nativeIds: string[] = [];
   const lines = ["producer=antigravity", "reviewer=codex", "finisher=antigravity"];
   await runHandoff({
@@ -37,7 +38,7 @@ test("replays bidirectional approvals, questions, native injection and the warm-
         session.respondUserInput(event.requestId, { [question.id]: [question.options![0].id] });
       }
       if (event.kind === "assistant_text") assert.ok(!event.text.includes("irrelevant"));
-      if (event.kind === "command") counts.commands++;
+      if (event.kind === "command_output") commandOutput.push(event.text);
       if (event.kind === "file_change") counts.changes++;
       if (event.kind === "done") nativeIds.push(session.nativeSessionId);
     },
@@ -47,5 +48,6 @@ test("replays bidirectional approvals, questions, native injection and the warm-
     },
   });
   assert.deepEqual(nativeIds, ["agy-session", "codex-thread", "agy-session"]);
-  assert.deepEqual(counts, { approvals: 2, questions: 3, commands: 1, changes: 1 });
+  assert.deepEqual(counts, { approvals: 2, questions: 3, changes: 1 });
+  assert.deepEqual(commandOutput, ["done"]);
 });

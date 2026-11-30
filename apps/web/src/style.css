@@ -276,6 +276,10 @@ kbd { color: var(--quiet); font: 11.5px var(--mono); white-space: nowrap; }
 .activity-group { margin: 0 0 6px; }
 .activity div.activity:has(> svg) { display: flex; align-items: center; gap: 7px; min-height: 26px; padding: 2px 6px; overflow-wrap: anywhere; }
 .activity pre { overflow: auto; max-height: 200px; background: var(--code); border-radius: 8px; padding: 9px; margin: 3px 0; font: 11.5px/1.5 var(--mono); white-space: pre-wrap; overflow-wrap: anywhere; }
+.activity-note { padding: 4px 8px; }
+.thinking { max-height: 240px; overflow: auto; padding: 4px 8px; color: var(--muted); }
+.steered-message { display: grid; justify-items: end; gap: 3px; margin-top: 8px; min-width: 0; max-width: 100%; }
+.steered-message .user-meta { opacity: 1; }
 .turn-state, .turn-actions { margin-top: 8px; }
 .turn-state-label { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .working-dot { flex: none; width: 6px; height: 6px; border-radius: 50%; background: currentColor; animation: pulse 1.3s ease-in-out infinite alternate; }
@@ -291,6 +295,13 @@ kbd { color: var(--quiet); font: 11.5px var(--mono); white-space: nowrap; }
 .route-hints code { padding: 3px 6px; border-radius: 999px; background: var(--subtle); color: var(--text); font: 11.5px var(--mono); }
 
 .composer-area { grid-row: 4; position: relative; width: var(--reading-width); min-width: 0; margin: 0 auto; padding: 5px 0 14px; z-index: 2; }
+.message-queue { margin-bottom: 6px; padding: 4px 8px; border: 1px solid var(--border); border-radius: 14px; background: var(--surface); }
+.queue-heading, .message-queue li { display: flex; align-items: center; gap: 6px; padding: 2px 4px; }
+.queue-heading { justify-content: space-between; color: var(--muted); font-size: 12px; }
+.message-queue ol { margin: 0; padding: 0; list-style: none; max-height: min(132px, 25dvh); overflow: auto; }
+.queued-message { display: grid; gap: 2px; flex: 1; min-width: 0; font-size: 13px; }
+.queued-message > * { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.queued-message small { color: var(--muted); }
 .composer { border: 1px solid var(--border); border-radius: 26px; background: var(--surface); box-shadow: var(--composer-shadow); }
 .composer:focus-within { border-color: var(--strong-border); }
 .composer.composer-dropping { outline: 2px solid var(--agy-fg); outline-offset: 2px; }

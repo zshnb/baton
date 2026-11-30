@@ -105,6 +105,12 @@ test("streams edits and resumes provider sessions after restarting Baton without
     assert.equal((await request("/api/permissions", { permissionMode: "full-access" }, { Origin: "http://example.test" })).status, 403);
     assert.equal((await request("/api/permissions", { permissionMode: "invalid" })).status, 400);
     assert.deepEqual(await (await fetch(url + "/api/permissions")).json(), { permissionMode: "auto" });
+    assert.deepEqual(await (await fetch(url + "/api/queue-mode")).json(), { queueMode: "queue" });
+    assert.equal((await request("/api/queue-mode", { queueMode: "invalid" })).status, 400);
+    assert.equal((await request("/api/queue-mode", { queueMode: "off" }, { Origin: "http://example.test" })).status, 403);
+    const queueMode = await request("/api/queue-mode", { queueMode: "steer" });
+    assert.equal(queueMode.status, 200);
+    assert.deepEqual(await queueMode.json(), { queueMode: "steer" });
     const opened = await request("/api/projects", { folder: repo });
     assert.equal(opened.status, 200);
     const { project, thread } = await opened.json() as Opened;
@@ -175,6 +181,7 @@ test("streams edits and resumes provider sessions after restarting Baton without
     const second = await run("codex");
     await service.close();
     service = createApi(options);
+    assert.deepEqual(await (await fetch(url + "/api/queue-mode")).json(), { queueMode: "steer" });
     const third = await run("antigravity");
     const fourth = await run("codex");
     assert.equal(first.status, "completed");

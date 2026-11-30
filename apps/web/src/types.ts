@@ -3,6 +3,8 @@ import type { ImageType } from "./images.ts";
 
 export type Provider = HarnessDriver["kind"];
 export const providerIds = ["codex", "antigravity", "claude"] as const satisfies readonly Provider[];
+export const queueModes = ["queue", "steer", "off"] as const;
+export type QueueMode = typeof queueModes[number];
 export type Project = { id: string; name: string; path: string; branch: string };
 export type Thread = { id: string; projectId: string; title: string };
 export type NativeSessionRecord = {
@@ -21,7 +23,11 @@ export type NativeSessionLink = {
   profileNote?: string;
 };
 export type Change = { path: string; additions: number; deletions: number; patch: string; binary: boolean };
-export type Activity = { label: string; kind: "command" | "file_change" | "tool" | "plan"; detail?: string };
+export type Activity = { label: string; kind: "command" | "file_change" | "tool" | "plan"; detail?: string; commandId?: string };
+export type CommandOutput = { text: string; truncated: boolean; finished: boolean };
+export type CommandOutputFrame = CommandOutput & { mode: "append" | "replace" };
+export const maxCommandTail = 16_384;
+export type SteeredMessage = { id: string; prompt: string; createdAt: number };
 export type Interaction = Extract<TurnEvent, { kind: "approval" | "question" }>;
 export type ImageAttachment = { id: string; name: string; mimeType: ImageType };
 export type Turn = {
@@ -34,6 +40,8 @@ export type Turn = {
   prompt: string;
   images?: ImageAttachment[];
   answer: string;
+  reasoning?: string;
+  steers?: SteeredMessage[];
   activities: Activity[];
   changes: Change[];
   status: "running" | "completed" | "interrupted" | "failed";
@@ -63,8 +71,19 @@ export type StreamMessage =
   | { type: "history"; turns: Turn[] }
   | { type: "turn"; turn: Turn }
   | { type: "text"; text: string }
+  | { type: "reasoning"; text: string }
+  | { type: "command"; activity: Activity }
+  | { type: "steerable"; enabled: boolean }
+  | { type: "steer"; message: SteeredMessage }
   | { type: "activity"; label: string }
   | { type: "interaction"; interaction: Interaction }
   | { type: "resolved"; requestId: string }
   | { type: "finished"; turn: Turn };
 export type NativeSyncResult = { changed: number; turns: Turn[] };
+
+export function updateCommand(activities: Activity[], activity: Activity): Activity[] {
+  const index = activities.findIndex(({ commandId }) => commandId === activity.commandId);
+  if (index >= 0) return activities.map((previous, position) => position === index ? activity : previous);
+  const commands = activities.filter(({ commandId }) => commandId);
+  return [...(commands.length >= 64 ? activities.filter((entry) => entry !== commands[0]) : activities), activity];
+}

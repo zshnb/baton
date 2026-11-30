@@ -1,0 +1,132 @@
+import assert from "node:assert/strict";
+import { once } from "node:events";
+import { mkdtemp, rm } from "node:fs/promises";
+import { createServer } from "node:http";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { test } from "node:test";
+import { AntigravityDriver, ClaudeDriver, CodexDriver } from "@baton/harness";
+import { createApi } from "../server/api.ts";
+import { Store } from "../server/store.ts";
+import type { CommandOutputFrame, Opened, StreamMessage, Turn } from "../src/types.ts";
+
+async function* messages<T>(response: Response): AsyncGenerator<T> {
+  assert.equal(response.status, 200);
+  const reader = response.body!.pipeThrough(new TextDecoderStream()).getReader();
+  let pending = "";
+  try {
+    for (let next = await reader.read(); !next.done; next = await reader.read()) {
+      const lines = (pending + next.value).split("\n");
+      pending = lines.pop()!;
+      for (const line of lines) yield JSON.parse(line) as T;
+    }
+  } finally {
+    await reader.cancel();
+  }
+}
+
+test("streams Codex thinking and command output separately and steers the active native turn", { timeout: 10_000 }, async (t) => {
+  const directory = await mkdtemp(join(tmpdir(), "baton-live-turn-"));
+  const codex = new CodexDriver([process.execPath, "-e", `
+    const assert = require("node:assert/strict");
+    const send = (frame) => console.log(JSON.stringify(frame));
+    const notify = (method, params) => send({ method, params: { threadId: "thread", turnId: "turn", ...params } });
+    const command = { type: "commandExecution", id: "command", command: "printf test" };
+    require("node:readline").createInterface({ input: process.stdin }).on("line", (line) => {
+      const { id, method, params } = JSON.parse(line);
+      if (method === "initialized") return;
+      if (method === "thread/start") return send({ id, result: { thread: { id: "thread" } } });
+      if (method === "project/list") return send({ id, result: { data: [] } });
+      if (method === "initialize") return send({ id, result: {} });
+      if (method === "turn/start") {
+        send({ id, result: { turn: { id: "turn" } } });
+        notify("turn/started", { turn: { id: "turn" } });
+        notify("item/started", { item: command });
+        notify("item/commandExecution/outputDelta", { itemId: "command", delta: "live output" });
+        notify("item/reasoning/textDelta", { itemId: "thought", delta: "raw reasoning" });
+        notify("item/reasoning/summaryTextDelta", { itemId: "thought", summaryIndex: 0, delta: "First thought." });
+        return;
+      }
+      assert.equal(method, "turn/steer");
+      assert.equal(params.threadId, "thread");
+      assert.equal(params.expectedTurnId, "turn");
+      assert.equal(params.input[0].type, "text");
+      if (params.input[0].text === "Reject this") {
+        notify("item/commandExecution/outputDelta", { itemId: "command", delta: " more output" });
+        return send({ id, error: { code: -32600, message: "Rejected by fixture" } });
+      }
+      assert.equal(params.input[0].text, "Use the smaller solution");
+      send({ id, result: { turnId: "turn" } });
+      notify("item/commandExecution/outputDelta", { itemId: "command", delta: "x".repeat(17000) + "final output" });
+      notify("item/completed", { item: { ...command, aggregatedOutput: "native output payload", exitCode: 0 } });
+      notify("item/reasoning/summaryTextDelta", { itemId: "thought", summaryIndex: 1, delta: "Second thought." });
+      notify("item/agentMessage/delta", { delta: "Done." });
+      notify("turn/completed", { turn: { id: "turn", status: "completed" } });
+    });
+  `]);
+  const service = createApi({ directory, drivers: { codex, antigravity: new AntigravityDriver(), claude: new ClaudeDriver() } });
+  const server = createServer((req, res) => service.handle(req, res, () => res.writeHead(404).end()));
+  server.listen(0, "127.0.0.1");
+  await once(server, "listening");
+  const address = server.address();
+  assert.ok(address && typeof address !== "string");
+  const url = `http://127.0.0.1:${address.port}/api`;
+  const post = (path: string, body: unknown) => fetch(url + path, {
+    method: "POST", headers: { "Content-Type": "application/json", "X-Baton": "1" }, body: JSON.stringify(body),
+  });
+  try {
+    const scratch = await post("/scratch", {});
+    assert.equal(scratch.status, 200);
+    const { project, thread } = await scratch.json() as Opened;
+    t.after(() => rm(project.path, { recursive: true, force: true }));
+    const events = messages<StreamMessage>(await post("/turns", {
+      threadId: thread.id, provider: "codex", modelLabel: "Test", prompt: "Do the work",
+    }));
+    let turnId = "";
+    for (let next = await events.next(); !next.done; next = await events.next()) {
+      const event = next.value;
+      if (event.type === "turn") turnId = event.turn.id;
+      if (event.type === "reasoning") {
+        assert.equal(event.text, "First thought.");
+        break;
+      }
+    }
+    assert.ok(turnId);
+    const route = `/turns/${turnId}`;
+    const outputUrl = url + route + "/command-output?command=command";
+    assert.equal((await fetch(outputUrl)).status, 403);
+    const output = messages<CommandOutputFrame>(await fetch(outputUrl, { headers: { "X-Baton": "1" } }));
+    assert.deepEqual((await output.next()).value, { mode: "replace", text: "live output", truncated: false, finished: false });
+    assert.equal((await post(route + "/steer", { prompt: " " })).status, 400);
+    assert.equal((await post(route + "/steer", { prompt: "Reject this" })).status, 409);
+    assert.deepEqual((await output.next()).value, { mode: "append", text: " more output", truncated: false, finished: false });
+    assert.equal((await post(route + "/steer", { prompt: "Use the smaller solution" })).status, 200);
+    let finished: Turn | undefined;
+    const tailEvents: StreamMessage[] = [];
+    for await (const event of events) {
+      tailEvents.push(event);
+      if (event.type === "finished") finished = event.turn;
+    }
+    assert.ok(finished);
+    assert.equal(finished.reasoning, "First thought.\n\nSecond thought.");
+    assert.deepEqual(finished.steers?.map(({ prompt }) => prompt), ["Use the smaller solution"]);
+    assert.equal(tailEvents.filter(({ type }) => type === "steer").length, 1);
+    assert.equal(finished.activities.length, 1);
+    assert.doesNotMatch(JSON.stringify(finished), /live output|final output|native output payload|raw reasoning/);
+    const finalTail = (await output.next()).value;
+    assert.ok(finalTail?.mode === "replace" && finalTail.finished && finalTail.truncated && finalTail.text.endsWith("final output"));
+    assert.equal((await output.next()).done, true);
+    assert.equal((await post(route + "/steer", { prompt: "Too late" })).status, 404);
+    const store = new Store(directory);
+    try {
+      assert.deepEqual(store.turns(thread.id), [finished]);
+    } finally {
+      store.close();
+    }
+  } finally {
+    await service.close();
+    server.closeAllConnections();
+    await new Promise((resolve) => server.close(resolve));
+    await rm(directory, { recursive: true, force: true });
+  }
+});

@@ -1,8 +1,8 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useRef, useState, type ReactNode } from "react";
 import type { Model, PermissionMode } from "@baton/harness";
 import { Toolbar } from "@base-ui/react/toolbar";
-import { ArrowUp, Check, ChevronDown, FolderGit2, LoaderCircle, Paperclip, ShieldAlert, ShieldCheck, Square, X } from "lucide-react";
-import { IconButton, Select, Tooltip } from "./components/ui/Controls.tsx";
+import { ArrowUp, Check, ChevronDown, CornerUpRight, FolderGit2, ListPlus, LoaderCircle, Paperclip, ShieldAlert, ShieldCheck, Square, X } from "lucide-react";
+import { Button, IconButton, Select, Tooltip } from "./components/ui/Controls.tsx";
 import { Popover } from "./components/ui/Overlays.tsx";
 import { ProviderMark, providerName } from "./Conversation.tsx";
 import { fileImageType, imageTypes } from "./images.ts";
@@ -37,7 +37,7 @@ function ImagePreview({ file, disabled, remove }: { file: File; disabled: boolea
   </li>;
 }
 
-export function Composer({ draft, setDraft, images, addImages, removeImage, selection, setSelection, routedProvider, projectPicker, catalog, loadingModels, sending, locked, stopTurn, submit, permissionMode }: {
+export function Composer({ draft, setDraft, images, addImages, removeImage, selection, setSelection, routedProvider, projectPicker, catalog, loadingModels, queueing, queueBlocked, queue, locked, stopTurn, steerTurn, steerByDefault, steering, submit, permissionMode }: {
   draft: string;
   setDraft: (value: string) => void;
   images: File[];
@@ -49,9 +49,14 @@ export function Composer({ draft, setDraft, images, addImages, removeImage, sele
   projectPicker?: { project: Project; projects: Project[]; disabled: boolean; onChange: (id: string) => void };
   catalog?: Catalog;
   loadingModels: boolean;
-  sending: boolean;
+  queueing: boolean;
+  queueBlocked: boolean;
+  queue?: ReactNode;
   locked: boolean;
   stopTurn?: () => void;
+  steerTurn?: () => void;
+  steerByDefault: boolean;
+  steering: boolean;
   submit: () => void;
   permissionMode: PermissionMode | null;
 }) {
@@ -71,14 +76,18 @@ export function Composer({ draft, setDraft, images, addImages, removeImage, sele
     ? `${effortLabel(effectiveModel.defaultReasoning)} (default)` : "Model default" },
   ...efforts.map((value) => ({ value, label: effortLabel(value) }))];
   const fullAccess = permissionMode === "full-access";
-  useEffect(() => { if (sending || locked) setOpen(false); }, [sending, locked]);
+  useEffect(() => { if (locked) setOpen(false); }, [locked]);
+  const sendLabel = steerByDefault ? "Steer message" : queueing ? "Queue message" : "Send message";
+  const sendDraft = steerByDefault ? steerTurn : submit;
+  const draftUnavailable = (!draft.trim() && !images.length) || locked || steering;
 
   return (
     <div className="composer-area">
+      {queue}
       <form className={`composer${dropping ? " composer-dropping" : ""}`} onSubmit={(event) => {
         event.preventDefault();
         editor.current?.focus();
-        submit();
+        sendDraft?.();
       }}
         onPaste={(event) => {
           const files = Array.from(event.clipboardData.files.length ? event.clipboardData.files
@@ -112,7 +121,7 @@ export function Composer({ draft, setDraft, images, addImages, removeImage, sele
           onKeyDown={(event) => {
             if (event.key === "Enter" && !event.shiftKey && !event.nativeEvent.isComposing) {
               event.preventDefault();
-              submit();
+              sendDraft?.();
             }
           }} />
         <div className="composer-controls">
@@ -126,7 +135,7 @@ export function Composer({ draft, setDraft, images, addImages, removeImage, sele
           </IconButton>
           <div className="model-picker">
             <Popover open={open} onOpenChange={setOpen} label="Model picker" trigger={
-              <button className="model-trigger" type="button" aria-label="Choose a model" disabled={sending || locked}>
+              <button className="model-trigger" type="button" aria-label="Choose a model" disabled={locked}>
               <ProviderMark provider={selection.provider} small />
               <strong>{providerName[selection.provider]}</strong>
               <span className="model-name">· {selectionRequest?.label ?? "Default model"}</span>
@@ -160,7 +169,7 @@ export function Composer({ draft, setDraft, images, addImages, removeImage, sele
             <div className="composer-effort">
               {routed && <span>{providerName[routed]} ·</span>}
               {effectiveModel && efforts.length > 0
-                ? <Select className="effort-select" label={reasoningLabel} side="top" disabled={sending || locked}
+                ? <Select className="effort-select" label={reasoningLabel} side="top" disabled={locked}
                   value={efforts.includes(selectedEffort) ? selectedEffort : ""} options={effortOptions}
                   onChange={(effort) => setSelection({ ...effectiveSelection, model: effectiveModel.id, reasoning: effort || undefined })} />
                 : <strong title={reasoningLabel}>{effortOptions[0].label}</strong>}
@@ -175,12 +184,15 @@ export function Composer({ draft, setDraft, images, addImages, removeImage, sele
               {fullAccess ? <ShieldAlert size={15} aria-hidden="true" /> : <ShieldCheck size={15} aria-hidden="true" />}
               {permissionMode ? fullAccess ? "Full Access" : "Auto" : "Permissions unavailable"}
             </span>
-            {stopTurn ? (
-              <Tooltip text="Stop turn"><button className="send-button" type="button" aria-label="Stop turn" onClick={stopTurn}><Square size={12} fill="currentColor" /></button></Tooltip>
-            ) : (
-              <Tooltip text={"Send message"}><button className="send-button" type="submit"
-                aria-label="Send message" disabled={(!draft.trim() && !images.length) || sending || locked || !permissionMode}>{sending || locked ? <LoaderCircle size={19} className="spin" /> : <ArrowUp size={20} />}</button></Tooltip>
-            )}
+            {steerByDefault ? <Button variant="ghost" disabled={draftUnavailable || !permissionMode} onClick={submit}
+              title="Queue this message for a new turn">Queue</Button>
+              : steerTurn && <Button variant="ghost" disabled={draftUnavailable} onClick={steerTurn}
+                title="Send to the running Codex turn">Steer</Button>}
+            {stopTurn && <IconButton label="Stop turn" onClick={stopTurn}><Square size={12} fill="currentColor" /></IconButton>}
+            <Tooltip text={queueBlocked ? "Queueing is unavailable" : sendLabel}><button className="send-button" type="submit"
+              aria-label={sendLabel} disabled={draftUnavailable || (!steerByDefault && (!permissionMode || queueBlocked))}>
+              {steerByDefault ? <CornerUpRight size={18} /> : queueing ? <ListPlus size={18} /> : <ArrowUp size={20} />}
+            </button></Tooltip>
           </div>
         </div>
       </form>

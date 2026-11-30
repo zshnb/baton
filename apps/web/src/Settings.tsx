@@ -8,12 +8,17 @@ import { Collapsible, Dialog, DialogClose } from "./components/ui/Overlays.tsx";
 import { useNotify } from "./components/ui/Feedback.tsx";
 import { PathInput } from "./components/ui/PathInput.tsx";
 import { currentTheme, setTheme, themes, type Theme } from "./theme.ts";
-import type { LoginState, Provider, ProviderSettings, ProviderStatus, ProvidersResponse } from "./types.ts";
+import type { LoginState, Provider, ProviderSettings, ProviderStatus, ProvidersResponse, QueueMode } from "./types.ts";
 import { providerIds as providers } from "./types.ts";
 
 const permissionOptions = [
   { value: "auto", label: "Auto", detail: "Uses the agent’s standard safety checks and asks for approval when required.", icon: <ShieldCheck size={15} aria-hidden="true" /> },
   { value: "full-access", label: "Full Access", detail: "Uses your account permissions and skips tool approvals.", icon: <ShieldAlert size={15} aria-hidden="true" />, tone: "danger" },
+] as const;
+const queueOptions = [
+  { value: "queue", label: "Queue", detail: "Send follow-ups in order after the current turn succeeds." },
+  { value: "steer", label: "Prefer Steer", detail: "Steer the running Codex turn when possible. Queue other follow-ups." },
+  { value: "off", label: "Off", detail: "Keep new follow-ups in the composer while a turn is running." },
 ] as const;
 const authNames: Record<string, string> = { chatgpt: "ChatGPT account", "claude.ai": "Claude account", apiKey: "API key", amazonBedrock: "Amazon Bedrock", gcp: "Google Cloud", local: "Local Antigravity account" };
 const accountTypes = [
@@ -43,7 +48,7 @@ function Shortcuts({ modifier }: { modifier: string }) {
   const groups = [
     { title: "Threads & Projects", entries: [["New thread", mod, "N"], ["Open project", mod, "O"]] },
     { title: "Navigation", entries: [["Toggle sidebar", mod, mod === "⌘" ? "⇧" : "Shift", "S"], ["Open settings", mod, ","], ["Close dialog or menu", "Esc"]] },
-    { title: "Composer", entries: [["Send message", "Enter"], ["Insert line break", "Shift", "Enter"]] },
+    { title: "Composer", entries: [["Submit message", "Enter"], ["Insert line break", "Shift", "Enter"]] },
   ];
   return <>{groups.map(({ title, entries }) => <section className="settings-card" key={title}>
     <h3>{title}</h3>
@@ -54,12 +59,14 @@ function Shortcuts({ modifier }: { modifier: string }) {
   </section>)}</>;
 }
 
-export function Settings({ close, onChanged, modifier, permissionMode, onPermissionChanged }: {
+export function Settings({ close, onChanged, modifier, permissionMode, onPermissionChanged, queueMode, onQueueModeChanged }: {
   close: () => void;
   onChanged: () => void;
   modifier: string;
   permissionMode: PermissionMode | null;
   onPermissionChanged: (mode: PermissionMode) => void;
+  queueMode: QueueMode | null;
+  onQueueModeChanged: (mode: QueueMode) => void;
 }) {
   const notify = useNotify();
   const probeIds = useRef({ codex: 0, antigravity: 0, claude: 0 });
@@ -71,7 +78,7 @@ export function Settings({ close, onChanged, modifier, permissionMode, onPermiss
   const [statuses, setStatuses] = useState<Partial<Record<Provider, ProviderStatus>>>({});
   const [checking, setChecking] = useState<Partial<Record<Provider, boolean>>>({});
   const [probeErrors, setProbeErrors] = useState<Partial<Record<Provider, string>>>({});
-  const [pending, setPending] = useState<"instant" | "paths" | "login" | "permission">();
+  const [pending, setPending] = useState<"instant" | "paths" | "login" | "permission" | "queue">();
   const [appearance, setAppearance] = useState(currentTheme);
   const [appearancePending, setAppearancePending] = useState(false);
   const [systemDark, setSystemDark] = useState(() => matchMedia("(prefers-color-scheme: dark)").matches);
@@ -134,6 +141,18 @@ export function Settings({ close, onChanged, modifier, permissionMode, onPermiss
       onPermissionChanged(saved.permissionMode);
     } catch (failure) {
       notify({ title: "Could not change permission mode", description: errorText(failure), type: "error" });
+    } finally { operation.current = false; setPending(undefined); }
+  }
+
+  async function changeQueueMode(mode: QueueMode) {
+    if (operation.current) return;
+    operation.current = true;
+    setPending("queue");
+    try {
+      const saved = await api<{ queueMode: QueueMode }>("/queue-mode", { queueMode: mode });
+      onQueueModeChanged(saved.queueMode);
+    } catch (failure) {
+      notify({ title: "Could not change queue mode", description: errorText(failure), type: "error" });
     } finally { operation.current = false; setPending(undefined); }
   }
 
@@ -274,6 +293,15 @@ export function Settings({ close, onChanged, modifier, permissionMode, onPermiss
                 options={permissionOptions} disabled={!!pending} onChange={(mode) => void changePermission(mode)} />
             </div>
             <p className="settings-help">Applies the next time you send a message in any conversation.</p>
+          </section>
+          <section className="settings-card">
+            <div className="settings-card-head">
+              <h3 id="queue-heading">Queue mode</h3>
+              <Select label="Queue mode" labelledBy="queue-heading" value={queueMode} options={queueOptions}
+                placeholder="Choose a mode" disabled={!!pending} onChange={(mode) => void changeQueueMode(mode)} />
+            </div>
+            <p className="settings-help">{queueOptions.find(({ value }) => value === queueMode)?.detail
+              ?? "Controls what Enter and the send button do during a turn."}</p>
           </section>
           <section className="settings-card">
             <div className="settings-card-head"><h3>Workspace</h3><span className="provider-status" data-tone="connected"><i className="provider-dot" data-tone="connected" /> Local</span></div>

@@ -3,14 +3,15 @@ import { chmodSync, mkdirSync } from "node:fs";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import type { NativeTranscriptTurn, PermissionMode } from "@baton/harness";
-import type { Activity, Change, ImageAttachment, NativeSessionRecord, Opened, Project, Provider, ProviderSettings, Thread, Turn, Workspace } from "../src/types.ts";
+import type { Activity, Change, ImageAttachment, NativeSessionRecord, Opened, Project, Provider, ProviderSettings, QueueMode, SteeredMessage, Thread, Turn, Workspace } from "../src/types.ts";
 
 export type StoredImage = ImageAttachment & { data: Uint8Array };
-type TurnRow = Omit<Turn, "activities" | "changes" | "external" | "images"> & {
+type TurnRow = Omit<Turn, "activities" | "changes" | "external" | "images" | "steers"> & {
   activities: string;
   changes: string;
   external: number | null;
   images: string;
+  steers: string;
 };
 type NativeOrigin = {
   id: string;
@@ -67,6 +68,9 @@ export class Store {
       CREATE TABLE IF NOT EXISTS permissions (
         id INTEGER PRIMARY KEY CHECK (id = 1), mode TEXT NOT NULL CHECK (mode IN ('auto', 'full-access'))
       );
+      CREATE TABLE IF NOT EXISTS queue_preferences (
+        id INTEGER PRIMARY KEY CHECK (id = 1), mode TEXT NOT NULL CHECK (mode IN ('queue', 'steer', 'off'))
+      );
       CREATE TABLE IF NOT EXISTS harness_sessions (
         threadId TEXT NOT NULL REFERENCES threads(id), provider TEXT NOT NULL, profile TEXT NOT NULL,
         nativeSessionId TEXT NOT NULL, throughTurnId TEXT REFERENCES turns(id), forkedThroughNativeTurnId TEXT,
@@ -80,6 +84,9 @@ export class Store {
     `);
     this.#db.exec("BEGIN IMMEDIATE");
     try {
+      const turnColumns = new Set(this.#db.prepare("PRAGMA table_info(turns)").all().map(({ name }) => name));
+      if (!turnColumns.has("reasoning")) this.#db.exec("ALTER TABLE turns ADD COLUMN reasoning TEXT NOT NULL DEFAULT ''");
+      if (!turnColumns.has("steers")) this.#db.exec("ALTER TABLE turns ADD COLUMN steers TEXT NOT NULL DEFAULT '[]'");
       const sessionColumns = this.#db.prepare("PRAGMA table_info(harness_sessions)").all();
       if (!sessionColumns.some(({ name }) => name === "forkedThroughNativeTurnId")) {
         this.#db.exec("ALTER TABLE harness_sessions ADD COLUMN forkedThroughNativeTurnId TEXT");
@@ -108,6 +115,15 @@ export class Store {
 
   savePermissionMode(mode: PermissionMode): void {
     this.#db.prepare("INSERT OR REPLACE INTO permissions VALUES (1, ?)").run(mode);
+  }
+
+  queueMode(): QueueMode {
+    const mode = this.#db.prepare("SELECT mode FROM queue_preferences WHERE id = 1").get()?.mode;
+    return mode === "steer" || mode === "off" ? mode : "queue";
+  }
+
+  saveQueueMode(mode: QueueMode): void {
+    this.#db.prepare("INSERT OR REPLACE INTO queue_preferences VALUES (1, ?)").run(mode);
   }
 
   providerSettings(provider: Provider): Partial<ProviderSettings> {
@@ -147,12 +163,14 @@ export class Store {
       WHERE threadId = ? ORDER BY turns.rowid
     `)
       .all(threadId) as TurnRow[];
-    return rows.map(({ external, images, ...row }) => ({
+    return rows.map(({ external, images, steers, reasoning, ...row }) => ({
       ...row,
       activities: JSON.parse(row.activities) as Activity[],
       changes: JSON.parse(row.changes) as Change[],
       ...(external ? { external: true as const } : {}),
       ...(images !== "[]" ? { images: JSON.parse(images) as ImageAttachment[] } : {}),
+      ...(steers !== "[]" ? { steers: JSON.parse(steers) as SteeredMessage[] } : {}),
+      ...(reasoning ? { reasoning } : {}),
     }));
   }
 
@@ -362,12 +380,16 @@ export class Store {
     }
   }
 
+  saveSteers(turn: Turn): void {
+    this.#db.prepare("UPDATE turns SET steers = ? WHERE id = ?").run(JSON.stringify(turn.steers ?? []), turn.id);
+  }
+
   finish(turn: Turn, session?: NativeSessionRecord, origin?: { wirePrompt: string; nativeKey?: string }): void {
     this.#db.exec("BEGIN IMMEDIATE");
     try {
       this.#db.prepare(`
-        UPDATE turns SET answer = ?, activities = ?, changes = ?, status = ?, error = ?, completedAt = ? WHERE id = ?
-      `).run(turn.answer, JSON.stringify(turn.activities), JSON.stringify(turn.changes), turn.status,
+        UPDATE turns SET answer = ?, reasoning = ?, steers = ?, activities = ?, changes = ?, status = ?, error = ?, completedAt = ? WHERE id = ?
+      `).run(turn.answer, turn.reasoning ?? "", JSON.stringify(turn.steers ?? []), JSON.stringify(turn.activities), JSON.stringify(turn.changes), turn.status,
         turn.error, turn.completedAt, turn.id);
       if (session && turn.status === "completed") {
         this.saveNativeSession({ ...session, throughTurnId: turn.id });

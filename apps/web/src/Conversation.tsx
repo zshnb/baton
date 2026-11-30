@@ -5,8 +5,8 @@ import { CircleHelp, Copy, FileCode2, GitCompareArrows, ListChecks, LoaderCircle
 import { Button, IconButton, Input, RadioChoices, Select } from "./components/ui/Controls.tsx";
 import { Collapsible } from "./components/ui/Overlays.tsx";
 import { useCopy } from "./components/ui/Feedback.tsx";
-import { apiUrl } from "./client.ts";
-import type { Interaction, Provider, Turn } from "./types.ts";
+import { apiUrl, streamCommandOutput } from "./client.ts";
+import type { CommandOutput, Interaction, Provider, Turn } from "./types.ts";
 import { Stat, totals } from "./Diff.tsx";
 
 export const providerName: Record<Provider, string> = { codex: "Codex", antigravity: "Antigravity", claude: "Claude Code" };
@@ -108,6 +108,39 @@ const markdownComponents: Components = {
 
 export type PendingTurn = Turn & { imagePreviews: { name: string; src: string }[] };
 
+function CommandLog({ turnId, commandId }: { turnId: string; commandId: string }) {
+  const [output, setOutput] = useState<CommandOutput>();
+  const [error, setError] = useState("");
+  const scroll = useRef<HTMLPreElement>(null);
+  const follow = useRef(true);
+  useEffect(() => {
+    const controller = new AbortController();
+    void (async () => {
+      try {
+        for await (const value of streamCommandOutput(turnId, commandId, controller.signal)) {
+          if (!controller.signal.aborted) setOutput(value);
+        }
+      } catch (failure) {
+        if (!controller.signal.aborted) setError(failure instanceof Error ? failure.message : String(failure));
+      }
+    })();
+    return () => controller.abort();
+  }, [turnId, commandId]);
+  useEffect(() => {
+    if (follow.current && scroll.current) scroll.current.scrollTop = scroll.current.scrollHeight;
+  }, [output]);
+  return <>
+    {output?.truncated && <div className="activity-note">Showing the latest output.</div>}
+    {output?.text && <pre ref={scroll} tabIndex={0} aria-label="Command output" onScroll={(event) => {
+      const element = event.currentTarget;
+      follow.current = element.scrollHeight - element.scrollTop - element.clientHeight < 30;
+    }}>{output.text}</pre>}
+    {error || !output?.text ? <div className="activity-note" role="status">
+      {error || (output?.finished ? "No command output." : "Waiting for output…")}
+    </div> : null}
+  </>;
+}
+
 export function Conversation({ turns, pending, selectedDiff, interactions, respond, showDiff, opening, retryCodex }: {
   turns: Turn[];
   pending?: PendingTurn;
@@ -154,6 +187,13 @@ export function Conversation({ turns, pending, selectedDiff, interactions, respo
               {turn.prompt && <div className="bubble">{turn.prompt}</div>}
               <div className="user-meta"><time dateTime={new Date(turn.createdAt).toISOString()}>{clock.format(turn.createdAt)}</time>
                 {turn.prompt && <CopyButton text={turn.prompt} label="Copy message" />}</div>
+              {turn.steers?.map(({ id, prompt, createdAt }) => <div key={id} className="steered-message">
+                <div className="bubble">{prompt}</div>
+                <div className="user-meta"><span>Steered</span>
+                  <time dateTime={new Date(createdAt).toISOString()}>{clock.format(createdAt)}</time>
+                  <CopyButton text={prompt} label="Copy steered message" />
+                </div>
+              </div>)}
             </div>
             <div className="message-assistant">
               <div className="assistant-content">
@@ -166,11 +206,20 @@ export function Conversation({ turns, pending, selectedDiff, interactions, respo
                     <GitCompareArrows size={14} /><Stat {...totals(turn.changes)} />
                   </button>}
                 </div>
+                {!!turn.reasoning && <Collapsible className="activity activity-group" label="Thinking">
+                  <div className="thinking markdown"><Markdown skipHtml components={markdownComponents}>{turn.reasoning}</Markdown></div>
+                </Collapsible>}
                 {turn.activities.length > 0 && (
                   <Collapsible className="activity activity-group"
-                    label={<><Wrench size={14} /><span>Worked on {turn.activities.length} {turn.activities.length === 1 ? "step" : "steps"}</span></>}>
+                    label={<><Wrench size={14} /><span>{turn.activities.length} {turn.activities.length === 1 ? "step" : "steps"}</span></>}>
                     <div className="activities">{turn.activities.map((activity, index) => {
                       const Icon = activityIcon[activity.kind];
+                      if (activity.commandId) return (
+                        <Collapsible className="activity" key={activity.commandId}
+                          label={<><Icon size={14} /><span>{activity.label}</span></>}>
+                          <CommandLog turnId={turn.id} commandId={activity.commandId} />
+                        </Collapsible>
+                      );
                       return activity.detail ? (
                         <Collapsible className="activity" key={index} label={<><Icon size={14} /><span>{activity.label}</span></>}>
                           <pre>{activity.detail}</pre>

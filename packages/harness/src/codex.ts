@@ -282,6 +282,8 @@ class HarnessSessionCodex extends Session {
   #reasoning?: string;
   #turnId?: string;
   #start?: Promise<unknown>;
+  #summaryParts = new Set<string>();
+  #summaryItems = new Set<string>();
 
   constructor(rpc: JsonlRpc, id: string) {
     super(rpc, id);
@@ -310,6 +312,8 @@ class HarnessSessionCodex extends Session {
 
   protected async begin(input: TurnInput): Promise<void> {
     this.#turnId = undefined;
+    this.#summaryParts.clear();
+    this.#summaryItems.clear();
     const text = formatTurnPrompt(input);
     const request = this.rpc.request("turn/start", {
       threadId: this.nativeSessionId,
@@ -330,6 +334,27 @@ class HarnessSessionCodex extends Session {
     } finally {
       this.#start = undefined;
     }
+  }
+
+  async steer(prompt: string): Promise<void> {
+    if (this.active && !this.#turnId) await this.#start;
+    const expectedTurnId = this.#turnId;
+    if (!this.active || !expectedTurnId) throw new Error("The Codex turn has ended.");
+    const { turnId } = z.object({ turnId: z.string() }).parse(await this.rpc.request("turn/steer", {
+      threadId: this.nativeSessionId,
+      expectedTurnId,
+      input: [{ type: "text", text: prompt, text_elements: [] }],
+    }));
+    if (turnId !== expectedTurnId) throw new Error("Codex acknowledged a different turn.");
+  }
+
+  #summary(text: string, itemId: string, index: unknown): void {
+    if (!text) return;
+    const part = `${itemId}:${index}`;
+    const separator = this.#summaryParts.size && !this.#summaryParts.has(part) ? "\n\n" : "";
+    this.#summaryParts.add(part);
+    this.#summaryItems.add(itemId);
+    this.emit({ kind: "reasoning", text: separator + text });
   }
 
   async interrupt(): Promise<void> {
@@ -359,10 +384,10 @@ class HarnessSessionCodex extends Session {
     if (typeof params.delta === "string") {
       if (method === "item/agentMessage/delta") {
         this.emit({ kind: "assistant_text", text: params.delta });
-      } else if (method.startsWith("item/reasoning/")) {
-        this.emit({ kind: "reasoning", text: params.delta });
-      } else if (method === "item/commandExecution/outputDelta") {
-        this.emit({ kind: "command", label: "Command output", data: params });
+      } else if (method === "item/reasoning/summaryTextDelta" && typeof params.itemId === "string") {
+        this.#summary(params.delta, params.itemId, params.summaryIndex);
+      } else if (method === "item/commandExecution/outputDelta" && typeof params.itemId === "string") {
+        this.emit({ kind: "command_output", commandId: params.itemId, text: params.delta });
       }
     }
     if (method === "turn/plan/updated") {
@@ -371,12 +396,24 @@ class HarnessSessionCodex extends Session {
       this.emit({ kind: "file_change", label: "Patch updated", data: params });
     } else if (method === "item/started" || method === "item/completed") {
       const item = z.looseObject({ type: z.string() }).parse(params.item);
+      if (item.type === "reasoning" && method === "item/completed" && typeof item.id === "string" && !this.#summaryItems.has(item.id)) {
+        const summary = z.array(z.string()).safeParse(item.summary);
+        if (summary.success) this.#summary(summary.data.join("\n\n"), item.id, 0);
+      }
       if (["userMessage", "agentMessage", "reasoning"].includes(item.type)) return;
       const kind = item.type === "commandExecution" ? "command" : item.type === "fileChange" ? "file_change" : "tool";
       const label = kind === "command" && typeof item.command === "string" ? `Command: ${item.command}`
         : typeof item.tool === "string" ? item.tool
         : item.type.replace(/([a-z])([A-Z])/g, "$1 $2").replace(/^./, (first) => first.toUpperCase());
-      this.emit({ kind, label, data: { phase: method.split("/")[1], ...item } });
+      if (kind === "command" && typeof item.id === "string") {
+        const { aggregatedOutput, ...metadata } = item;
+        if (method === "item/completed" && typeof aggregatedOutput === "string" && aggregatedOutput) {
+          this.emit({ kind: "command_output", commandId: item.id, text: aggregatedOutput, fallback: true });
+        }
+        this.emit({ kind, label, commandId: item.id, commandFinished: method === "item/completed", data: { phase: method.split("/")[1], ...metadata } });
+      } else {
+        this.emit({ kind, label, data: { phase: method.split("/")[1], ...item } });
+      }
     }
   }
 

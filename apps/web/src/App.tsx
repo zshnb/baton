@@ -5,15 +5,15 @@ import { open as pickFolder } from "@tauri-apps/plugin-dialog";
 import { ChevronDown, ChevronRight, FolderGit2, FolderOpen, GitBranch, GitCompareArrows, History, LoaderCircle, PanelLeftClose, PanelLeftOpen, Plus, Settings2, Trash2, X } from "lucide-react";
 import { api, ApiError, streamTurn } from "./client.ts";
 import { Composer, reasoningEffort, selectedModel, type ModelSelection } from "./Composer.tsx";
-import { BatonMark, Conversation, type PendingTurn } from "./Conversation.tsx";
+import { BatonMark, Conversation, providerName, type PendingTurn } from "./Conversation.tsx";
 import { Diff, Stat, totals } from "./Diff.tsx";
 import { Button, IconButton, Input, Tooltip } from "./components/ui/Controls.tsx";
 import { Dialog, DialogClose } from "./components/ui/Overlays.tsx";
 import { NativeSessions } from "./NativeSessions.tsx";
 import { Settings } from "./Settings.tsx";
 import { encodeImage, fileImageType, maxImageBytes, maxImages } from "./images.ts";
-import type { Catalog, Interaction, NativeSyncResult, Opened, Project, Provider, Thread, Turn, Workspace } from "./types.ts";
-import { providerIds } from "./types.ts";
+import type { Catalog, Interaction, NativeSyncResult, Opened, Project, Provider, QueueMode, Thread, Turn, Workspace } from "./types.ts";
+import { providerIds, updateCommand } from "./types.ts";
 
 const empty: Workspace = { projects: [], threads: [] };
 const lastThread = "baton.lastThread";
@@ -25,7 +25,29 @@ const message = (error: unknown) => error instanceof Error ? error.message : Str
 const mac = /Mac/.test(navigator.platform);
 const modifier = mac ? "⌘" : "Ctrl+";
 const shortcut = (key: string) => <span className="tooltip-keys"><kbd>{mac ? "⌘" : "Ctrl"}</kbd><kbd>{key}</kbd></span>;
-type ThreadRuns = Partial<Record<string, { pending: PendingTurn } | { turnId: string; requests: Interaction[]; activity?: string }>>;
+type RunningTurn = {
+  turnId: string; provider: Provider; requests: Interaction[]; activity?: string; steerable?: boolean;
+};
+type ThreadRuns = Partial<Record<string, { pending: PendingTurn } | RunningTurn>>;
+type OutgoingTurn = {
+  id: string;
+  text: string;
+  files: File[];
+  originalImages?: Turn["images"];
+  input: {
+    threadId: string;
+    projectId: string;
+    provider: Provider;
+    prompt: string;
+    model: string;
+    modelLabel: string;
+    permissionMode: PermissionMode;
+    reasoning?: string;
+    resumeCodexThread?: string;
+    retryTurnId?: string;
+  };
+};
+type Queues = Partial<Record<string, OutgoingTurn[]>>;
 const tooManyImages = (files: File[]) => files.length > maxImages || files.reduce((total, file) => total + file.size, 0) > maxImageBytes;
 const imageLimit = "Attach up to 4 images, 5 MB in total.";
 
@@ -166,6 +188,7 @@ export function App() {
   const [imageDrafts, setImageDrafts] = useState<Record<string, File[]>>({});
   const [model, setModel] = useState<ModelSelection>({ provider: "codex", model: "" });
   const [permissionMode, setPermissionMode] = useState<PermissionMode | null>(null);
+  const [queueMode, setQueueMode] = useState<QueueMode | null>(null);
   const [catalog, setCatalog] = useState<{ id: string; value: Catalog }>();
   const [modelRevision, setModelRevision] = useState(0);
   const [collapsed, setCollapsed] = useState(() => window.innerWidth < 720);
@@ -178,7 +201,12 @@ export function App() {
   const [deleting, setDeleting] = useState<string | null>(null);
   const [moving, setMoving] = useState<string | null>(null);
   const [runs, setRuns] = useState<ThreadRuns>({});
+  const [queues, setQueues] = useState<Queues>({});
+  const queueRef = useRef<Queues>({});
+  const [steeringIds, setSteeringIds] = useState<Partial<Record<string, string>>>({});
+  const steering = useRef(new Map<string, Promise<void>>());
   const inFlight = useRef(new Set<string>());
+  const stopRequested = useRef(new Set<string>());
   const creatingThread = useRef(false);
   const selectedThread = useRef(selected);
   const permissionRequest = useRef(0);
@@ -189,15 +217,23 @@ export function App() {
   const sending = !!sendState;
   const run = sendState && "turnId" in sendState ? sendState : undefined;
   const pending = sendState && "pending" in sendState ? sendState.pending : undefined;
+  const queued = queues[current.id] ?? [];
+  const steeringId = steeringIds[current.id];
   const deletingCurrent = deleting === current.id;
   const composerLocked = deletingCurrent || moving === current.id || !records[current.id];
   const draft = drafts[current.id] ?? "";
+  const routedDraft = routePrompt(draft.trim());
   const draftImages = imageDrafts[current.id] ?? [];
   const setDraft = (value: string) => setDrafts((state) => ({ ...state, [current.id]: value }));
   const setSendError = (value: string) => setSendErrors((state) => ({ ...state, [current.id]: value }));
   const visibleError = error || sendErrors[current.id];
   const models = catalog?.id === project.id ? catalog.value : undefined;
   const turns = records[current.id] ?? noTurns;
+  const canSteerDraft = !!(run?.steerable && routedDraft.prompt && !draftImages.length
+    && (!routedDraft.provider || routedDraft.provider === run.provider));
+  const steerByDefault = queueMode === "steer" && canSteerDraft && (routedDraft.provider ?? model.provider) === run?.provider
+    && (model.provider !== run.provider || !model.model || model.model === turns.at(-1)?.model);
+  const queueing = sending || queued.length > 0;
   const latest = turns.findLast((turn) => turn.changes.length) ?? turns.at(-1);
   const viewed = drawer === "latest" ? latest : turns.find(({ id }) => id === drawer);
   const overlay = mac && isTauri();
@@ -226,6 +262,14 @@ export function App() {
       window.removeEventListener("baton:focus", refreshPermission);
     };
   }, [refreshPermission]);
+
+  useEffect(() => {
+    let cancelled = false;
+    void api<{ queueMode: QueueMode }>("/queue-mode").then(({ queueMode }) => {
+      if (!cancelled) setQueueMode((previous) => previous ?? queueMode);
+    }).catch(() => {});
+    return () => { cancelled = true; };
+  }, []);
 
   function setThread(thread: Thread) {
     selectedThread.current = thread.id;
@@ -403,6 +447,7 @@ export function App() {
       setDrafts(({ [thread.id]: removed, ...state }) => state);
       setImageDrafts(({ [thread.id]: removed, ...state }) => state);
       setSendErrors(({ [thread.id]: removed, ...state }) => state);
+      updateQueue(thread.id, () => []);
       if (selectedThread.current === thread.id) {
         const remaining = workspace.threads.filter(({ id }) => id !== thread.id);
         const next = remaining.find(({ projectId }) => projectId === thread.projectId) ?? remaining[0] ?? emptyThread;
@@ -413,7 +458,7 @@ export function App() {
   }
 
   async function moveThread(projectId: string) {
-    if (moving || inFlight.current.has(current.id) || deletingCurrent || projectId === project.id) return;
+    if (moving || inFlight.current.has(current.id) || queueRef.current[current.id]?.length || deletingCurrent || projectId === project.id) return;
     setMoving(current.id);
     setError("");
     try {
@@ -442,13 +487,39 @@ export function App() {
     setSendError("");
   }
 
-  async function send(retry?: { turn: Turn; nativeSessionId: string }) {
+  function updateQueue(id: string, update: (items: OutgoingTurn[]) => OutgoingTurn[]) {
+    const { [id]: previous, ...rest } = queueRef.current;
+    const items = update(previous ?? []);
+    queueRef.current = items.length ? { ...rest, [id]: items } : rest;
+    setQueues(queueRef.current);
+  }
+
+  function startNext(threadId: string, confirmedPermission?: PermissionMode) {
+    const next = queueRef.current[threadId]?.[0];
+    if (!next || inFlight.current.has(threadId)) return;
+    updateQueue(threadId, (items) => items.slice(1));
+    const job = confirmedPermission ? { ...next, input: { ...next.input, permissionMode: confirmedPermission } } : next;
+    void runMessage(job, true);
+  }
+
+  function send(retry?: { turn: Turn; nativeSessionId: string }) {
     const text = retry?.turn.prompt ?? draft.trim();
     const sentFiles = retry ? [] : draftImages;
     const hasImages = !!(retry ? retry.turn.images?.length : sentFiles.length);
-    if (inFlight.current.has(current.id) || deletingCurrent || moving === current.id || (!text && !hasImages)) return;
-    if (noThread) return;
-    if (!records[current.id]) return;
+    if (composerLocked || noThread || steering.current.has(current.id) || (!text && !hasImages)) return;
+    const waiting = queueRef.current[current.id] ?? [];
+    const queueing = inFlight.current.has(current.id) || waiting.length > 0;
+    if (retry && queueing) return;
+    if (queueing && (queueMode === "off" || !queueMode)) {
+      setSendError(queueMode === "off" ? "Queueing is off. Your message is still in the composer."
+        : "Open Settings to choose a queue mode.");
+      return;
+    }
+    // shortcut: queues live in the window and hold files in memory, persist them if they need to survive restarts.
+    if (waiting.length >= 10) {
+      setSendError("This thread already has 10 queued messages.");
+      return;
+    }
     if (!permissionMode) {
       setSendError("Open Settings to check the global permission mode before sending a message.");
       return;
@@ -467,33 +538,70 @@ export function App() {
       : provider === model.provider ? model : { provider, model: "" };
     const chosen = retry ? undefined : selectedModel(models, selection);
     if (!prompt && !hasImages) return;
-    const imagePreviews = sentFiles.map((file) => ({ name: file.name, src: URL.createObjectURL(file) }));
     const modelLabel = retry?.turn.modelLabel ?? chosen?.label ?? "Default model";
-    const pending: PendingTurn = {
-      id: `pending:${current.id}`, parentId: turns.at(-1)?.id ?? null, threadId: current.id, provider,
-      model: chosen?.id ?? selection.model, modelLabel, prompt, images: retry?.turn.images, imagePreviews,
-      answer: "", activities: [], changes: [], status: "running", error: null, createdAt: Date.now(), completedAt: null,
+    const job: OutgoingTurn = {
+      id: crypto.randomUUID(), text, files: sentFiles, originalImages: retry?.turn.images,
+      input: {
+        threadId: current.id, projectId: project.id, provider, prompt, model: chosen?.id ?? selection.model,
+        modelLabel, permissionMode, reasoning: provider !== "antigravity" ? reasoningEffort(chosen, selection.reasoning) : undefined,
+        resumeCodexThread: retry?.nativeSessionId, retryTurnId: retry?.turn.id,
+      },
     };
-    inFlight.current.add(current.id);
     setModel(selection);
-    setRuns((state) => ({ ...state, [current.id]: { pending } }));
     setError("");
     setSendError("");
     if (!retry) {
       setDraft("");
       if (sentFiles.length) setImageDrafts(({ [current.id]: sent, ...state }) => state);
     }
+    if (queueing) updateQueue(current.id, (items) => [...items, job]);
+    else void runMessage(job);
+  }
+
+  function steer(job?: OutgoingTurn) {
+    const threadId = current.id;
+    const { prompt, provider } = job?.input ?? routedDraft;
+    if (!run?.steerable || (provider && provider !== run.provider) || !prompt || (job?.files ?? draftImages).length
+      || steering.current.has(threadId) || composerLocked) return;
+    setSendError("");
+    setSteeringIds((state) => ({ ...state, [threadId]: job?.id ?? "draft" }));
+    const task = api(`/turns/${run.turnId}/steer`, { prompt }).then(() => {
+      if (job) updateQueue(threadId, (items) => items.filter(({ id }) => id !== job.id));
+      else setDrafts((state) => state[threadId] === draft ? { ...state, [threadId]: "" } : state);
+    }).catch((failure) => setSendError(message(failure))).finally(() => {
+      steering.current.delete(threadId);
+      setSteeringIds(({ [threadId]: sent, ...state }) => state);
+    });
+    steering.current.set(threadId, task);
+  }
+
+  async function runMessage(job: OutgoingTurn, fromQueue = false) {
+    const { input, files, originalImages } = job;
+    const { threadId, provider, model, modelLabel, prompt, retryTurnId } = input;
+    const imagePreviews = files.map((file) => ({ name: file.name, src: URL.createObjectURL(file) }));
+    const pending: PendingTurn = {
+      id: `pending:${threadId}`, parentId: null, threadId, provider, model, modelLabel, prompt, images: originalImages, imagePreviews,
+      answer: "", activities: [], changes: [], status: "running", error: null, createdAt: Date.now(), completedAt: null,
+    };
+    inFlight.current.add(threadId);
+    setRuns((state) => ({ ...state, [threadId]: { pending } }));
+    setSendErrors((state) => ({ ...state, [threadId]: "" }));
     let turnId = "";
+    let completed = false;
     const update = (produce: (turns: Turn[]) => Turn[]) =>
-      setRecords((state) => ({ ...state, [current.id]: produce(state[current.id] ?? []) }));
+      setRecords((state) => ({ ...state, [threadId]: produce(state[threadId] ?? []) }));
+    const updateTurn = (produce: (turn: Turn) => Turn) =>
+      update((turns) => turns.map((turn) => turn.id === turnId ? produce(turn) : turn));
+    const updateRun = (produce: (run: RunningTurn) => RunningTurn) =>
+      setRuns((state) => {
+        const active = state[threadId];
+        if (!active || !("turnId" in active) || active.turnId !== turnId) return state;
+        const next = produce(active);
+        return next === active ? state : { ...state, [threadId]: next };
+      });
     try {
       await streamTurn({
-        threadId: current.id, projectId: project.id, provider, prompt, model: pending.model,
-        modelLabel, permissionMode,
-        reasoning: provider !== "antigravity" ? reasoningEffort(chosen, selection.reasoning) : undefined,
-        resumeCodexThread: retry?.nativeSessionId,
-        retryTurnId: retry?.turn.id,
-        images: sentFiles.length ? await Promise.all(sentFiles.map(encodeImage)) : undefined,
+        ...input, images: files.length ? await Promise.all(files.map(encodeImage)) : undefined,
       }, (event) => {
         switch (event.type) {
           case "history":
@@ -501,57 +609,68 @@ export function App() {
             break;
           case "turn":
             turnId = event.turn.id;
-            setRuns((state) => ({ ...state, [current.id]: { turnId: event.turn.id, requests: [] } }));
+            setRuns((state) => ({ ...state, [threadId]: { turnId: event.turn.id, provider, requests: [] } }));
             update((value) => [...value, event.turn]);
             break;
           case "text":
-            update((value) => value.map((turn) => turn.id === turnId ? { ...turn, answer: turn.answer + event.text } : turn));
+            updateTurn((turn) => ({ ...turn, answer: turn.answer + event.text }));
+            break;
+          case "reasoning":
+            updateTurn((turn) => ({ ...turn, reasoning: (turn.reasoning ?? "") + event.text }));
+            break;
+          case "command":
+            updateTurn((turn) => ({ ...turn, activities: updateCommand(turn.activities, event.activity) }));
+            break;
+          case "steerable":
+            updateRun((active) => ({ ...active, steerable: event.enabled }));
+            break;
+          case "steer":
+            updateTurn((turn) => ({ ...turn, steers: [...(turn.steers ?? []), event.message] }));
             break;
           case "activity":
-            setRuns((state) => {
-              const active = state[current.id];
-              return active && "turnId" in active && active.turnId === turnId && active.activity !== event.label
-                ? { ...state, [current.id]: { ...active, activity: event.label } } : state;
-            });
+            updateRun((active) => active.activity === event.label ? active : { ...active, activity: event.label });
             break;
           case "interaction":
           case "resolved":
-            setRuns((state) => {
-              const active = state[current.id];
-              if (!active || !("turnId" in active)) return state;
-              const requests = event.type === "interaction" ? [...active.requests, event.interaction]
-                : active.requests.filter(({ requestId }) => requestId !== event.requestId);
-              return { ...state, [current.id]: { ...active, requests } };
-            });
+            updateRun((active) => ({ ...active, requests: event.type === "interaction"
+              ? [...active.requests, event.interaction] : active.requests.filter(({ requestId }) => requestId !== event.requestId) }));
             break;
           case "finished":
-            update((value) => value.map((turn) => turn.id === turnId ? event.turn : turn));
-            if (event.turn.status === "completed" && isTauri() && window.Notification.permission !== "denied") {
+            updateTurn(() => event.turn);
+            completed = event.turn.status === "completed";
+            if (completed && isTauri() && window.Notification.permission !== "denied") {
               new window.Notification("Baton", { body: "Your reply is ready." });
             }
             break;
         }
       });
-      const updated = (await api<Workspace>("")).threads.find(({ id }) => id === current.id);
-      if (updated) setWorkspace((state) => ({
-        ...state, threads: state.threads.map((thread) => thread.id === updated.id ? updated : thread),
-      }));
+      void api<Workspace>("").then(({ threads }) => {
+        const updated = threads.find(({ id }) => id === threadId);
+        if (updated) setWorkspace((state) => ({
+          ...state, threads: state.threads.map((thread) => thread.id === updated.id ? updated : thread),
+        }));
+      }).catch(() => {});
     } catch (failure) {
-      setSendError(message(failure));
+      setSendErrors((state) => ({ ...state, [threadId]: message(failure) }));
       if (failure instanceof ApiError && failure.code === "permission_mode_changed") void refreshPermission();
       if (turnId) {
-        try { const latest = await api<Turn[]>(`/threads/${current.id}`); update(() => latest); }
+        try { const latest = await api<Turn[]>(`/threads/${threadId}`); update(() => latest); }
         catch { /* Preserve the output already streamed when the local service is gone. */ }
-      } else if (!retry) {
-        setDrafts((state) => ({ ...state, [current.id]: [text, state[current.id]].filter(Boolean).join("\n\n") }));
-        if (sentFiles.length) setImageDrafts((state) => ({
-          ...state, [current.id]: [...sentFiles, ...(state[current.id] ?? [])],
+      } else if (fromQueue) {
+        updateQueue(threadId, (items) => [job, ...items]);
+      } else if (!retryTurnId) {
+        setDrafts((state) => ({ ...state, [threadId]: [job.text, state[threadId]].filter(Boolean).join("\n\n") }));
+        if (files.length) setImageDrafts((state) => ({
+          ...state, [threadId]: [...files, ...(state[threadId] ?? [])],
         }));
       }
     } finally {
-      inFlight.current.delete(current.id);
-      setRuns(({ [current.id]: finished, ...state }) => state);
+      await steering.current.get(threadId);
+      const stopped = stopRequested.current.delete(threadId);
+      inFlight.current.delete(threadId);
+      setRuns(({ [threadId]: finished, ...state }) => state);
       for (const { src } of imagePreviews) URL.revokeObjectURL(src);
+      if (completed && !stopped) startNext(threadId);
     }
   }
 
@@ -587,7 +706,7 @@ export function App() {
         <Button onClick={() => workspace.projects.length ? void newThread() : setDialog(true)}>{workspace.projects.length ? "New thread" : "Open project"}</Button>
       </div></div> : <Conversation key={current.id} turns={turns} pending={pending} opening={!records[current.id]}
         selectedDiff={drawer ? viewed?.id ?? null : null} interactions={run ?? null}
-        retryCodex={sending || deletingCurrent ? undefined : (turn, nativeSessionId) => void send({ turn, nativeSessionId })}
+        retryCodex={sending || deletingCurrent || queued.length ? undefined : (turn, nativeSessionId) => send({ turn, nativeSessionId })}
         showDiff={(id) => setDrawer(viewed?.id === id ? null : id)}
         respond={async (turnId, requestId, payload) => { await api(`/turns/${turnId}/respond`, { requestId, ...payload }); }} />}
       {visibleError && <div role="alert" className="error-banner">{visibleError}<IconButton label="Dismiss error"
@@ -597,21 +716,44 @@ export function App() {
         removeImage={(index) => setImageDrafts((state) => ({
           ...state, [current.id]: (state[current.id] ?? []).filter((_, position) => position !== index),
         }))}
-        permissionMode={permissionMode} routedProvider={routePrompt(draft.trimStart()).provider}
+        permissionMode={permissionMode} routedProvider={routedDraft.provider}
         projectPicker={records[current.id]?.length === 0 ? {
-          project, projects: workspace.projects, disabled: !!moving || sending || deletingCurrent,
+          project, projects: workspace.projects, disabled: !!moving || sending || deletingCurrent || queued.length > 0,
           onChange: (id) => void moveThread(id),
         } : undefined}
         loadingModels={!models}
-        sending={sending} locked={composerLocked}
+        queueing={queueing} queueBlocked={queueing && (queueMode === "off" || !queueMode)}
+        locked={composerLocked} steering={!!steeringId} steerByDefault={steerByDefault}
+        steerTurn={canSteerDraft ? () => steer() : undefined}
+        queue={!!queued.length && <section className="message-queue" aria-label="Queued messages">
+          <div className="queue-heading"><span>{queued.length} queued</span>
+            {!sending && <Button variant="ghost" disabled={!permissionMode || composerLocked}
+              onClick={() => startNext(current.id, permissionMode ?? undefined)}>Resume queue</Button>}
+          </div>
+          <ol>
+            {queued.map((job) => <li key={job.id}>
+              <div className="queued-message">
+                <span title={job.input.prompt}>{job.input.prompt || job.files.map(({ name }) => name).join(", ")}</span>
+                <small>{providerName[job.input.provider]} · {job.input.modelLabel}
+                  {!!job.files.length && ` · ${job.files.length} ${job.files.length === 1 ? "image" : "images"}`}</small>
+              </div>
+              {run?.steerable && run.provider === job.input.provider && !job.files.length &&
+                <Button variant="ghost" disabled={!!steeringId || composerLocked} onClick={() => steer(job)}>Steer now</Button>}
+              <IconButton label="Remove queued message" disabled={steeringId === job.id || composerLocked}
+                onClick={() => updateQueue(current.id, (items) => items.filter(({ id }) => id !== job.id))}><X size={15} /></IconButton>
+            </li>)}
+          </ol>
+        </section>}
         stopTurn={run ? () => {
+          stopRequested.current.add(current.id);
           void api(`/turns/${run.turnId}/stop`, {}).catch((failure) => setSendError(message(failure)));
-        } : undefined} submit={() => void send()} />}
+        } : undefined} submit={() => send()} />}
     </main>
     {drawer && <Diff key={viewed?.id ?? current.id} changes={viewed?.changes ?? []} close={() => setDrawer(null)} overlay={overlay} />}
     {dialog && <OpenProject close={() => setDialog(false)} onOpen={openProject} />}
     {nativeThread && <NativeSessions threadId={nativeThread} close={() => setNativeThread(null)} />}
     {settingsOpen && <Settings close={() => { setSettingsOpen(false); refreshModels(); }} onChanged={refreshModels} modifier={modifier}
-      permissionMode={permissionMode} onPermissionChanged={(mode) => { permissionRequest.current++; setPermissionMode(mode); }} />}
+      permissionMode={permissionMode} onPermissionChanged={(mode) => { permissionRequest.current++; setPermissionMode(mode); }}
+      queueMode={queueMode} onQueueModeChanged={setQueueMode} />}
   </div>;
 }

@@ -6,11 +6,14 @@ import { z } from "zod";
 import { formatTurnPrompt, NativeSessionActiveWriterError, NativeSessionUnavailableError, type HarnessDriver, type HarnessSession, type HistoryItem, type PermissionMode } from "@baton/harness";
 import { imageTypes, maxImageBytes, maxImages, type ImageType } from "../src/images.ts";
 import type { Catalog, Interaction, LoginState, NativeSessionRecord, NativeSyncResult, Project, Provider, ProviderStatus, StreamMessage, Thread, Turn } from "../src/types.ts";
+import { queueModes, updateCommand } from "../src/types.ts";
+import { CommandOutputHub } from "./command-output.ts";
 import { changesBetween, locateProject, scratchProject, snapshot } from "./git.ts";
 import { configuredDriver, defaultProviderSettings, nativeLink, providerConfig, providerId, providerProfile } from "./providers.ts";
 import { Store, type StoredImage } from "./store.ts";
 
 const permissionModes = z.enum(["auto", "full-access"]);
+const steerPrompt = z.string().trim().min(1).max(25_000);
 const maxEncodedImageBytes = Math.ceil(maxImageBytes / 3) * 4;
 const newTurn = z.object({
   threadId: z.string().uuid(),
@@ -43,6 +46,8 @@ type Active = {
   threadId: string;
   provider: Provider;
   session?: HarnessSession;
+  steer?: (prompt: string) => Promise<void>;
+  steering?: Promise<void>;
   signal: AbortController;
   pending: Map<string, Interaction>;
   send: (event: StreamMessage) => void;
@@ -116,8 +121,10 @@ function historyItems(turns: Turn[]): HistoryItem[] {
   return turns.slice(-12).flatMap((turn) => {
     const files = turn.changes.slice(0, 12).map((change) =>
       `${change.path} (+${change.additions}/-${change.deletions})`);
+    const steers = turn.steers?.map(({ prompt }) => prompt).join("\n").slice(-4_000);
     return [
-      { role: "user", text: turn.prompt.slice(0, 4_000) + (turn.images?.length ? "\n[Images were attached to this message.]" : "") },
+      { role: "user", text: turn.prompt.slice(0, 4_000) + (turn.images?.length ? "\n[Images were attached to this message.]" : "")
+        + (steers ? `\nAdditional instructions sent during the turn:\n${steers}` : "") },
       { role: "assistant", text: turn.answer.slice(-4_000) || "Turn completed." },
       ...(files.length ? [{ role: "user" as const, text: `Git changes from that turn: ${files.join(", ")}` }] : []),
     ];
@@ -130,6 +137,7 @@ export function createApi(options: {
   desktop?: boolean;
 } = {}) {
   const store = new Store(options.directory ?? process.env.BATON_DATA_DIR ?? join(homedir(), ".baton"));
+  const commandOutput = new CommandOutputHub();
   const warm = new Map<string, SessionEntry>();
   const active = new Map<string, Active>();
   const syncing = new Map<string, { threadId: string; result: Promise<SyncResult> }>();
@@ -500,6 +508,20 @@ export function createApi(options: {
         ? `Prior turns from the same thread (JSON):\n${JSON.stringify(delta)}` : undefined;
       const turnInput = { prompt: input.prompt, inlineContext, ...(images.length ? { images } : {}) };
       origin = { wirePrompt: formatTurnPrompt(turnInput) };
+      const steer = entry.session.steer?.bind(entry.session);
+      if (steer) {
+        run.steer = async (prompt) => {
+          if ((turn.steers?.length ?? 0) >= 32) throw new HttpError(409, "This turn has reached its steer limit. Queue the message for the next turn.");
+          try { await steer(prompt); }
+          catch (error) { throw new HttpError(409, errorMessage(error)); }
+          const message = { id: randomUUID(), prompt, createdAt: Date.now() };
+          (turn.steers ??= []).push(message);
+          try { store.saveSteers(turn); }
+          catch { /* The provider accepted the message. Retry saving it when the turn finishes. */ }
+          run.send({ type: "steer", message });
+        };
+        run.send({ type: "steerable", enabled: true });
+      }
       for await (const event of entry.session.startTurn(turnInput)) {
         run.signal.signal.throwIfAborted();
         if (event.kind === "assistant_text") {
@@ -508,6 +530,19 @@ export function createApi(options: {
             turn.answer += text;
             run.send({ type: "text", text });
           }
+        } else if (event.kind === "reasoning") {
+          const text = event.text.slice(0, 64_000 - (turn.reasoning?.length ?? 0));
+          if (text) {
+            turn.reasoning = (turn.reasoning ?? "") + text;
+            run.send({ type: "reasoning", text });
+          }
+        } else if (event.kind === "command_output") {
+          commandOutput.append(turn.id, event.commandId, event.text, event.fallback);
+          if (event.text && !turn.activities.some(({ commandId }) => commandId === event.commandId)) {
+            const activity = { kind: "command", label: "Command output", commandId: event.commandId } as const;
+            turn.activities = updateCommand(turn.activities, activity);
+            run.send({ type: "command", activity });
+          }
         } else if (event.kind === "approval" || event.kind === "question") {
           run.pending.set(event.requestId, event);
           run.send({ type: "interaction", interaction: event });
@@ -515,12 +550,19 @@ export function createApi(options: {
           turn.status = event.status;
           turn.error = event.error || null;
           origin.nativeKey = event.nativeTurnId;
-        } else if ("label" in event && event.label !== "Command output") {
+        } else if ("label" in event) {
           const label = event.label.slice(0, 160);
           if (label !== "Tool update") run.send({ type: "activity", label });
-          if (turn.activities.length < 40) {
-            const payload = JSON.stringify(event.data);
-            turn.activities.push({ kind: event.kind, label, detail: payload?.slice(0, 2_000) });
+          if (!(event.kind === "command" && event.commandId)
+            && turn.activities.filter(({ commandId }) => !commandId).length >= 40) continue;
+          const detail = JSON.stringify(event.data)?.slice(0, 2_000);
+          if (event.kind === "command" && event.commandId) {
+            commandOutput.track(turn.id, event.commandId, !!event.commandFinished);
+            const activity = { kind: event.kind, label, detail, commandId: event.commandId } as const;
+            turn.activities = updateCommand(turn.activities, activity);
+            run.send({ type: "command", activity });
+          } else {
+            turn.activities.push({ kind: event.kind, label, detail });
           }
         }
       }
@@ -529,6 +571,11 @@ export function createApi(options: {
       turn.status = run.signal.signal.aborted ? "interrupted" : "failed";
       turn.error = run.signal.signal.aborted ? "Turn stopped." : errorMessage(error);
     } finally {
+      if (run.steer) {
+        run.steer = undefined;
+        run.send({ type: "steerable", enabled: false });
+      }
+      commandOutput.finishTurn(turn.id);
       try {
         if (entry && (turn.status !== "completed" || run.signal.signal.aborted)) {
           warm.delete(key);
@@ -542,6 +589,8 @@ export function createApi(options: {
           }
         }
         turn.completedAt = Date.now();
+        await run.steering?.catch(() => {});
+        if (origin && turn.steers?.length) origin.wirePrompt = [origin.wirePrompt, ...turn.steers.map(({ prompt }) => prompt)].join("\n");
         store.finish(turn, entry?.record, origin);
         if (entry && warm.get(key) === entry) {
           entry.record.throughTurnId = turn.id;
@@ -570,8 +619,17 @@ export function createApi(options: {
     if (!/^(127\.0\.0\.1|localhost)(:\d+)?$/.test(host)) throw new HttpError(403, "Baton only serves localhost.");
     const url = new URL(req.url!, `http://${host}`);
     const path = url.pathname.split("/").filter(Boolean);
+    const localRequest = req.headers["x-baton"] === "1" && (!req.headers.origin || req.headers.origin === `http://${host}`);
     if (req.method === "GET") {
+      if (path[1] === "turns" && path.length === 4 && path[3] === "command-output") {
+        if (!localRequest) throw new HttpError(403, "This request must come from the local Baton app.");
+        const turnId = z.uuid().parse(path[2]);
+        const commandId = z.string().min(1).max(250).parse(url.searchParams.get("command"));
+        if (!commandOutput.subscribe(turnId, commandId, res)) throw new HttpError(404, "Command output is no longer available.");
+        return;
+      }
       if (url.pathname === "/api/permissions") return json(res, { permissionMode: store.permissionMode() });
+      if (url.pathname === "/api/queue-mode") return json(res, { queueMode: store.queueMode() });
       if (path[1] === "images" && path.length === 3) {
         const image = store.image(z.uuid().parse(path[2]));
         if (!image) throw new HttpError(404, "Image not found.");
@@ -603,13 +661,18 @@ export function createApi(options: {
       }
     }
     if (req.method === "POST") {
-      if (req.headers["x-baton"] !== "1" || (req.headers.origin && req.headers.origin !== `http://${host}`)) {
+      if (!localRequest) {
         throw new HttpError(403, "This request must come from the local Baton app.");
       }
       const data = await body(req, path[1] === "turns" && path.length === 2 ? maxEncodedImageBytes + 256_000 : undefined);
       if (url.pathname === "/api/permissions") {
         const config = z.object({ permissionMode: permissionModes }).parse(data);
         store.savePermissionMode(config.permissionMode);
+        return json(res, config);
+      }
+      if (url.pathname === "/api/queue-mode") {
+        const config = z.object({ queueMode: z.enum(queueModes) }).parse(data);
+        store.saveQueueMode(config.queueMode);
         return json(res, config);
       }
       if (options.desktop && url.pathname === "/api/appearance") {
@@ -690,6 +753,15 @@ export function createApi(options: {
         if (!run) throw new HttpError(404, "This turn has ended.");
         if (path[3] === "stop") {
           stop(run);
+          return json(res, {});
+        }
+        if (path[3] === "steer" && path.length === 4) {
+          if (!run.steer || run.signal.signal.aborted) throw new HttpError(409, "Steering is unavailable for this turn. Queue the message instead.");
+          if (run.steering) throw new HttpError(409, "A steer message is already being sent.");
+          const { prompt } = z.object({ prompt: steerPrompt }).parse(data);
+          const steering = run.steering = run.steer(prompt);
+          try { await steering; }
+          finally { run.steering = undefined; }
           return json(res, {});
         }
         if (path[3] === "respond") {
