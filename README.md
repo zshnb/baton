@@ -1,6 +1,6 @@
 <p align="center">
   <a href="https://github.com/zshnb/baton/releases/latest">
-    <img src="src-tauri/icons/icon.png" width="76" height="76" alt="Baton logo" />
+    <img src="docs/assets/baton-logo.png" width="76" height="76" alt="Baton logo" />
   </a>
 </p>
 
