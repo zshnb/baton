@@ -42,6 +42,10 @@ function missingThread(error: unknown): boolean {
     /no rollout found for thread id|thread not (?:found|loaded)/i.test(error.message);
 }
 
+function activeWriter(error: unknown, method: "thread/resume" | "thread/delete", id: string): error is RpcError {
+  return error instanceof RpcError && error.message === `${method}: thread ${id} already has an active writer`;
+}
+
 function sessionPolicy(cwd: string, mode: PermissionMode) {
   return mode === "full-access"
     ? { cwd, sandbox: "danger-full-access", approvalPolicy: "never" }
@@ -172,8 +176,7 @@ export class CodexDriver implements HarnessDriver {
       return new HarnessSessionCodex(rpc, opened.thread.id);
     } catch (error) {
       await rpc.close();
-      if (resumeNativeId && error instanceof RpcError
-        && error.message === `thread/resume: thread ${resumeNativeId} already has an active writer`) {
+      if (resumeNativeId && activeWriter(error, "thread/resume", resumeNativeId)) {
         throw new NativeSessionActiveWriterError(error.message, { cause: error });
       }
       if (resumeNativeId && missingThread(error)) throw new NativeSessionUnavailableError(String(error));
@@ -272,6 +275,9 @@ export class CodexDriver implements HarnessDriver {
     try {
       await rpc.request("thread/delete", { threadId: nativeSessionId });
     } catch (error) {
+      if (activeWriter(error, "thread/delete", nativeSessionId)) {
+        throw new NativeSessionActiveWriterError(error.message, { cause: error });
+      }
       if (error instanceof RpcError && error.code === -32600 &&
         error.message === `thread/delete: cannot delete thread ${nativeSessionId}: forked history still references it`) {
         throw new NativeSessionReferencedError(error.message, { cause: error });

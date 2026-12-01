@@ -621,7 +621,7 @@ export function App() {
 
   function showWorkspaceChange({ backupRef: ref, retainedCodexHistory }: WorkspaceChange, path?: string) {
     if (retainedCodexHistory) {
-      notify({ title: "Codex history kept", description: "Another Codex fork still uses this history." });
+      notify({ title: "Codex history kept", description: "The native conversation is still open in Codex or needed by another fork." });
     }
     if (!ref) return;
     notify({ title: "Workspace edits backed up", description: ref,
@@ -819,7 +819,7 @@ export function App() {
         <BatonMark />
         <h2>{workspace.projects.length ? "Start a conversation" : "Open a project to get started"}</h2>
         <Button onClick={() => workspace.projects.length ? void newThread() : setDialog(true)}>{workspace.projects.length ? "New thread" : "Open project"}</Button>
-      </div></div> : <Conversation key={current.id} turns={displayedTurns} pending={pending} opening={!records[current.id]}
+      </div></div> : <Conversation key={current.id} projectId={project.id} turns={displayedTurns} pending={pending} opening={!records[current.id]}
         selectedDiff={drawer === "thread" ? null : viewed?.id ?? null} interactions={run ?? null}
         retryCodex={branchLocked || branchPreview ? undefined : (turn, nativeSessionId) => send({ turn, nativeSessionId })}
         rerun={setRerunTurn} branchLocked={branchLocked}
@@ -905,6 +905,7 @@ export function App() {
     {settingsOpen && <Settings close={() => { setSettingsOpen(false); refreshModels(); }} onChanged={refreshModels} modifier={modifier}
       permissionMode={permissionMode} onPermissionChanged={(mode) => { permissionRequest.current++; setPermissionMode(mode); }}
       queueMode={queueMode} onQueueModeChanged={setQueueMode}
-      conversationWidth={conversationWidth ?? "standard"} onConversationWidthChanged={setConversationWidth} />}
+      conversationWidth={conversationWidth ?? "standard"} onConversationWidthChanged={setConversationWidth}
+      activeRuns={Object.keys(runs).length > 0} />}
   </div>;
 }

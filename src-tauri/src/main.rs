@@ -64,12 +64,53 @@ fn is_codex_thread_link(url: &Url) -> bool {
         })
 }
 
+fn is_external_browser_link(url: &Url) -> bool {
+    matches!(url.scheme(), "http" | "https")
+        && url.username().is_empty()
+        && url.password().is_none()
+        && url.host_str().is_some_and(|host| {
+            let normalized = host.trim_end_matches('.');
+            normalized != "localhost"
+                && !normalized.ends_with(".localhost")
+                && !normalized
+                    .trim_matches(['[', ']'])
+                    .parse::<IpAddr>()
+                    .is_ok_and(|ip| ip.is_loopback() || ip.is_unspecified())
+        })
+}
+
+fn open_external_link(url: &Url) {
+    if is_codex_thread_link(url) || is_external_browser_link(url) {
+        let _ = Command::new("/usr/bin/open").arg(url.as_str()).spawn();
+    }
+}
+
 #[test]
 fn allows_only_codex_thread_links() {
     let thread = "codex://threads/01912345-1234-7890-8123-456789abcdef";
     assert!(is_codex_thread_link(&thread.parse().unwrap()));
     for url in ["codex://threads/new", "codex://settings", &format!("{thread}?prompt=hello")] {
         assert!(!is_codex_thread_link(&url.parse().unwrap()));
+    }
+}
+
+#[test]
+fn allows_only_external_http_links() {
+    assert!(is_external_browser_link(
+        &"https://auth.openai.com/oauth/authorize?state=test".parse().unwrap()
+    ));
+    assert!(is_external_browser_link(&"http://example.com/docs".parse().unwrap()));
+    for url in [
+        "http://127.0.0.1:1455/auth/callback",
+        "http://localhost:4173/",
+        "http://sub.localhost/",
+        "http://[::1]:8080/",
+        "http://0.0.0.0:8080/",
+        "https://user:pass@example.com/",
+        "file:///etc/passwd",
+        "javascript:alert(1)",
+    ] {
+        assert!(!is_external_browser_link(&url.parse().unwrap()), "should reject {url}");
     }
 }
 
@@ -113,6 +154,11 @@ fn setup(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
         .permission("dialog:allow-open")
         .permission("notification:allow-is-permission-granted")
         .permission("notification:allow-notify")
+        .permission("core:app:allow-version")
+        .permission("core:resources:allow-close")
+        .permission("updater:allow-check")
+        .permission("updater:allow-download-and-install")
+        .permission("process:allow-restart")
         .permission("core:window:allow-set-theme");
     #[cfg(target_os = "macos")]
     let capability = capability
@@ -131,20 +177,17 @@ fn setup(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
     let window = window.title_bar_style(tauri::TitleBarStyle::Overlay).hidden_title(true);
     window
         .on_navigation(move |url| {
-            url.scheme() == "http"
+            let local = url.scheme() == "http"
                 && url.host_str() == Some("127.0.0.1")
                 && url.port() == Some(port)
-                && url.path().starts_with(&prefix)
+                && url.path().starts_with(&prefix);
+            if !local {
+                open_external_link(&url);
+            }
+            local
         })
         .on_new_window(|url, _| {
-            if is_codex_thread_link(&url) || (matches!(url.scheme(), "http" | "https")
-                && url.host_str().is_some_and(|host| {
-                    host.trim_end_matches('.') != "localhost"
-                        && !host.trim_matches(['[', ']']).parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback())
-                }))
-            {
-                let _ = Command::new("/usr/bin/open").arg(url.as_str()).spawn();
-            }
+            open_external_link(&url);
             NewWindowResponse::Deny
         })
         .build()?;
@@ -156,6 +199,8 @@ fn main() {
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_notification::init())
+        .plugin(tauri_plugin_process::init())
+        .plugin(tauri_plugin_updater::Builder::new().build())
         .setup(setup)
         .on_window_event(|window, event| {
             if window.label() != "main" {

@@ -9,6 +9,12 @@ export const queueModes = ["queue", "steer", "off"] as const;
 export type QueueMode = typeof queueModes[number];
 export const conversationWidths = ["standard", "wide", "full"] as const;
 export type ConversationWidth = typeof conversationWidths[number];
+export type PublicRelease = {
+  version: string;
+  notes?: string;
+  url: string;
+  downloadUrl?: string;
+};
 export type Project = { id: string; name: string; path: string; branch: string };
 export type Thread = { id: string; projectId: string; title: string; activeLeafTurnId?: string | null; initialCheckpoint?: string | null };
 export type NativeSessionRecord = {
@@ -24,7 +30,6 @@ export type NativeSessionLink = {
   provider: Provider;
   nativeSessionId: string;
   resumeCommand: string;
-  desktopUrl?: string;
   profileNote?: string;
 };
 export type Change = { path: string; additions: number; deletions: number; patch: string; binary: boolean };

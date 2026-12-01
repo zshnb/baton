@@ -6,10 +6,11 @@ import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
-import { NativeSessionReferencedError } from "@baton/harness";
+import { NativeSessionActiveWriterError, NativeSessionReferencedError } from "@baton/harness";
 import type { HarnessDriver, HarnessSession } from "@baton/harness";
 import { createApi } from "../server/api.ts";
 import { checkpointTree, changesBetween, snapshot } from "../server/git.ts";
+import { defaultProviderSettings, providerProfile } from "../server/providers.ts";
 import { Store } from "../server/store.ts";
 import type { Change, Opened, Provider, StreamMessage, ThreadView, VariantDiff, WorkspaceChange } from "../src/types.ts";
 
@@ -17,6 +18,7 @@ test("M3 reruns at the original base, previews without writing, and applies the 
   const directory = await mkdtemp(join(tmpdir(), "baton-turn-tree-"));
   const forks: { source: string; turn: string }[] = [];
   const forkSources = new Map<string, string>();
+  const externallyOpen = new Set<string>();
   const starts: { id: string; prompt: string; before: string; context?: string }[] = [];
   const closed = new Set<string>();
   const deleted: string[] = [];
@@ -50,6 +52,7 @@ test("M3 reruns at the original base, previews without writing, and applies the 
       return fork;
     },
     async deleteNativeSession(_cwd, id) {
+      if (externallyOpen.has(id)) throw new NativeSessionActiveWriterError("Codex still has this thread open");
       if ([...forkSources.values()].includes(id)) throw new NativeSessionReferencedError("Forked history still references it");
       deleted.push(id);
       forkSources.delete(id);
@@ -217,7 +220,8 @@ test("M3 reruns at the original base, previews without writing, and applies the 
   const externalFork = randomUUID();
   forkSources.set(externalFork, nativeSessionId);
   const sessions = new Store(directory);
-  sessions.saveNativeSession({ threadId: other.id, provider: "codex", profile: "{}", nativeSessionId, throughTurnId: null });
+  const profile = providerProfile("codex", defaultProviderSettings, directory);
+  sessions.saveNativeSession({ threadId: other.id, provider: "codex", profile, nativeSessionId, throughTurnId: null });
   sessions.close();
   const removed = await post(`/threads/${other.id}/delete`);
   assert.equal(removed.status, 200);
@@ -225,4 +229,16 @@ test("M3 reruns at the original base, previews without writing, and applies the 
   assert.equal((await fetch(`${url}/threads/${other.id}`)).status, 404);
   assert.equal(forkSources.get(externalFork), nativeSessionId);
   assert.ok(!deleted.includes(nativeSessionId) && !deleted.includes(externalFork));
+
+  const openThread = await (await post("/threads", { projectId: project.id })).json() as Opened["thread"];
+  const busyId = randomUUID();
+  externallyOpen.add(busyId);
+  const linked = new Store(directory);
+  linked.saveNativeSession({ threadId: openThread.id, provider: "codex", profile, nativeSessionId: busyId, throughTurnId: null });
+  linked.close();
+  const removedWhileOpen = await post(`/threads/${openThread.id}/delete`);
+  assert.equal(removedWhileOpen.status, 200);
+  assert.deepEqual(await removedWhileOpen.json(), { retainedCodexHistory: true });
+  assert.equal((await fetch(`${url}/threads/${openThread.id}`)).status, 404);
+  assert.ok(!deleted.includes(busyId));
 });

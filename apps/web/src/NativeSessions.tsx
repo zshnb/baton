@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import { ArrowUpRight, Copy, X } from "lucide-react";
+import { Copy, X } from "lucide-react";
 import { api } from "./client.ts";
 import { ProviderMark } from "./Conversation.tsx";
 import { Button, IconButton } from "./components/ui/Controls.tsx";
@@ -33,9 +33,6 @@ export function NativeSessions({ threadId, close }: { threadId: string; close: (
         <header>
           <ProviderMark provider={link.provider} small />
           <strong>{providerName[link.provider]}</strong>
-          {link.desktopUrl && <a className="button" href={link.desktopUrl} target="_blank" rel="noreferrer">
-            <ArrowUpRight size={13} aria-hidden="true" /> Open in Codex
-          </a>}
           <Button aria-label={`Copy ${providerName[link.provider]} resume command`}
             onClick={() => void copy(link.resumeCommand, "Resume command copied")}><Copy size={13} /> Copy command</Button>
         </header>
@@ -43,7 +40,7 @@ export function NativeSessions({ threadId, close }: { threadId: string; close: (
         <code>{link.resumeCommand}</code>
         {link.profileNote && <p>{link.profileNote}</p>}
       </section>)}
-    </> : links ? <p>Send a message to a provider to create its native session.</p>
+    </> : links ? <p>Codex and Antigravity sessions stay in Baton. Native resume commands are available for Claude Code and DeepSeek.</p>
       : !error && <p role="status">Loading native sessions…</p>}
     {error && <div className="dialog-error" role="alert">{error}</div>}
   </Dialog>;

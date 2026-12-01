@@ -3,7 +3,7 @@ import { test } from "node:test";
 import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import Markdown from "react-markdown";
-import { replyMarkdown } from "../src/markdown.ts";
+import { conversationMarkdown, replyMarkdown } from "../src/markdown.ts";
 
 test("renders a GFM reply table with semantic cells, alignment, and inline formatting", () => {
   const source = [
@@ -28,4 +28,19 @@ test("renders GFM task lists and keeps footnote links within the reply page", ()
   assert.match(html, /href="#reply-fn-note"/);
   assert.match(html, /id="reply-fn-note"/);
   assert.doesNotMatch(html, /target="_blank"|Raw HTML/);
+});
+
+test("conversation Markdown renders project files and web links while filtering unsafe URLs", () => {
+  const source = [
+    "[Readme](file:///project/README.md)",
+    "[Line](README.md:12)",
+    "[Website](https://example.com/docs)",
+    "[Unsafe](javascript:123)",
+  ].join(" ");
+  const html = renderToStaticMarkup(createElement(Markdown, conversationMarkdown, source));
+  assert.match(html, /href="file:\/\/\/project\/README\.md"/);
+  assert.match(html, /href="README\.md:12"/);
+  assert.match(html, /href="https:\/\/example\.com\/docs" target="_blank"/);
+  assert.match(html, /<span>Unsafe<\/span>/);
+  assert.doesNotMatch(html, /href="javascript:/);
 });

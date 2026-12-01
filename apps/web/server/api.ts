@@ -2,14 +2,17 @@ import { randomUUID } from "node:crypto";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
+import { gt, parse as parseVersion } from "semver";
 import { z } from "zod";
 import { formatTurnPrompt, NativeSessionActiveWriterError, NativeSessionReferencedError, NativeSessionUnavailableError, type HarnessDriver, type HarnessSession, type HistoryItem, type PermissionMode } from "@baton/harness";
 import { imageTypes, maxImageBytes, maxImages, type ImageType } from "../src/images.ts";
-import type { Catalog, Interaction, LoginState, NativeSessionRecord, NativeSyncResult, Project, Provider, ProviderStatus, StreamMessage, Thread, ThreadView, Turn, WorkspaceChange } from "../src/types.ts";
+import { isProjectFileLink } from "../src/links.ts";
+import type { Catalog, Interaction, LoginState, NativeSessionRecord, NativeSyncResult, Project, Provider, ProviderStatus, PublicRelease, StreamMessage, Thread, ThreadView, Turn, WorkspaceChange } from "../src/types.ts";
 import { conversationWidths, queueModes, updateCommand } from "../src/types.ts";
 import { CommandOutputHub } from "./command-output.ts";
 import { changesBetween, checkpointTree, deleteCheckpoints, deleteThreadCheckpoints, locateProject, restoreCheckpoint, saveCheckpoint, saveSafetyCheckpoint, scratchProject, snapshot } from "./git.ts";
-import { configuredDriver, defaultProviderSettings, nativeLink, providerConfig, providerId, providerProfile } from "./providers.ts";
+import { externalLink, openProjectFile, resolveProjectFile } from "./links.ts";
+import { configuredDriver, defaultProviderSettings, isolatedProvider, nativeLink, providerConfig, providerId, providerProfile } from "./providers.ts";
 import { Store, type StoredImage } from "./store.ts";
 
 const permissionModes = z.enum(["auto", "full-access"]);
@@ -65,6 +68,68 @@ class HttpError extends Error {
     this.status = status;
     this.code = code;
   }
+}
+
+const releasesUrl = "https://github.com/zshnb/baton/releases";
+const githubRelease = z.object({
+  tag_name: z.string(),
+  body: z.string().nullish(),
+  assets: z.array(z.object({ name: z.string(), state: z.string() })),
+});
+
+async function latestPublicRelease(signal: AbortSignal): Promise<Partial<z.infer<typeof githubRelease>> & { tag_name: string }> {
+  const response = await fetch("https://api.github.com/repos/zshnb/baton/releases/latest", {
+    headers: { Accept: "application/vnd.github+json", "User-Agent": "Baton" },
+    signal,
+  }).catch(() => null);
+  if (response?.ok) {
+    const result = githubRelease.safeParse(await response.json().catch(() => null));
+    if (result.success) return result.data;
+  }
+
+  // GitHub's public download pages remain available when the anonymous API quota is exhausted.
+  const redirect = await fetch(`${releasesUrl}/latest`, { method: "HEAD", redirect: "manual", signal }).catch(() => null);
+  const location = redirect?.headers.get("location");
+  const tagPrefix = `${releasesUrl}/tag/`;
+  if (location?.startsWith(tagPrefix)) return { tag_name: location.slice(tagPrefix.length) };
+  throw new HttpError(502, "Could not reach the latest GitHub Release.");
+}
+
+async function publicReleaseNotes(downloadBase: string, signal: AbortSignal): Promise<string | undefined> {
+  const manifest = await fetch(`${downloadBase}/latest.json`, { signal }).catch(() => null);
+  if (manifest?.ok) {
+    const result = z.object({ notes: z.string() }).safeParse(await manifest.json().catch(() => null));
+    if (result.success && result.data.notes.trim()) return result.data.notes.trim();
+  }
+  const changelog = await fetch(`${downloadBase}/CHANGELOG.md`, { signal }).catch(() => null);
+  if (changelog?.ok) return (await changelog.text().catch(() => "")).trim() || undefined;
+}
+
+async function checkPublicRelease(currentVersion: string): Promise<PublicRelease | null> {
+  const current = parseVersion(currentVersion);
+  if (!current) throw new HttpError(400, "Baton's current version is invalid.");
+  const signal = AbortSignal.timeout(15_000);
+  const release = await latestPublicRelease(signal);
+  const latest = parseVersion(release.tag_name);
+  if (!latest) throw new HttpError(502, "GitHub returned an invalid release version.");
+  if (!gt(latest, current)) return null;
+
+  const tag = encodeURIComponent(release.tag_name);
+  const downloadBase = `${releasesUrl}/download/${tag}`;
+  const asset = `Baton-${latest.version}-macos-${process.arch}.dmg`;
+  const downloadUrl = `${downloadBase}/${asset}`;
+  const [notes, hasInstaller] = await Promise.all([
+    release.assets ? release.body?.trim() : publicReleaseNotes(downloadBase, signal),
+    release.assets
+      ? release.assets.some(({ name, state }) => name === asset && state === "uploaded")
+      : fetch(downloadUrl, { method: "HEAD", signal }).then(({ ok }) => ok, () => false),
+  ]);
+  return {
+    version: latest.version,
+    notes: notes || undefined,
+    url: `${releasesUrl}/tag/${tag}`,
+    downloadUrl: hasInstaller ? downloadUrl : undefined,
+  };
 }
 
 function json(res: ServerResponse, body: unknown, status = 200): void {
@@ -137,8 +202,10 @@ export function createApi(options: {
   directory?: string;
   drivers?: Record<Provider, HarnessDriver>;
   desktop?: boolean;
+  openUrl?: (url: string) => void | Promise<void>;
 } = {}) {
-  const store = new Store(options.directory ?? process.env.BATON_DATA_DIR ?? join(homedir(), ".baton"));
+  const directory = options.directory ?? process.env.BATON_DATA_DIR ?? join(homedir(), ".baton");
+  const store = new Store(directory);
   const commandOutput = new CommandOutputHub();
   const warm = new Map<string, SessionEntry>();
   const active = new Map<string, Active>();
@@ -157,7 +224,8 @@ export function createApi(options: {
   }
 
   const settings = (provider: Provider) => ({ ...defaultProviderSettings, ...store.providerSettings(provider) });
-  const driver = (provider: Provider, profile?: string) =>
+  const profileFor = (provider: Provider) => providerProfile(provider, settings(provider), directory);
+  const driver = (provider: Provider, profile = profileFor(provider)) =>
     options.drivers?.[provider] ?? configuredDriver(provider, settings(provider), profile);
   const login = (provider: Provider): LoginState => logins.get(provider)?.state ?? { status: "idle" };
 
@@ -214,7 +282,13 @@ export function createApi(options: {
         signal.throwIfAborted();
         await signIn.call(harness, tmpdir(), {
           signal, googleMethod: config.googleMethod,
-          publishUrl: (url) => { if (!signal.aborted) job.state = { status: "waiting", url }; },
+          publishUrl: (url) => {
+            if (signal.aborted) return;
+            job.state = { status: "waiting", url };
+            if (url.startsWith("https:")) {
+              void Promise.resolve().then(() => options.openUrl?.(url)).catch(() => {});
+            }
+          },
         });
         signal.throwIfAborted();
         job.state = { status: "succeeded" };
@@ -281,25 +355,28 @@ export function createApi(options: {
   async function deleteNativeSessions(project: Project, sessions: NativeSessionRecord[]): Promise<NativeSessionRecord[]> {
     // Claude Code and DeepSeek Harness have no per-session deletion command.
     let pending = sessions.filter(({ provider }) => provider !== "claude" && provider !== "deepseek");
+    const busy: NativeSessionRecord[] = [];
     while (pending.length) {
       const referenced: NativeSessionRecord[] = [];
       for (const session of pending) {
         const { provider, profile, nativeSessionId } = session;
+        if (isolatedProvider(provider) && profile !== profileFor(provider)) continue;
         try {
           const harness = driver(provider, profile);
           if (!harness.deleteNativeSession) throw new Error("This driver does not support native deletion.");
           await harness.deleteNativeSession(project.path, nativeSessionId);
         } catch (error) {
           if (error instanceof NativeSessionUnavailableError) continue;
-          if (error instanceof NativeSessionReferencedError) referenced.push(session);
+          if (error instanceof NativeSessionActiveWriterError) busy.push(session);
+          else if (error instanceof NativeSessionReferencedError) referenced.push(session);
           else throw new HttpError(502, `Could not delete the ${provider} conversation. ${errorMessage(error)}`);
         }
       }
       // Retry after removing forks from this deletion set. Preserve history needed by any surviving fork.
-      if (referenced.length === pending.length) return referenced;
+      if (referenced.length === pending.length) return [...busy, ...referenced];
       pending = referenced;
     }
-    return [];
+    return busy;
   }
 
   function checkpointRef(turn: Turn, phase: "base" | "after"): string {
@@ -433,7 +510,7 @@ export function createApi(options: {
       for (const provider of providerId.options) {
         const config = settings(provider);
         if (!config.enabled) continue;
-        const record = store.nativeSession(thread.id, provider, providerProfile(provider, config));
+        const record = store.nativeSession(thread.id, provider, profileFor(provider));
         if (!record) continue;
         if (login(provider).status === "waiting") throw new HttpError(409, "Finish signing in before syncing native messages.");
         const harness = driver(provider);
@@ -504,7 +581,7 @@ export function createApi(options: {
     if (input.permissionMode && input.permissionMode !== permissionMode) {
       throw new HttpError(409, "The global permission mode changed. Review the displayed mode and send again.", "permission_mode_changed");
     }
-    const profile = providerProfile(input.provider, settings(input.provider));
+    const profile = profileFor(input.provider);
     const linkedSession = input.rerunOfTurnId ? undefined : store.nativeSession(thread.id, input.provider, profile);
     if (input.resumeCodexThread && (input.provider !== "codex"
       || linkedSession?.nativeSessionId !== input.resumeCodexThread)) {
@@ -828,6 +905,10 @@ export function createApi(options: {
     const path = url.pathname.split("/").filter(Boolean);
     const localRequest = req.headers["x-baton"] === "1" && (!req.headers.origin || req.headers.origin === `http://${host}`);
     if (req.method === "GET") {
+      if (options.desktop && url.pathname === "/api/desktop-release") {
+        const version = z.string().max(128).parse(url.searchParams.get("version"));
+        return json(res, await checkPublicRelease(version));
+      }
       if (path[1] === "turns" && path.length === 4 && path[3] === "command-output") {
         if (!localRequest) throw new HttpError(403, "This request must come from the local Baton app.");
         const turnId = z.uuid().parse(path[2]);
@@ -914,6 +995,23 @@ export function createApi(options: {
         throw new HttpError(403, "This request must come from the local Baton app.");
       }
       const data = await body(req, path[1] === "turns" && path.length === 2 ? maxEncodedImageBytes + 256_000 : undefined);
+      if (options.desktop && url.pathname === "/api/open-link") {
+        const { href, projectId } = z.object({ href: z.string().trim().min(1).max(16_384), projectId: z.uuid().optional() }).parse(data);
+        const target = externalLink(href);
+        if (target && options.openUrl) {
+          try { await options.openUrl(target); }
+          catch { throw new HttpError(502, "Could not open this link."); }
+        } else if (projectId && isProjectFileLink(href)) {
+          const project = store.project(projectId);
+          const file = project && await resolveProjectFile(project.path, href);
+          if (!file) throw new HttpError(404, "Could not find this file in the project.");
+          try { await openProjectFile(file); }
+          catch { throw new HttpError(502, "Could not open this project file."); }
+        } else {
+          throw new HttpError(400, "This link cannot be opened in Baton.");
+        }
+        return json(res, {});
+      }
       if (url.pathname === "/api/permissions") {
         const config = z.object({ permissionMode: permissionModes }).parse(data);
         store.savePermissionMode(config.permissionMode);
@@ -988,8 +1086,9 @@ export function createApi(options: {
           const links = [];
           for (const provider of providerId.options) {
             const config = settings(provider);
-            const record = store.nativeSession(thread.id, provider, providerProfile(provider, config));
-            if (record) links.push(nativeLink(record, config, project.path));
+            const record = store.nativeSession(thread.id, provider, profileFor(provider));
+            const link = record && nativeLink(record, config, project.path);
+            if (link) links.push(link);
           }
           await Promise.all(closeThreadSessions(thread.id));
           requireThreadNotDeleting(thread.id);

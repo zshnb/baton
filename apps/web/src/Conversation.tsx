@@ -1,15 +1,16 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import Markdown from "react-markdown";
 import type { Components } from "react-markdown";
 import { CircleHelp, Copy, FileCode2, GitCompareArrows, ListChecks, LoaderCircle, ShieldAlert, Terminal, Wrench } from "lucide-react";
 import { Button, IconButton, Input, RadioChoices, Select } from "./components/ui/Controls.tsx";
+import { DesktopLink } from "./components/ui/DesktopLink.ts";
 import { Collapsible } from "./components/ui/Overlays.tsx";
 import { useCopy } from "./components/ui/Feedback.tsx";
 import { apiUrl, streamCommandOutput } from "./client.ts";
 import type { CommandOutput, Interaction, Provider, Turn } from "./types.ts";
 import { providerName } from "./types.ts";
 import { Stat, totals } from "./Diff.tsx";
-import { replyMarkdown } from "./markdown.ts";
+import { conversationMarkdown } from "./markdown.ts";
 
 export function BatonMark() {
   return <span className="brand-mark" aria-hidden="true"><i></i><i></i></span>;
@@ -92,7 +93,7 @@ function CopyButton({ text, label, showLabel = false }: { text: string; label: s
 }
 
 const markdownComponents: Components = {
-  ...replyMarkdown.components,
+  ...conversationMarkdown.components,
   pre: ({ children, node }) => {
     const code = node?.children[0];
     if (code?.type !== "element" || code.tagName !== "code") return <pre>{children}</pre>;
@@ -140,8 +141,9 @@ function CommandLog({ turnId, commandId }: { turnId: string; commandId: string }
   </>;
 }
 
-export function Conversation({ turns, pending, selectedDiff, interactions, respond, showDiff, opening, retryCodex,
+export function Conversation({ projectId, turns, pending, selectedDiff, interactions, respond, showDiff, opening, retryCodex,
   rerun, previewVariant, compareVariants, rollback, branchLocked }: {
+  projectId: string;
   turns: Turn[];
   pending?: PendingTurn;
   selectedDiff: string | null;
@@ -158,6 +160,10 @@ export function Conversation({ turns, pending, selectedDiff, interactions, respo
 }) {
   const scroll = useRef<HTMLDivElement>(null);
   const stick = useRef(true);
+  const replyComponents = useMemo<Components>(() => ({
+    ...markdownComponents,
+    a: ({ node: _node, ...props }) => <DesktopLink {...props} projectId={projectId} />,
+  }), [projectId]);
   const visibleTurns = pending ? [...turns, pending] : turns;
   const latestLocalTurn = turns.findLast(({ external }) => !external);
   const retryId = latestLocalTurn?.provider === "codex" && latestLocalTurn.status === "failed"
@@ -222,7 +228,7 @@ export function Conversation({ turns, pending, selectedDiff, interactions, respo
                   </button>}
                 </div>
                 {!!turn.reasoning && <Collapsible className="activity activity-group" label="Thinking">
-                  <div className="thinking markdown"><Markdown {...replyMarkdown} components={markdownComponents}
+                  <div className="thinking markdown"><Markdown {...conversationMarkdown} components={replyComponents}
                     remarkRehypeOptions={{ clobberPrefix: `thinking-${turn.id}-` }}>{turn.reasoning}</Markdown></div>
                 </Collapsible>}
                 {turn.activities.length > 0 && (
@@ -244,7 +250,7 @@ export function Conversation({ turns, pending, selectedDiff, interactions, respo
                     })}</div>
                   </Collapsible>
                 )}
-                {turn.answer && <div className="markdown"><Markdown {...replyMarkdown} components={markdownComponents}
+                {turn.answer && <div className="markdown"><Markdown {...conversationMarkdown} components={replyComponents}
                   remarkRehypeOptions={{ clobberPrefix: `answer-${turn.id}-` }}>{turn.answer}</Markdown></div>}
                 {turn.status === "running" && <div className="turn-state" role="status">
                   <span className="working-dot" aria-hidden="true" />

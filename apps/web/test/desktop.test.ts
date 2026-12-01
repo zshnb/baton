@@ -8,7 +8,7 @@ import { createInterface } from "node:readline";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 
-test("the desktop service gates requests, persists appearance across launches and exits with the parent pipe", { timeout: 8_000 }, async () => {
+test("the desktop service gates requests, checks updates, persists appearance and exits with the parent pipe", { timeout: 8_000 }, async () => {
   const root = await mkdtemp(join(tmpdir(), "baton-desktop-test-"));
   const web = join(root, "web");
   const nvm = join(root, "nvm");
@@ -22,8 +22,30 @@ test("the desktop service gates requests, persists appearance across launches an
   await writeFile(join(web, "index.html"), '<meta name="color-scheme" content="light dark" /><title>Baton</title>');
   await writeFile(join(web, "assets", "sample.js"), "export {};");
   await writeFile(join(web, "assets", "sample.wasm"), Buffer.from([0, 97, 115, 109]));
+  const releases = "https://github.com/zshnb/baton/releases";
+  const releasePage = `${releases}/tag/v1.10.0`;
+  const asset = `Baton-1.10.0-macos-${process.arch}.dmg`;
+  const download = `${releases}/download/v1.10.0/${asset}`;
+  const releaseFixture = join(root, "releases.mjs");
+  await writeFile(releaseFixture, `
+    let requests = 0;
+    globalThis.fetch = async (url, options) => {
+      if (url === "https://api.github.com/repos/zshnb/baton/releases/latest") {
+        return requests++ === 0
+          ? Response.json({ tag_name: "v1.10.0", body: "Release notes", assets: [{ name: ${JSON.stringify(asset)}, state: "uploaded" }] })
+          : new Response(null, { status: 403 });
+      }
+      if (url === ${JSON.stringify(`${releases}/latest`)} && options.method === "HEAD" && options.redirect === "manual") {
+        return Response.redirect(${JSON.stringify(releasePage)});
+      }
+      if (url.endsWith("/latest.json")) return new Response(null, { status: 404 });
+      if (url.endsWith("/CHANGELOG.md")) return new Response("Updated Baton");
+      if (url === ${JSON.stringify(download)} && options.method === "HEAD") return new Response(null, { status: 200 });
+      throw new Error("Unexpected request: " + url);
+    };
+  `);
   async function run(check: (origin: string, prefix: string, theme: string | null) => Promise<void>) {
-    const child = spawn(process.execPath, [fileURLToPath(new URL("../server/desktop.ts", import.meta.url)), web], {
+    const child = spawn(process.execPath, ["--import", releaseFixture, fileURLToPath(new URL("../server/desktop.ts", import.meta.url)), web], {
       env: { ...process.env, HOME: root, BATON_DATA_DIR: join(root, "data"), NVM_DIR: nvm, PATH: oldBin },
       stdio: ["pipe", "pipe", "inherit"],
     });
@@ -58,6 +80,15 @@ test("the desktop service gates requests, persists appearance across launches an
       assert.equal(theme, null);
       assert.equal((await fetch(`${origin}/api`)).status, 404);
       assert.equal((await fetch(`${origin}/wrong/api`)).status, 404);
+      const checkUpdate = async (version: string) => {
+        const response = await fetch(`${prefix}/api/desktop-release?version=${version}`);
+        assert.equal(response.status, 200);
+        return response.json();
+      };
+      const release = { version: "1.10.0", url: releasePage, downloadUrl: download };
+      assert.deepEqual(await checkUpdate("1.9.0"), { ...release, notes: "Release notes" });
+      assert.deepEqual(await checkUpdate("1.9.0"), { ...release, notes: "Updated Baton" });
+      assert.equal(await checkUpdate("1.10.0"), null);
       const page = await fetch(`${prefix}/`);
       assert.equal(page.status, 200);
       assert.match(page.headers.get("content-security-policy") ?? "", /frame-ancestors 'none'/);

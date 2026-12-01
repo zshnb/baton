@@ -1,16 +1,17 @@
 import { defineConfig, type Plugin } from "vite";
 import { createApi } from "./server/api.ts";
+import { openExternalUrl } from "./server/links.ts";
 
 function baton(): Plugin {
   let service: ReturnType<typeof createApi> | undefined;
   return {
     name: "baton-local-api",
     configureServer(server) {
-      service = createApi();
+      service = createApi({ openUrl: openExternalUrl });
       server.middlewares.use(service.handle);
     },
     configurePreviewServer(server) {
-      service = createApi();
+      service = createApi({ openUrl: openExternalUrl });
       server.middlewares.use(service.handle);
       server.httpServer.once("close", () => { void service?.close(); });
     },

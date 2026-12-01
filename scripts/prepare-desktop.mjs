@@ -1,5 +1,5 @@
 import { execFileSync } from "node:child_process";
-import { chmod, copyFile, mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { chmod, copyFile, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { build } from "esbuild";
@@ -31,7 +31,12 @@ try {
   await writeFile(join(prepared, "NODE-LICENSE"), await response.text());
 }
 
-execFileSync("npm", ["run", "build"], { stdio: "inherit" });
+const config = JSON.parse(await readFile("src-tauri/tauri.conf.json", "utf8"));
+const updater = { ...config.plugins?.updater, ...JSON.parse(process.env.TAURI_CONFIG ?? "{}").plugins?.updater };
+execFileSync("npm", ["run", "build"], {
+  stdio: "inherit",
+  env: { ...process.env, VITE_BATON_UPDATER_ENABLED: String(Boolean(updater?.pubkey && updater.endpoints?.length)) },
+});
 await build({
   entryPoints: ["apps/web/server/desktop.ts"], outfile: join(prepared, "service.cjs"),
   bundle: true, platform: "node", target: "node24", format: "cjs", legalComments: "eof",

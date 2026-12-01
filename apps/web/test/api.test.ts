@@ -36,6 +36,7 @@ test("streams edits and resumes provider sessions after restarting Baton without
   const handoffNativeId = randomUUID();
   let handoffError: Error | undefined;
   const loginStarted = Promise.withResolvers<void>();
+  const openedUrls: string[] = [];
   const driver = (kind: Provider): HarnessDriver => ({
     kind,
     async probe() { return { available: true, signedIn: true, models: [] }; },
@@ -88,7 +89,7 @@ test("streams edits and resumes provider sessions after restarting Baton without
       return session;
     },
   });
-  const options = { directory: storage, drivers: {
+  const options = { directory: storage, openUrl: (value: string) => { openedUrls.push(value); }, drivers: {
     codex: driver("codex"), antigravity: driver("antigravity"), claude: driver("claude"), deepseek: driver("deepseek"),
   } };
   let service = createApi(options);
@@ -136,6 +137,7 @@ test("streams edits and resumes provider sessions after restarting Baton without
     await loginStarted.promise;
     const waiting = await (await fetch(url + "/api/providers/codex/login")).json() as LoginState;
     assert.deepEqual(waiting, { status: "waiting", url: "https://auth.openai.com/oauth/authorize?state=test" });
+    assert.deepEqual(openedUrls, ["https://auth.openai.com/oauth/authorize?state=test"]);
     assert.equal((await request("/api/providers/codex/settings", disabled)).status, 409);
     const cancelled = await (await request("/api/providers/codex/cancel-login", {})).json() as LoginState;
     assert.deepEqual(cancelled, { status: "cancelled" });
@@ -217,13 +219,14 @@ test("streams edits and resumes provider sessions after restarting Baton without
     const responseLinks = await request(`/api/threads/${thread.id}/native-sessions`, {});
     assert.equal(responseLinks.status, 200);
     const links = await responseLinks.json() as NativeSessionLink[];
-    assert.equal(links[0].nativeSessionId, "codex-2");
-    assert.ok(links[0].resumeCommand.includes(`repo'"'"'s trailing space `));
-    assert.match(links[0].resumeCommand, /codex resume 'codex-2'$/);
-    assert.match(links[1].resumeCommand, /agy --conversation='antigravity-1'$/);
+    assert.deepEqual(links, []);
     const reopened = new Store(storage);
     assert.deepEqual(reopened.turns(thread.id), [first, second, third, fourth]);
     assert.deepEqual(reopened.providerSettings("codex"), configured);
+    assert.deepEqual(reopened.nativeSessions(thread.id).map(({ provider, profile }) => [provider, JSON.parse(profile)]), [
+      ["antigravity", { home: join(storage, "provider-data", "antigravity"), appDataDir: "antigravity-cli" }],
+      ["codex", { home: join(storage, "provider-data", "codex") }],
+    ]);
     reopened.saveNativeSession({ threadId: thread.id, provider: "antigravity", nativeSessionId: "old-profile-session",
       profile: JSON.stringify({ home: "/old", appDataDir: "antigravity-cli" }), throughTurnId: null });
     reopened.close();
@@ -240,7 +243,7 @@ test("streams edits and resumes provider sessions after restarting Baton without
     const retries = await Promise.all([request(deletion, {}), request(deletion, {})]);
     assert.deepEqual(retries.map(({ status }) => status), [200, 200]);
     assert.equal((await request(deletion, {})).status, 200);
-    assert.deepEqual(deletedSessions.sort(), ["antigravity-1", "codex-2", "old-profile-session"]);
+    assert.deepEqual(deletedSessions.sort(), ["antigravity-1", "codex-2"]);
     assert.equal((await fetch(`${url}/api/threads/${thread.id}`)).status, 404);
     const workspace = await (await fetch(`${url}/api`)).json() as Workspace;
     assert.deepEqual(workspace, { projects: [project], threads: [keep] });

@@ -5,6 +5,7 @@ import { createServer } from "node:http";
 import { homedir } from "node:os";
 import { delimiter, dirname, isAbsolute, join } from "node:path";
 import { createApi } from "./api.ts";
+import { openExternalUrl } from "./links.ts";
 
 const web = process.argv[2];
 if (!web || !isAbsolute(web)) throw new Error("The packaged web directory must be an absolute path.");
@@ -31,7 +32,7 @@ process.env.PATH = [...new Set([
 
 const secret = randomBytes(24).toString("hex");
 const prefix = `/${secret}/`;
-const api = createApi({ desktop: true });
+const api = createApi({ desktop: true, openUrl: openExternalUrl });
 const mime: Record<string, string> = {
   html: "text/html; charset=utf-8", js: "text/javascript; charset=utf-8",
   css: "text/css; charset=utf-8", woff2: "font/woff2", png: "image/png", svg: "image/svg+xml", wasm: "application/wasm",

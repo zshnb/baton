@@ -1,9 +1,12 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import type { PermissionMode } from "@baton/harness";
-import { ArrowUpRight, Check, Keyboard, Monitor, Plug, RefreshCw, ShieldAlert, ShieldCheck, X } from "lucide-react";
+import { isTauri } from "@tauri-apps/api/core";
+import { ArrowUpRight, Check, Download, Keyboard, Monitor, Plug, RefreshCw, ShieldAlert, ShieldCheck, X } from "lucide-react";
 import { api } from "./client.ts";
 import { ProviderMark } from "./Conversation.tsx";
+import { DesktopUpdates } from "./DesktopUpdates.tsx";
 import { Button, IconButton, RadioChoices, Select, Switch } from "./components/ui/Controls.tsx";
+import { DesktopLink } from "./components/ui/DesktopLink.ts";
 import { Collapsible, Dialog, DialogClose } from "./components/ui/Overlays.tsx";
 import { useNotify } from "./components/ui/Feedback.tsx";
 import { PathInput } from "./components/ui/PathInput.tsx";
@@ -38,6 +41,7 @@ const sections = [
   { id: "general", label: "General", Icon: Monitor },
   { id: "shortcuts", label: "Shortcuts", Icon: Keyboard },
   { id: "providers", label: "Providers", Icon: Plug },
+  { id: "updates", label: "Updates", Icon: Download },
 ] as const;
 type Section = typeof sections[number]["id"];
 const providerOptions = providers.map((value) => ({
@@ -45,14 +49,14 @@ const providerOptions = providers.map((value) => ({
 }));
 const providerCli = { codex: "Codex app-server", antigravity: "Antigravity ACP", claude: "Claude Code CLI", deepseek: "DeepSeek Harness ACP" };
 const providerHome = {
-  codex: ["Codex home", "~/.codex"],
-  antigravity: ["Gemini directory", "~/.gemini"],
   claude: ["Claude config directory", "~/.claude"],
   deepseek: ["DeepSeek Harness home", "~/.dsh"],
 } as const;
-type Paths = Pick<ProviderSettings, "executable" | "home" | "appDataDir">;
-const pathsOf = ({ executable, home, appDataDir }: Paths): Paths => ({ executable, home, appDataDir });
-const hasPaths = (paths: Paths) => !!(paths.executable || paths.home || paths.appDataDir);
+type Paths = Pick<ProviderSettings, "executable" | "home">;
+const pathsOf = (provider: Provider, { executable, home }: Paths): Paths => ({
+  executable, home: provider in providerHome ? home : "",
+});
+const hasPaths = (paths: Paths) => !!(paths.executable || paths.home);
 
 function connection(provider: Provider, settings?: ProviderSettings, status?: ProviderStatus, checking?: boolean, failure?: string) {
   if (!settings) return { label: "Loading settings", tone: "checking" };
@@ -82,7 +86,7 @@ function Shortcuts({ modifier }: { modifier: string }) {
 }
 
 export function Settings({ close, onChanged, modifier, permissionMode, onPermissionChanged, queueMode, onQueueModeChanged,
-  conversationWidth, onConversationWidthChanged }: {
+  conversationWidth, onConversationWidthChanged, activeRuns }: {
   close: () => void;
   onChanged: () => void;
   modifier: string;
@@ -92,6 +96,7 @@ export function Settings({ close, onChanged, modifier, permissionMode, onPermiss
   onQueueModeChanged: (mode: QueueMode) => void;
   conversationWidth: ConversationWidth;
   onConversationWidthChanged: (width: ConversationWidth) => void;
+  activeRuns: boolean;
 }) {
   const notify = useNotify();
   const probeIds = useRef({ codex: 0, antigravity: 0, claude: 0, deepseek: 0 });
@@ -107,14 +112,17 @@ export function Settings({ close, onChanged, modifier, permissionMode, onPermiss
   const [pending, setPending] = useState<"instant" | "paths" | "login" | "permission" | "queue" | "width">();
   const [appearance, setAppearance] = useState(currentTheme);
   const [appearancePending, setAppearancePending] = useState(false);
+  const [updatePending, setUpdatePending] = useState(false);
   const [systemDark, setSystemDark] = useState(() => matchMedia("(prefers-color-scheme: dark)").matches);
 
   const provider = section === "providers" ? selectedProvider : undefined;
   const saved = provider && data?.[provider].settings;
-  const draft = provider && saved ? drafts[provider] ?? pathsOf(saved) : undefined;
+  const savedPaths = provider && saved ? pathsOf(provider, saved) : undefined;
+  const draft = provider ? drafts[provider] ?? savedPaths : undefined;
+  const homePath = provider === "claude" || provider === "deepseek" ? providerHome[provider] : undefined;
   const login = provider && data?.[provider].login;
   const status = provider && statuses[provider];
-  const dirty = !!saved && !!draft && JSON.stringify(pathsOf(saved)) !== JSON.stringify(draft);
+  const dirty = !!savedPaths && !!draft && JSON.stringify(savedPaths) !== JSON.stringify(draft);
   const connected = !!status?.signedIn;
   const loginPending = login?.status === "waiting";
 
@@ -231,7 +239,7 @@ export function Settings({ close, onChanged, modifier, permissionMode, onPermiss
   }, [codexWaiting, agyWaiting, claudeWaiting, onChanged, refresh]);
 
   function changePath(kind: Provider, settings: ProviderSettings, key: keyof Paths, value: string) {
-    setDrafts((previous) => ({ ...previous, [kind]: { ...previous[kind] ?? pathsOf(settings), [key]: value } }));
+    setDrafts((previous) => ({ ...previous, [kind]: { ...previous[kind] ?? pathsOf(kind, settings), [key]: value } }));
   }
 
   async function persist(fields: Partial<ProviderSettings>, mode: "instant" | "paths") {
@@ -278,17 +286,21 @@ export function Settings({ close, onChanged, modifier, permissionMode, onPermiss
     } finally { operation.current = false; setPending(undefined); }
   }
 
-  const title = section === "providers" ? "Providers" : section === "shortcuts" ? "Shortcuts" : "General";
+  const title = sections.find(({ id }) => id === section)?.label ?? "General";
   const subtitle = section === "providers" ? "Manage local CLIs and account connections."
-    : section === "shortcuts" ? "Move through your workspace with the keyboard." : "Manage appearance, permissions, and your local workspace.";
+    : section === "shortcuts" ? "Move through your workspace with the keyboard."
+    : section === "updates" ? "Check for and install new versions of Baton."
+    : "Manage appearance, permissions, and your local workspace.";
   const blocked = !!pending || loginPending;
+  const closeBlocked = !!pending || appearancePending || updatePending;
+  const visibleSections = isTauri() ? sections : sections.filter(({ id }) => id !== "updates");
 
-  return <Dialog className="settings-dialog" title="Settings" close={close} pending={!!pending || appearancePending}>
+  return <Dialog className="settings-dialog" title="Settings" close={close} pending={closeBlocked}>
     <nav className="settings-nav" aria-label="Settings sections">
       <h2>Settings</h2>
       <div className="settings-nav-items">
-        {sections.map(({ id, label, Icon }) => <button key={id} type="button" aria-current={section === id ? "page" : undefined}
-          disabled={!!pending} onClick={() => setSection(id)}>
+        {visibleSections.map(({ id, label, Icon }) => <button key={id} type="button" aria-current={section === id ? "page" : undefined}
+          disabled={!!pending || updatePending} onClick={() => setSection(id)}>
           <Icon size={17} aria-hidden="true" /><span>{label}</span>
         </button>)}
       </div>
@@ -297,7 +309,7 @@ export function Settings({ close, onChanged, modifier, permissionMode, onPermiss
     <section className="settings-main" aria-label={title}>
       <header className="settings-header">
         <div><h2>{title}</h2><p>{subtitle}</p></div>
-        <DialogClose disabled={!!pending || appearancePending} render={<IconButton label="Close settings"><X size={18} /></IconButton>} />
+        <DialogClose disabled={closeBlocked} render={<IconButton label="Close settings"><X size={18} /></IconButton>} />
       </header>
       <div className="settings-detail" key={section}>
         {section === "general" && <>
@@ -345,6 +357,7 @@ export function Settings({ close, onChanged, modifier, permissionMode, onPermiss
           </section>
         </>}
         {section === "shortcuts" && <Shortcuts modifier={modifier} />}
+        {section === "updates" && <DesktopUpdates activeRuns={activeRuns} onInstalling={setUpdatePending} />}
         {provider && <section className="settings-card">
           <div className="settings-card-head">
             <h3 id="provider-heading">Provider</h3>
@@ -375,7 +388,8 @@ export function Settings({ close, onChanged, modifier, permissionMode, onPermiss
             <p className="settings-help">{connected && status?.authentication
               ? `${authNames[status.authentication.type] ?? status.authentication.type}${status.authentication.plan ? " · " + status.authentication.plan : ""}`
               : provider === "deepseek" ? "Set DEEPSEEK_API_KEY in the Harness home’s .env file or configure a key in DeepSeek Harness."
-              : "Uses the account signed in through the local CLI."}</p>
+              : homePath ? "Uses the account signed in through the local CLI."
+              : "Sign in to the separate profile Baton uses for this provider."}</p>
             {(probeErrors[provider] || status?.error) && <p className="provider-error" role="alert">{probeErrors[provider] || status?.error}</p>}
             {provider === "antigravity" && <div className="settings-account">
               <h4 id="settings-account-type">Account type</h4>
@@ -386,7 +400,7 @@ export function Settings({ close, onChanged, modifier, permissionMode, onPermiss
             {provider !== "deepseek" && (login?.status === "waiting" ? <div className="provider-waiting">
               <p role="status"><span className="working-dot" /> Finish sign-in in your browser.</p>
               <div className="provider-actions">
-                {login.url && <a className="button primary" href={login.url} target="_blank" rel="noreferrer">Continue in browser <ArrowUpRight size={14} /></a>}
+                {login.url && <DesktopLink className="button primary" href={login.url}>Continue in browser <ArrowUpRight size={14} /></DesktopLink>}
                 <Button disabled={!!pending} onClick={() => void signIn(true)}>Cancel sign-in</Button>
               </div>
             </div> : <div className="provider-actions">
@@ -398,16 +412,14 @@ export function Settings({ close, onChanged, modifier, permissionMode, onPermiss
             </div>)}
             {login?.status === "failed" && <p className="provider-error" role="alert">{login.error}</p>}
           </section>
-          <Collapsible className="settings-card settings-advanced" defaultOpen={hasPaths(saved) || dirty}
+          <Collapsible className="settings-card settings-advanced" defaultOpen={hasPaths(savedPaths ?? draft) || dirty}
             label={<><strong>CLI &amp; Directories</strong><span>{hasPaths(draft) ? "Custom paths" : "Using defaults"}</span></>}>
             <div className="settings-fields">
               <PathInput label="CLI executable" value={draft.executable} placeholder={`Use ${providerExecutable[provider]} from PATH`}
                 disabled={blocked} browse="file" onChange={(value) => changePath(provider, saved, "executable", value)} />
-              <PathInput label={providerHome[provider][0]} value={draft.home}
-                placeholder={providerHome[provider][1]} disabled={blocked} browse="directory"
-                onChange={(value) => changePath(provider, saved, "home", value)} />
-              {provider === "antigravity" && <PathInput label="Application data directory name" value={draft.appDataDir}
-                placeholder="antigravity-cli" disabled={blocked} maxLength={100} onChange={(value) => changePath(provider, saved, "appDataDir", value)} />}
+              {homePath && <PathInput label={homePath[0]} value={draft.home}
+                placeholder={homePath[1]} disabled={blocked} browse="directory"
+                onChange={(value) => changePath(provider, saved, "home", value)} />}
             </div>
           </Collapsible>
         </form>}

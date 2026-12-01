@@ -7,9 +7,10 @@ import { DatabaseSync } from "node:sqlite";
 import { test } from "node:test";
 import { AntigravityDriver, CodexDriver, NativeSessionActiveWriterError, NativeSessionReferencedError, NativeSessionUnavailableError } from "../src/index.ts";
 
-test("Codex deletion tolerates a missing rollout and identifies history protected by a fork", async () => {
+test("Codex deletion tolerates a missing rollout and identifies forks and active writers", async () => {
   const nativeId = randomUUID();
   const referencedId = randomUUID();
+  const busyId = randomUUID();
   const driver = new CodexDriver([process.execPath, "-e", `
     const assert = require("node:assert/strict");
     require("node:readline").createInterface({ input: process.stdin }).on("line", (line) => {
@@ -17,15 +18,17 @@ test("Codex deletion tolerates a missing rollout and identifies history protecte
       if (method === "initialized") return;
       if (method === "initialize") return console.log(JSON.stringify({ id, result: {} }));
       assert.equal(method, "thread/delete");
-      assert.ok([${JSON.stringify(nativeId)}, ${JSON.stringify(referencedId)}].includes(params.threadId));
+      assert.ok(${JSON.stringify([nativeId, referencedId, busyId])}.includes(params.threadId));
       const message = params.threadId === ${JSON.stringify(referencedId)}
         ? "cannot delete thread " + params.threadId + ": forked history still references it"
+        : params.threadId === ${JSON.stringify(busyId)} ? "thread " + params.threadId + " already has an active writer"
         : "no rollout found for thread id " + params.threadId;
       console.log(JSON.stringify({ id, error: { code: -32600, message } }));
     });
   `]);
   await driver.deleteNativeSession(process.cwd(), nativeId);
   await assert.rejects(driver.deleteNativeSession(process.cwd(), referencedId), NativeSessionReferencedError);
+  await assert.rejects(driver.deleteNativeSession(process.cwd(), busyId), NativeSessionActiveWriterError);
 });
 
 test("Antigravity deletes only the linked local transcript, summary, search index and artifacts", async (t) => {
