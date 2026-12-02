@@ -2,7 +2,7 @@ import { isTauri } from "@tauri-apps/api/core";
 import { createElement, Fragment, useState, type ComponentProps, type MouseEvent } from "react";
 import { api } from "../../client.ts";
 
-export function DesktopLink({ href, projectId, children, ...props }: ComponentProps<"a"> & { projectId?: string }) {
+export function DesktopLink({ href, threadId, children, ...props }: ComponentProps<"a"> & { threadId?: string }) {
   const [error, setError] = useState("");
   if (!href) return createElement("span", null, children);
   const fragment = href.startsWith("#");
@@ -12,7 +12,7 @@ export function DesktopLink({ href, projectId, children, ...props }: ComponentPr
     if (!opensInSystem || event.defaultPrevented) return;
     event.preventDefault();
     setError("");
-    void api("/open-link", { href, projectId }).catch((failure: unknown) => {
+    void api("/open-link", { href, threadId }).catch((failure: unknown) => {
       setError(failure instanceof Error ? failure.message : String(failure));
     });
   }

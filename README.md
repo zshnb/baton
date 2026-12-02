@@ -181,9 +181,10 @@ npm install -g @deepseek-ai/dsh
 ### 三步上手
 
 1. **连接你的编码助手**：点击侧栏左下角设置按钮（`⌘,`）进入 **Settings → Providers**，启用并连接你要使用的 Provider；如需指定路径可在 **CLI & Directories** 中自定义。
-2. **打开本地仓库**：点击 **Open project**（`⌘O`）选择一个本地 Git 仓库，或点击 **Create scratch repo** 快速创建临时仓库体验。
+2. **新建会话**：点击 **New thread**（`⌘N`）。发送第一条消息前，可以在输入框下方选择 **No project** 或已打开的项目。需要添加仓库时，点击 **Open project**（`⌘O`），也可以用 **Create scratch repo** 创建临时仓库。
 3. **接力、重跑与对比**：
-   - 发送消息前在左下角切换 Provider / 模型与推理强度，或直接用 `@codex`、`@agy`、`@claude`、`@deepseek` 路由。
+   - 发送消息前可以在左下角切换 Provider、模型与推理强度，也可以在消息开头输入 `@codex`、`@agy`、`@claude` 或 `@deepseek`，从输入框上方的列表选择模型。
+   - 在项目会话的输入框里键入 `@` 和文件名或路径的片段，按 `↑` / `↓` 浏览建议，按 `Enter` 或 `Tab` 插入相对路径。
    - 点击每条回复旁的变更统计查看单轮 Diff，点击顶栏 **Changes** 查看整条活跃分支的累计改动。
    - 想换个思路试试？在任意历史轮次点 **Rerun**，完成后点 **Compare** 对比分歧，确认后一键 **Apply to workspace**。
 

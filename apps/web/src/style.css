@@ -321,7 +321,7 @@ kbd { color: var(--quiet); font: 11.5px var(--mono); white-space: nowrap; }
 .queued-message { display: grid; gap: 2px; flex: 1; min-width: 0; font-size: 13px; }
 .queued-message > * { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .queued-message small { color: var(--muted); }
-.composer { border: 1px solid var(--border); border-radius: 26px; background: var(--surface); box-shadow: var(--composer-shadow); }
+.composer { position: relative; border: 1px solid var(--border); border-radius: 26px; background: var(--surface); box-shadow: var(--composer-shadow); }
 .composer:focus-within { border-color: var(--strong-border); }
 .composer.composer-dropping { outline: 2px solid var(--agy-fg); outline-offset: 2px; }
 .draft-images { display: flex; flex-wrap: wrap; gap: 8px; margin: 0; padding: 12px 14px 0; list-style: none; }
@@ -334,6 +334,22 @@ kbd { color: var(--quiet); font: 11.5px var(--mono); white-space: nowrap; }
   resize: none; field-sizing: content; font-size: 15px; line-height: 1.45;
 }
 .composer textarea::placeholder { color: var(--quiet); }
+.composer-suggestions {
+  position: absolute; inset-inline: 0; bottom: calc(100% + 8px); z-index: 2;
+  max-height: min(300px, 40dvh); overflow: auto; padding: 5px;
+}
+.file-suggestions .file-row { cursor: pointer; }
+.file-suggestions .file-row[aria-selected="true"] { background: var(--active); }
+.file-suggestions-status { display: flex; align-items: center; gap: 7px; padding: 8px 10px; color: var(--muted); font-size: 13px; }
+.agent-models-heading { display: flex; align-items: center; gap: 7px; padding: 6px 9px; font-size: 12px; }
+.agent-models .model-list { max-height: min(246px, 32dvh); padding: 2px 0; }
+.agent-model-option {
+  display: flex; align-items: center; justify-content: space-between; gap: 8px; min-height: 34px;
+  padding: 5px 9px; border-radius: 8px; font-size: 13px; cursor: pointer;
+}
+.agent-model-option span { min-width: 0; overflow-wrap: anywhere; }
+.agent-model-option:hover { background: var(--hover); }
+.agent-model-option[aria-selected="true"] { background: var(--active); }
 .composer-controls { display: flex; align-items: center; flex-wrap: wrap; gap: 5px; min-width: 0; padding: 0 9px 8px; }
 .composer-project, .model-trigger, .permission-mode {
   display: flex; align-items: center; gap: 5px; min-width: 0; height: 32px; padding: 0 7px;

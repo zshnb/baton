@@ -2,7 +2,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import type { PermissionMode } from "@baton/harness";
 import { isTauri } from "@tauri-apps/api/core";
 import { open as pickFolder } from "@tauri-apps/plugin-dialog";
-import { ChevronDown, ChevronRight, FolderGit2, FolderOpen, GitBranch, GitCompareArrows, History, LoaderCircle, PanelLeftClose, PanelLeftOpen, Plus, Settings2, Trash2, X } from "lucide-react";
+import { ChevronDown, ChevronRight, FolderGit2, FolderOpen, GitBranch, GitCompareArrows, History, LoaderCircle, MessageSquare, PanelLeftClose, PanelLeftOpen, Plus, Settings2, Trash2, X } from "lucide-react";
 import { api, ApiError, streamTurn } from "./client.ts";
 import { Composer, reasoningEffort, selectedModel, type ModelSelection } from "./Composer.tsx";
 import { BatonMark, Conversation, type PendingTurn } from "./Conversation.tsx";
@@ -14,16 +14,15 @@ import { RerunDialog } from "./RerunDialog.tsx";
 import { NativeSessions } from "./NativeSessions.tsx";
 import { Settings } from "./Settings.tsx";
 import { encodeImage, fileImageType, maxImageBytes, maxImages } from "./images.ts";
+import { routePrompt } from "./mentions.ts";
 import { shellWord } from "./shell.ts";
 import type { Catalog, Change, ConversationWidth, Interaction, NativeSyncResult, Opened, Project, Provider, QueueMode, Thread, ThreadView, Turn, TurnVariantSummary, Workspace, WorkspaceChange } from "./types.ts";
 import { providerIds, providerName, updateCommand } from "./types.ts";
 
 const empty: Workspace = { projects: [], threads: [] };
 const lastThread = "baton.lastThread";
-const lastProject = "baton.lastProject";
 const noTurns: Turn[] = [];
-const emptyThread: Thread = { id: "", projectId: "", title: "" };
-const emptyProject: Project = { id: "", name: "", path: "", branch: "" };
+const emptyThread: Thread = { id: "", projectId: null, title: "" };
 const message = (error: unknown) => error instanceof Error ? error.message : String(error);
 const mac = /Mac/.test(navigator.platform);
 const modifier = mac ? "⌘" : "Ctrl+";
@@ -39,7 +38,7 @@ type OutgoingTurn = {
   originalImages?: Turn["images"];
   input: {
     threadId: string;
-    projectId: string;
+    projectId: Thread["projectId"];
     provider: Provider;
     prompt: string;
     model: string;
@@ -54,13 +53,6 @@ type OutgoingTurn = {
 type Queues = Partial<Record<string, OutgoingTurn[]>>;
 const tooManyImages = (files: File[]) => files.length > maxImages || files.reduce((total, file) => total + file.size, 0) > maxImageBytes;
 const imageLimit = "Attach up to 4 images, 5 MB in total.";
-
-function routePrompt(text: string): { prompt: string; provider?: Provider } {
-  const prefix = /^@(codex|agy|claude|deepseek)(?:\s+|$)/i.exec(text);
-  if (!prefix) return { prompt: text };
-  const name = prefix[1].toLowerCase() as "codex" | "agy" | "claude" | "deepseek";
-  return { prompt: text.slice(prefix[0].length).trim(), provider: name === "agy" ? "antigravity" : name };
-}
 
 function OpenProject({ close, onOpen }: { close: () => void; onOpen: (folder?: string) => Promise<void> }) {
   const desktop = isTauri();
@@ -123,16 +115,51 @@ function Sidebar({ workspace, current, collapsed, overlay, toggle, pick, open, n
   toggle: () => void;
   pick: (thread: Thread) => void;
   open: () => void;
-  newThread: (projectId?: string) => void;
+  newThread: (projectId?: Thread["projectId"]) => void;
   runs: ThreadRuns;
   deleting: string | null;
   deleteThread: (thread: Thread) => void;
   openSettings: () => void;
 }) {
-  const [closedGroups, setClosedGroups] = useState<string[]>([]);
+  const [closedGroups, setClosedGroups] = useState<Thread["projectId"][]>([]);
   useEffect(() => {
     setClosedGroups((groups) => groups.includes(current.projectId) ? groups.filter((id) => id !== current.projectId) : groups);
   }, [current.id, current.projectId]);
+
+  function group(project?: Project) {
+    const id = project?.id ?? null;
+    const threads = workspace.threads.filter((thread) => thread.projectId === id);
+    const expanded = !closedGroups.includes(id);
+    const name = project?.name ?? "No project";
+    const icon = project ? <FolderGit2 size={15} /> : <MessageSquare size={15} />;
+    return <div className="project" key={id ?? "standalone"}>
+      <div className="project-row">
+        <Tooltip text={project?.path ?? name}><button className="project-heading" type="button" aria-expanded={expanded} onClick={() =>
+          setClosedGroups((groups) => expanded ? [...groups, id] : groups.filter((entry) => entry !== id))}>
+          {expanded ? <ChevronDown size={13} /> : <ChevronRight size={13} />}
+          {icon}<strong>{name}</strong>
+        </button></Tooltip>
+        <IconButton className="project-new" label={project ? `New thread in ${name}` : "New thread without a project"}
+          onClick={() => newThread(id)}><Plus size={15} /></IconButton>
+      </div>
+      {expanded && <div className="thread-list">
+        {threads.map((thread) => <div className="thread-row" key={thread.id}>
+          <Tooltip text={thread.title}><button type="button" className="thread-button" onClick={() => pick(thread)}
+            aria-current={current.id === thread.id ? "page" : undefined}>
+            {thread.id in runs && <LoaderCircle className="spin" size={14} />}
+            <span>{thread.title}</span>
+          </button></Tooltip>
+          {!(thread.id in runs) && <IconButton className="thread-delete"
+            label={`Permanently delete “${thread.title}”`}
+            tooltip="Delete this thread and linked Codex or Antigravity conversations"
+            disabled={deleting !== null} onClick={() => deleteThread(thread)}>
+            <Trash2 size={15} aria-hidden="true" />
+          </IconButton>}
+        </div>)}
+      </div>}
+    </div>;
+  }
+
   return <nav className="sidebar" aria-label="Projects and threads" inert={collapsed}>
     <div className="brand-row" data-tauri-drag-region={overlay ? "deep" : undefined}>
       {!overlay && <div className="brand"><BatonMark /><strong>Baton</strong></div>}
@@ -144,37 +171,9 @@ function Sidebar({ workspace, current, collapsed, overlay, toggle, pick, open, n
       <button className="sidebar-action" onClick={open}><FolderOpen size={17} /><span>Open project</span><kbd>{modifier}O</kbd></button>
     </div>
     <div className="project-list">
-      <div className="sidebar-heading">Projects</div>
-      {workspace.projects.map((project) => {
-        const threads = workspace.threads.filter((thread) => thread.projectId === project.id);
-        const expanded = !closedGroups.includes(project.id);
-        return <div className="project" key={project.id}>
-          <div className="project-row">
-            <Tooltip text={project.path}><button className="project-heading" type="button" aria-expanded={expanded} onClick={() =>
-              setClosedGroups(expanded ? [...closedGroups, project.id] : closedGroups.filter((id) => id !== project.id))}>
-              {expanded ? <ChevronDown size={13} /> : <ChevronRight size={13} />}
-              <FolderGit2 size={15} /><strong>{project.name}</strong>
-            </button></Tooltip>
-            <IconButton className="project-new" label={`New thread in ${project.name}`}
-              tooltip="New thread in this project" onClick={() => newThread(project.id)}><Plus size={15} /></IconButton>
-          </div>
-          {expanded && <div className="thread-list">
-            {threads.map((thread) => <div className="thread-row" key={thread.id}>
-              <Tooltip text={thread.title}><button type="button" className="thread-button" onClick={() => pick(thread)}
-                aria-current={current.id === thread.id ? "page" : undefined}>
-                {thread.id in runs && <LoaderCircle className="spin" size={14} />}
-                <span>{thread.title}</span>
-              </button></Tooltip>
-              {!(thread.id in runs) && <IconButton className="thread-delete"
-                label={`Permanently delete “${thread.title}”`}
-                tooltip="Delete this thread and linked Codex or Antigravity conversations"
-                disabled={deleting !== null} onClick={() => deleteThread(thread)}>
-                <Trash2 size={15} aria-hidden="true" />
-              </IconButton>}
-            </div>)}
-          </div>}
-        </div>;
-      })}
+      {workspace.threads.some((thread) => thread.projectId === null) && group()}
+      {!!workspace.projects.length && <div className="sidebar-heading">Projects</div>}
+      {workspace.projects.map((project) => group(project))}
     </div>
     <div className="sidebar-footer">
       <Tooltip text="Settings" shortcut={shortcut(",")}><button className="sidebar-action local-state" onClick={openSettings} aria-label="Open settings">
@@ -195,7 +194,7 @@ export function App() {
   const [permissionMode, setPermissionMode] = useState<PermissionMode | null>(null);
   const [queueMode, setQueueMode] = useState<QueueMode | null>(null);
   const [conversationWidth, setConversationWidth] = useState<ConversationWidth>();
-  const [catalog, setCatalog] = useState<{ id: string; value: Catalog }>();
+  const [catalog, setCatalog] = useState<{ id: Thread["projectId"]; value: Catalog }>();
   const [modelRevision, setModelRevision] = useState(0);
   const [collapsed, setCollapsed] = useState(() => window.innerWidth < 720);
   const [drawer, setDrawer] = useState<string | null>(null);
@@ -227,8 +226,10 @@ export function App() {
   const selectedThread = useRef(selected);
   const permissionRequest = useRef(0);
   const current = workspace.threads.find(({ id }) => id === selected) ?? emptyThread;
-  const project = workspace.projects.find(({ id }) => id === current.projectId) ?? emptyProject;
-  const noThread = !project.id;
+  const projectId = current.projectId;
+  const project = workspace.projects.find(({ id }) => id === projectId);
+  const workspacePath = project?.path ?? current.workspacePath;
+  const noThread = !current.id;
   const sendState = runs[current.id];
   const sending = !!sendState;
   const run = sendState && "turnId" in sendState ? sendState : undefined;
@@ -245,7 +246,7 @@ export function App() {
   const setDraft = (value: string) => setDrafts((state) => ({ ...state, [current.id]: value }));
   const setSendError = (value: string) => setSendErrors((state) => ({ ...state, [current.id]: value }));
   const visibleError = error || sendErrors[current.id];
-  const models = catalog?.id === project.id ? catalog.value : undefined;
+  const models = catalog?.id === projectId ? catalog.value : undefined;
   const turns = records[current.id] ?? noTurns;
   const displayedTurns = branchPreview?.view.turns ?? turns;
   const canSteerDraft = !!(run?.steerable && routedDraft.prompt && !draftImages.length
@@ -302,7 +303,6 @@ export function App() {
     selectedThread.current = thread.id;
     setSelected(thread.id);
     localStorage.setItem(lastThread, thread.id);
-    if (thread.projectId) localStorage.setItem(lastProject, thread.projectId);
   }
 
   useEffect(() => {
@@ -399,16 +399,16 @@ export function App() {
   useEffect(() => {
     if (noThread) return;
     let cancelled = false;
-    void api<Catalog>(`/models?project=${project.id}`).then((value) => {
+    void api<Catalog>(projectId ? `/models?project=${projectId}` : "/models").then((value) => {
       if (cancelled) return;
-      setCatalog({ id: project.id, value });
+      setCatalog({ id: projectId, value });
       setModel((selection) => {
         const other = providerIds.find((provider) => value[provider].enabled);
         return !value[selection.provider].enabled && other ? { provider: other, model: "" } : selection;
       });
     }).catch((failure) => { if (!cancelled) setError(message(failure)); });
     return () => { cancelled = true; };
-  }, [noThread, project.id, modelRevision]);
+  }, [noThread, projectId, modelRevision]);
 
   function pick(thread: Thread) {
     setError("");
@@ -435,15 +435,11 @@ export function App() {
     setDialog(false);
   }
 
-  async function newThread(projectId?: string) {
+  async function newThread(projectId = current.projectId) {
     if (creatingThread.current) return;
-    const preferred = localStorage.getItem(lastProject);
-    const target = projectId ? workspace.projects.find(({ id }) => id === projectId)
-      : noThread ? workspace.projects.find(({ id }) => id === preferred) ?? workspace.projects[0] : project;
-    if (!target) { setDialog(true); return; }
     creatingThread.current = true;
     try {
-      const thread = await api<Thread>("/threads", { projectId: target.id });
+      const thread = await api<Thread>("/threads", { projectId });
       setRecords((state) => ({ ...state, [thread.id]: [] }));
       setWorkspace((state) => ({ ...state, threads: [thread, ...state.threads] }));
       setDrawer(null);
@@ -485,7 +481,7 @@ export function App() {
     setError("");
     try {
       const result = await api<WorkspaceChange>(`/threads/${thread.id}/delete`, {});
-      showWorkspaceChange(result, workspace.projects.find(({ id }) => id === thread.projectId)?.path);
+      showWorkspaceChange(result, thread.workspacePath ?? workspace.projects.find(({ id }) => id === thread.projectId)?.path);
       setWorkspace((state) => ({ ...state, threads: state.threads.filter(({ id }) => id !== thread.id) }));
       setRecords(({ [thread.id]: removed, ...state }) => state);
       setDrafts(({ [thread.id]: removed, ...state }) => state);
@@ -501,8 +497,8 @@ export function App() {
     finally { setDeleting(null); }
   }
 
-  async function moveThread(projectId: string) {
-    if (moving || inFlight.current.has(current.id) || queueRef.current[current.id]?.length || deletingCurrent || projectId === project.id) return;
+  async function moveThread(projectId: Thread["projectId"]) {
+    if (moving || inFlight.current.has(current.id) || queueRef.current[current.id]?.length || deletingCurrent || projectId === current.projectId) return;
     setMoving(current.id);
     setError("");
     try {
@@ -586,7 +582,7 @@ export function App() {
     const job: OutgoingTurn = {
       id: crypto.randomUUID(), text, files: sentFiles, originalImages: retry?.turn.images,
       input: {
-        threadId: current.id, projectId: project.id, provider, prompt, model: chosen?.id ?? selection.model,
+        threadId: current.id, projectId, provider, prompt, model: chosen?.id ?? selection.model,
         modelLabel, permissionMode, reasoning: provider !== "antigravity" ? reasoningEffort(chosen, selection.reasoning) : undefined,
         resumeCodexThread: retry?.nativeSessionId, retryTurnId: retry?.turn.id,
       },
@@ -665,7 +661,7 @@ export function App() {
       rememberRoots(current.id, result);
       if (selectedThread.current === current.id) closePreview();
       setConfirmBranch(undefined);
-      showWorkspaceChange(result, project.path);
+      showWorkspaceChange(result, workspacePath);
     } catch (failure) { setSendError(message(failure)); }
     finally { branchBusy.current = false; setBranchPending(false); }
   }
@@ -677,7 +673,7 @@ export function App() {
     setRerunTurn(undefined);
     void runMessage({
       id: crypto.randomUUID(), text: prompt, files: [], originalImages: rerunTurn.images,
-      input: { threadId: current.id, projectId: project.id, provider: selection.provider, prompt,
+      input: { threadId: current.id, projectId, provider: selection.provider, prompt,
         model: selection.model, modelLabel, reasoning: selection.reasoning, permissionMode, rerunOfTurnId: rerunTurn.id },
     });
   }
@@ -746,7 +742,8 @@ export function App() {
             if (event.view) {
               update(() => event.view!.turns);
               rememberRoots(threadId, event.view);
-              showWorkspaceChange(event.view, workspace.projects.find(({ id }) => id === input.projectId)?.path);
+              showWorkspaceChange(event.view, workspace.threads.find(({ id }) => id === threadId)?.workspacePath
+                ?? workspace.projects.find(({ id }) => id === input.projectId)?.path);
             } else updateTurn(() => event.turn);
             if (input.rerunOfTurnId && event.turn.status !== "completed") {
               setSendErrors((state) => ({ ...state, [threadId]: event.turn.error ?? "Rerun did not complete." }));
@@ -802,11 +799,12 @@ export function App() {
           <IconButton label="New thread" shortcut={shortcut("N")} onClick={() => void newThread()}><Plus size={18} /></IconButton>
         </div>}
         {!noThread && <div className="breadcrumbs">
-          <FolderGit2 size={17} /><Tooltip text={project.path}><span className="repo-name">{project.name}</span></Tooltip>
+          {project ? <FolderGit2 size={17} /> : <MessageSquare size={17} />}
+          <Tooltip text={workspacePath ?? "No project"}><span className="repo-name">{project?.name ?? "No project"}</span></Tooltip>
           <ChevronRight size={14} className="breadcrumb-divider" /><h1>{current.title}</h1>
         </div>}
         {!noThread && <div className="top-actions">
-          <Tooltip text={project.branch}><span className="branch"><GitBranch size={15} /> <span>{project.branch}</span></span></Tooltip>
+          {project && <Tooltip text={project.branch}><span className="branch"><GitBranch size={15} /> <span>{project.branch}</span></span></Tooltip>}
           <IconButton label="Native sessions" disabled={sending || deletingCurrent}
             onClick={() => setNativeThread(current.id)}><History size={17} /></IconButton>
           <button type="button" className="changes-button" aria-label="Toggle changes" aria-expanded={!!drawer}
@@ -817,9 +815,9 @@ export function App() {
       </header>
       {noThread ? <div className="conversation"><div className="empty-thread">
         <BatonMark />
-        <h2>{workspace.projects.length ? "Start a conversation" : "Open a project to get started"}</h2>
-        <Button onClick={() => workspace.projects.length ? void newThread() : setDialog(true)}>{workspace.projects.length ? "New thread" : "Open project"}</Button>
-      </div></div> : <Conversation key={current.id} projectId={project.id} turns={displayedTurns} pending={pending} opening={!records[current.id]}
+        <h2>Start a conversation</h2>
+        <Button onClick={() => void newThread()}>New thread</Button>
+      </div></div> : <Conversation key={`conversation:${current.id}`} threadId={current.id} turns={displayedTurns} pending={pending} opening={!records[current.id]}
         selectedDiff={drawer === "thread" ? null : viewed?.id ?? null} interactions={run ?? null}
         retryCodex={branchLocked || branchPreview ? undefined : (turn, nativeSessionId) => send({ turn, nativeSessionId })}
         rerun={setRerunTurn} branchLocked={branchLocked}
@@ -842,14 +840,14 @@ export function App() {
           onClick={() => void changeBranch(branchPreview.target.id, "apply")}>Apply to workspace</Button>
         <Button disabled={branchLocked} onClick={() => setConfirmBranch({ id: branchPreview.target.id, action: "delete-variant" })}>Delete variant</Button>
       </div>}
-      {!noThread && <Composer draft={draft} setDraft={setDraft} selection={model} setSelection={setModel} catalog={models}
+      {!noThread && <Composer key={`composer:${current.id}`} projectId={projectId} draft={draft} setDraft={setDraft} selection={model} setSelection={setModel} catalog={models}
         images={draftImages} addImages={addImages}
         removeImage={(index) => setImageDrafts((state) => ({
           ...state, [current.id]: (state[current.id] ?? []).filter((_, position) => position !== index),
         }))}
         permissionMode={permissionMode} routedProvider={routedDraft.provider}
         projectPicker={records[current.id]?.length === 0 ? {
-          project, projects: workspace.projects, disabled: !!moving || sending || deletingCurrent || queued.length > 0,
+          projectId, projects: workspace.projects, disabled: !!moving || sending || deletingCurrent || queued.length > 0,
           onChange: (id) => void moveThread(id),
         } : undefined}
         loadingModels={!models}

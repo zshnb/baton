@@ -31,6 +31,12 @@ export async function api<T>(path: string, payload?: unknown): Promise<T> {
   return result.json() as Promise<T>;
 }
 
+export async function searchProjectFiles(projectId: string, query: string, signal: AbortSignal): Promise<string[]> {
+  const params = new URLSearchParams({ q: query });
+  const result = await request(`/projects/${projectId}/files?${params}`, { signal, headers: { "X-Baton": "1" } });
+  return result.json() as Promise<string[]>;
+}
+
 async function* readMessages<T>(result: Response): AsyncGenerator<T> {
   if (!result.body) throw new Error("The response stream was unavailable.");
   const reader = result.body.pipeThrough(new TextDecoderStream()).getReader();

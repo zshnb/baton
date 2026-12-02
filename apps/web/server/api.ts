@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto";
+import { rm } from "node:fs/promises";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
@@ -7,9 +8,11 @@ import { z } from "zod";
 import { formatTurnPrompt, NativeSessionActiveWriterError, NativeSessionReferencedError, NativeSessionUnavailableError, type HarnessDriver, type HarnessSession, type HistoryItem, type PermissionMode } from "@baton/harness";
 import { imageTypes, maxImageBytes, maxImages, type ImageType } from "../src/images.ts";
 import { isProjectFileLink } from "../src/links.ts";
+import { fileSearchQueryLimit } from "../src/mentions.ts";
 import type { Catalog, Interaction, LoginState, NativeSessionRecord, NativeSyncResult, Project, Provider, ProviderStatus, PublicRelease, StreamMessage, Thread, ThreadView, Turn, WorkspaceChange } from "../src/types.ts";
 import { conversationWidths, queueModes, updateCommand } from "../src/types.ts";
 import { CommandOutputHub } from "./command-output.ts";
+import { ProjectFileSearch } from "./file-search.ts";
 import { changesBetween, checkpointTree, deleteCheckpoints, deleteThreadCheckpoints, locateProject, restoreCheckpoint, saveCheckpoint, saveSafetyCheckpoint, scratchProject, snapshot } from "./git.ts";
 import { externalLink, openProjectFile, resolveProjectFile } from "./links.ts";
 import { configuredDriver, defaultProviderSettings, isolatedProvider, nativeLink, providerConfig, providerId, providerProfile } from "./providers.ts";
@@ -20,7 +23,7 @@ const steerPrompt = z.string().trim().min(1).max(25_000);
 const maxEncodedImageBytes = Math.ceil(maxImageBytes / 3) * 4;
 const newTurn = z.object({
   threadId: z.string().uuid(),
-  projectId: z.uuid().optional(),
+  projectId: z.uuid().nullish(),
   provider: providerId,
   model: z.string().max(250).default(""),
   modelLabel: z.string().trim().min(1).max(250),
@@ -36,7 +39,7 @@ const newTurn = z.object({
     data: z.string().min(1).max(maxEncodedImageBytes),
   })).max(maxImages).default([]),
 });
-const threadProject = z.object({ projectId: z.uuid() });
+const threadProject = z.object({ projectId: z.uuid().nullable() });
 const response = z.object({
   requestId: z.string().min(1).max(100),
   decision: z.enum(["allow", "deny", "cancel"]).optional(),
@@ -207,6 +210,7 @@ export function createApi(options: {
   const directory = options.directory ?? process.env.BATON_DATA_DIR ?? join(homedir(), ".baton");
   const store = new Store(directory);
   const commandOutput = new CommandOutputHub();
+  const fileSearch = new ProjectFileSearch();
   const warm = new Map<string, SessionEntry>();
   const active = new Map<string, Active>();
   const workspaceOperations = new Map<string, Promise<void>>();
@@ -218,9 +222,19 @@ export function createApi(options: {
 
   function projectsThread(id: string): { thread: Thread; project: Project } {
     const thread = store.thread(id);
-    const project = thread && store.project(thread.projectId);
-    if (!project) throw new HttpError(404, "Thread not found.");
+    const project = thread && store.workspaceForThread(id);
+    if (!thread || !project) throw new HttpError(404, "Thread not found.");
     return { thread, project };
+  }
+
+  async function withStandaloneWorkspace(save: (workspace: Omit<Project, "id">) => Thread): Promise<Thread> {
+    const workspace = await scratchProject(join(directory, "standalone"));
+    try {
+      return save(workspace);
+    } catch (error) {
+      await rm(workspace.path, { recursive: true, force: true });
+      throw error;
+    }
   }
 
   const settings = (provider: Provider) => ({ ...defaultProviderSettings, ...store.providerSettings(provider) });
@@ -238,12 +252,13 @@ export function createApi(options: {
     }
   }
 
-  function models(project: Project): Promise<Catalog> {
-    const cached = catalogCache.get(project.id);
+  function models(project?: Project): Promise<Catalog> {
+    const key = project?.id ?? "";
+    const cached = catalogCache.get(key);
     if (cached && cached.expires > Date.now()) return cached.value;
-    const value = Promise.all(providerId.options.map(async (provider) => [provider, await probe(provider, project.path)] as const))
+    const value = Promise.all(providerId.options.map(async (provider) => [provider, await probe(provider, project?.path ?? tmpdir())] as const))
       .then((entries) => Object.fromEntries(entries) as Catalog);
-    catalogCache.set(project.id, { expires: Date.now() + 90_000, value });
+    catalogCache.set(key, { expires: Date.now() + 90_000, value });
     return value;
   }
 
@@ -335,9 +350,9 @@ export function createApi(options: {
     }
     const thread = store.thread(id);
     if (!thread) return Promise.resolve({});
-    if (workspaceOperations.has(thread.projectId)) throw new HttpError(409, "This repository has a workspace operation in progress.");
-    const project = store.project(thread.projectId)!;
-    const pendingSync = syncing.get(thread.projectId);
+    const project = store.workspaceForThread(id)!;
+    if (workspaceOperations.has(project.id)) throw new HttpError(409, "This repository has a workspace operation in progress.");
+    const pendingSync = syncing.get(project.id);
     const remove = async (): Promise<WorkspaceChange> => {
       if (pendingSync?.threadId === id) await Promise.allSettled([pendingSync.result]);
       await Promise.all(closeThreadSessions(id));
@@ -558,7 +573,7 @@ export function createApi(options: {
       throw new HttpError(400, "Retry with the original message attachments.");
     }
     if (!input.prompt && !images.length && !input.retryTurnId && !input.rerunOfTurnId) throw new HttpError(400, "Enter a message or attach an image.");
-    if (input.projectId && input.projectId !== project.id) {
+    if (input.projectId !== undefined && input.projectId !== thread.projectId) {
       throw new HttpError(409, "This thread changed projects. Reopen it before sending a message.");
     }
     if (!settings(input.provider).enabled) throw new HttpError(409, "This provider is disabled in Settings.");
@@ -570,7 +585,9 @@ export function createApi(options: {
     if (closing) throw new HttpError(503, "Baton is closing.");
     if (res.destroyed) return;
     requireThreadNotDeleting(thread.id);
-    if (!store.thread(thread.id)) throw new HttpError(404, "Thread not found.");
+    if (projectsThread(thread.id).project.id !== project.id) {
+      throw new HttpError(409, "This thread changed projects. Reopen it before sending a message.");
+    }
     if ([...active.values()].some((run) => run.projectId === project.id)) {
       throw new HttpError(409, "Another turn is running in this repository.");
     }
@@ -883,6 +900,7 @@ export function createApi(options: {
             void session.close();
           }, 15 * 60_000).unref();
         }
+        fileSearch.invalidate(project.path);
         run.send({ type: "finished", turn, view: { ...view(thread.id), backupRef } });
       } catch (error) {
         warm.delete(key);
@@ -905,6 +923,13 @@ export function createApi(options: {
     const path = url.pathname.split("/").filter(Boolean);
     const localRequest = req.headers["x-baton"] === "1" && (!req.headers.origin || req.headers.origin === `http://${host}`);
     if (req.method === "GET") {
+      if (path[1] === "projects" && path.length === 4 && path[3] === "files") {
+        if (!localRequest) throw new HttpError(403, "This request must come from the local Baton app.");
+        const project = store.project(z.uuid().parse(path[2]));
+        if (!project) throw new HttpError(404, "Project not found.");
+        const query = z.string().max(fileSearchQueryLimit).parse(url.searchParams.get("q") ?? "");
+        return json(res, await fileSearch.search(project.path, query));
+      }
       if (options.desktop && url.pathname === "/api/desktop-release") {
         const version = z.string().max(128).parse(url.searchParams.get("version"));
         return json(res, await checkPublicRelease(version));
@@ -985,8 +1010,9 @@ export function createApi(options: {
         return json(res, view(thread.id));
       }
       if (path[1] === "models") {
-        const project = store.project(url.searchParams.get("project") ?? "");
-        if (!project) throw new HttpError(404, "Project not found.");
+        const id = url.searchParams.get("project");
+        const project = id === null ? undefined : store.project(id);
+        if (id !== null && !project) throw new HttpError(404, "Project not found.");
         return json(res, await models(project));
       }
     }
@@ -996,13 +1022,15 @@ export function createApi(options: {
       }
       const data = await body(req, path[1] === "turns" && path.length === 2 ? maxEncodedImageBytes + 256_000 : undefined);
       if (options.desktop && url.pathname === "/api/open-link") {
-        const { href, projectId } = z.object({ href: z.string().trim().min(1).max(16_384), projectId: z.uuid().optional() }).parse(data);
+        const { href, projectId, threadId } = z.object({
+          href: z.string().trim().min(1).max(16_384), projectId: z.uuid().optional(), threadId: z.uuid().optional(),
+        }).parse(data);
         const target = externalLink(href);
         if (target && options.openUrl) {
           try { await options.openUrl(target); }
           catch { throw new HttpError(502, "Could not open this link."); }
-        } else if (projectId && isProjectFileLink(href)) {
-          const project = store.project(projectId);
+        } else if ((projectId || threadId) && isProjectFileLink(href)) {
+          const project = threadId ? store.workspaceForThread(threadId) : store.project(projectId!);
           const file = project && await resolveProjectFile(project.path, href);
           if (!file) throw new HttpError(404, "Could not find this file in the project.");
           try { await openProjectFile(file); }
@@ -1060,14 +1088,22 @@ export function createApi(options: {
       if (path[1] === "scratch") return json(res, store.openProject(await scratchProject()));
       if (path[1] === "threads") {
         if (path.length === 4 && path[3] === "project") {
-          const { thread } = projectsThread(z.uuid().parse(path[2]));
+          const { thread, project } = projectsThread(z.uuid().parse(path[2]));
           requireThreadNotDeleting(thread.id);
           const { projectId } = threadProject.parse(data);
-          if (!store.project(projectId)) throw new HttpError(404, "Project not found.");
           if (thread.projectId === projectId) return json(res, thread);
-          const moved = store.moveEmptyThread(thread.id, projectId);
-          if (!moved) throw new HttpError(409, "The project can only be changed before the first turn.");
-          return json(res, moved);
+          if (projectId && !store.project(projectId)) throw new HttpError(404, "Project not found.");
+          const move = (target: string | Omit<Project, "id">) => {
+            requireThreadNotDeleting(thread.id);
+            if (store.workspaceForThread(thread.id)?.id !== project.id
+              || [...active.values()].some((run) => run.threadId === thread.id)) {
+              throw new HttpError(409, "This thread changed while switching projects.");
+            }
+            const moved = store.moveEmptyThread(thread.id, target);
+            if (!moved) throw new HttpError(409, "The project can only be changed before the first turn.");
+            return moved;
+          };
+          return json(res, projectId ? move(projectId) : await withStandaloneWorkspace(move));
         }
         if (path.length === 4 && path[3] === "delete") {
           return json(res, await deleteThread(z.uuid().parse(path[2])));
@@ -1095,9 +1131,12 @@ export function createApi(options: {
           if (!store.thread(thread.id)) throw new HttpError(404, "Thread not found.");
           return json(res, links);
         }
-        const { projectId } = threadProject.parse(data);
-        if (!store.project(projectId)) throw new HttpError(404, "Project not found.");
-        return json(res, store.createThread(projectId));
+        if (path.length === 2) {
+          const { projectId } = threadProject.partial().parse(data);
+          if (!projectId) return json(res, await withStandaloneWorkspace((workspace) => store.createThread(workspace)));
+          if (!store.project(projectId)) throw new HttpError(404, "Project not found.");
+          return json(res, store.createThread(projectId));
+        }
       }
       if (path[1] === "turns" && !path[2]) return serveTurn(newTurn.parse(data), res);
       if (path[1] === "turns" && path[2]) {
@@ -1105,7 +1144,9 @@ export function createApi(options: {
           const turn = store.turn(z.uuid().parse(path[2]));
           if (!turn) throw new HttpError(404, "Turn not found.");
           const { project, thread } = projectsThread(turn.threadId);
-          return json(res, await changeBranch(turn, thread, project, path[3]));
+          const result = await changeBranch(turn, thread, project, path[3]);
+          fileSearch.invalidate(project.path);
+          return json(res, result);
         }
         const run = active.get(path[2]);
         if (!run) throw new HttpError(404, "This turn has ended.");

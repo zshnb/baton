@@ -121,6 +121,9 @@ test("streams edits and resumes provider sessions after restarting Baton without
     assert.equal(opened.status, 200);
     const { project, thread } = await opened.json() as Opened;
     assert.equal(project.path, await realpath(repo));
+    const files = url + "/api/projects/" + project.id + "/files?q=exm";
+    assert.equal((await fetch(files)).status, 403);
+    assert.deepEqual(await (await fetch(files, { headers: { "X-Baton": "1" } })).json(), ["example.txt"]);
     const initial = await (await fetch(url + "/api/providers")).json() as ProvidersResponse;
     assert.equal(initial.codex.settings.enabled, true);
     const disabled: ProviderSettings = { ...initial.codex.settings, enabled: false, home: directory };
@@ -344,6 +347,42 @@ test("streams edits and resumes provider sessions after restarting Baton without
     assert.deepEqual(sessions.at(-1), { provider: "deepseek", requested: deepseekId, id: deepseekId, permissionMode: "auto" });
     assert.equal((await request(`/api/threads/${deepseekThread.id}/delete`, {})).status, 200);
     assert.ok(!deletedSessions.includes(deepseekId));
+
+    const createdStandalone = await request("/api/threads", {});
+    assert.equal(createdStandalone.status, 200);
+    const standalone = await createdStandalone.json() as Thread;
+    assert.equal(standalone.projectId, null);
+    assert.ok(standalone.workspacePath);
+    const { projects, threads } = await (await fetch(url + "/api")).json() as Workspace;
+    assert.deepEqual(projects, [project, alternate.project]);
+    assert.deepEqual(threads.find(({ id }) => id === standalone.id), standalone);
+    const models = await (await fetch(url + "/api/models")).json();
+    assert.equal(models.codex.enabled, true);
+
+    const standaloneProject = `/api/threads/${standalone.id}/project`;
+    const attached = await (await request(standaloneProject, { projectId: project.id })).json() as Thread;
+    assert.equal(attached.projectId, project.id);
+    const sendStandalone = () => request("/api/turns", {
+      threadId: standalone.id, projectId: null, provider: "codex", modelLabel: "Test", prompt: "Work without a project",
+    });
+    assert.equal((await sendStandalone()).status, 409);
+    const detached = await (await request(standaloneProject, { projectId: null })).json() as Thread;
+    assert.equal(detached.projectId, null);
+    assert.ok(detached.workspacePath && detached.workspacePath !== standalone.workspacePath);
+    assert.match(await (await sendStandalone()).text(), /"status":"completed"/);
+    assert.equal(await readFile(join(detached.workspacePath, "example.txt"), "utf8"), "codex\n");
+    assert.equal((await request(standaloneProject, { projectId: project.id })).status, 409);
+
+    const standaloneNativeId = sessions.at(-1)!.id;
+    await service.close();
+    service = createApi(options);
+    const reopenedStandalone = await (await fetch(`${url}/api/threads/${standalone.id}`)).json() as { turns: Turn[] };
+    assert.equal(reopenedStandalone.turns[0].prompt, "Work without a project");
+    assert.match(await (await sendStandalone()).text(), /"status":"completed"/);
+    assert.equal(sessions.at(-1)!.requested, standaloneNativeId);
+    assert.equal(await readFile(join(detached.workspacePath, "example.txt"), "utf8"), "codex\ncodex\n");
+    assert.equal((await request(`/api/threads/${standalone.id}/delete`, {})).status, 200);
+    assert.equal((await fetch(`${url}/api/threads/${standalone.id}`)).status, 404);
   } finally {
     await service.close();
     const closed = once(server, "close");

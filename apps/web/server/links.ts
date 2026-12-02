@@ -26,6 +26,18 @@ export async function openExternalUrl(href: string): Promise<void> {
   if (url && process.platform === "darwin") await exec("/usr/bin/open", [url]);
 }
 
+async function fileInsideProject(root: string, file: string): Promise<string | undefined> {
+  const path = relative(root, file);
+  if (!path || path === ".." || path.startsWith(`..${sep}`) || isAbsolute(path)) return;
+  if ((await stat(file)).isFile()) return file;
+}
+
+export async function resolveWorkspaceFile(root: string, path: string): Promise<string | undefined> {
+  try {
+    return await fileInsideProject(root, await realpath(resolve(root, path)));
+  } catch { /* The candidate may have been removed since the file listing was built. */ }
+}
+
 export async function resolveProjectFile(projectPath: string, href: string): Promise<string | undefined> {
   try {
     const path = /^file:\/\//i.test(href)
@@ -34,9 +46,7 @@ export async function resolveProjectFile(projectPath: string, href: string): Pro
     const root = await realpath(projectPath);
     const target = resolve(root, path);
     const file = await realpath(target).catch(() => realpath(target.replace(/:\d+(?::\d+)?$/, "")));
-    const relativePath = relative(root, file);
-    if (!relativePath || relativePath === ".." || relativePath.startsWith(`..${sep}`) || isAbsolute(relativePath)) return;
-    if ((await stat(file)).isFile()) return file;
+    return await fileInsideProject(root, file);
   } catch { /* The link does not resolve to an accessible file. */ }
 }
 

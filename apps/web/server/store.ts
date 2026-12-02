@@ -6,6 +6,14 @@ import type { NativeTranscriptTurn, PermissionMode } from "@baton/harness";
 import type { Activity, Change, ConversationWidth, ImageAttachment, NativeSessionRecord, Opened, Project, Provider, ProviderSettings, QueueMode, SteeredMessage, Thread, ThreadView, Turn, Workspace } from "../src/types.ts";
 
 export type StoredImage = ImageAttachment & { data: Uint8Array };
+type ProjectFields = Omit<Project, "id">;
+type ThreadRow = Omit<Thread, "projectId"> & { projectId: string; standalone: number; path: string };
+// Standalone threads use their own Git workspace for checkpoints.
+const selectThreads = "SELECT threads.*, projects.standalone, projects.path FROM threads JOIN projects ON projects.id = threads.projectId";
+
+function publicThread({ standalone, path, ...thread }: ThreadRow): Thread {
+  return standalone ? { ...thread, projectId: null, workspacePath: path } : thread;
+}
 type TurnRow = Omit<Turn, "activities" | "changes" | "external" | "images" | "steers" | "variants" | "canRerun"> & {
   activities: string;
   changes: string;
@@ -47,7 +55,8 @@ export class Store {
       PRAGMA journal_mode = WAL;
       PRAGMA busy_timeout = 5000;
       CREATE TABLE IF NOT EXISTS projects (
-        id TEXT PRIMARY KEY, name TEXT NOT NULL, path TEXT NOT NULL UNIQUE, branch TEXT NOT NULL
+        id TEXT PRIMARY KEY, name TEXT NOT NULL, path TEXT NOT NULL UNIQUE, branch TEXT NOT NULL,
+        standalone INTEGER NOT NULL DEFAULT 0
       );
       CREATE TABLE IF NOT EXISTS threads (
         id TEXT PRIMARY KEY, projectId TEXT NOT NULL REFERENCES projects(id), title TEXT NOT NULL,
@@ -96,6 +105,9 @@ export class Store {
       );
       CREATE INDEX IF NOT EXISTS native_turn_origins_session ON native_turn_origins(sessionId);
     `);
+    if (!this.#db.prepare("PRAGMA table_info(projects)").all().some(({ name }) => name === "standalone")) {
+      this.#db.exec("ALTER TABLE projects ADD COLUMN standalone INTEGER NOT NULL DEFAULT 0");
+    }
   }
 
   theme(): "light" | "dark" | null {
@@ -149,17 +161,26 @@ export class Store {
 
   workspace(): Workspace {
     return {
-      projects: this.#db.prepare("SELECT * FROM projects ORDER BY rowid").all() as Project[],
-      threads: this.#db.prepare("SELECT * FROM threads ORDER BY rowid DESC").all() as Thread[],
+      projects: this.#db.prepare("SELECT id, name, path, branch FROM projects WHERE standalone = 0 ORDER BY rowid").all() as Project[],
+      threads: (this.#db.prepare(`${selectThreads} ORDER BY threads.rowid DESC`).all() as ThreadRow[]).map(publicThread),
     };
   }
 
   project(id: string): Project | undefined {
-    return this.#db.prepare("SELECT * FROM projects WHERE id = ?").get(id) as Project | undefined;
+    return this.#db.prepare("SELECT id, name, path, branch FROM projects WHERE id = ? AND standalone = 0")
+      .get(id) as Project | undefined;
+  }
+
+  workspaceForThread(id: string): Project | undefined {
+    return this.#db.prepare(`
+      SELECT projects.id, projects.name, projects.path, projects.branch
+      FROM projects JOIN threads ON threads.projectId = projects.id WHERE threads.id = ?
+    `).get(id) as Project | undefined;
   }
 
   thread(id: string): Thread | undefined {
-    return this.#db.prepare("SELECT * FROM threads WHERE id = ?").get(id) as Thread | undefined;
+    const row = this.#db.prepare(`${selectThreads} WHERE threads.id = ?`).get(id) as ThreadRow | undefined;
+    return row && publicThread(row);
   }
 
   #readTurns(selection: string, id: string): Turn[] {
@@ -476,13 +497,15 @@ export class Store {
     `).run(turnId, sessionId, nativeKey, promptHash, answerHash, external);
   }
 
-  openProject(fields: Omit<Project, "id">): Opened {
+  openProject(fields: ProjectFields): Opened {
     this.#db.exec("BEGIN IMMEDIATE");
     try {
       const project = this.#db.prepare(`
         INSERT INTO projects (id, name, path, branch) VALUES (?, ?, ?, ?)
-        ON CONFLICT(path) DO UPDATE SET branch = excluded.branch RETURNING *
+        ON CONFLICT(path) DO UPDATE SET branch = excluded.branch WHERE standalone = 0
+        RETURNING id, name, path, branch
       `).get(randomUUID(), fields.name, fields.path, fields.branch) as Project;
+      if (!project) throw new Error("This folder is the workspace of a standalone thread.");
       const latest = this.#db.prepare("SELECT * FROM threads WHERE projectId = ? ORDER BY rowid DESC LIMIT 1")
         .get(project.id) as Thread | undefined;
       const thread = latest ?? this.createThread(project.id);
@@ -494,30 +517,67 @@ export class Store {
     }
   }
 
-  createThread(projectId: string): Thread {
-    const thread = { id: randomUUID(), projectId, title: "New thread", activeLeafTurnId: null, initialCheckpoint: null };
-    this.#db.prepare("INSERT INTO threads (id, projectId, title) VALUES (?, ?, ?)")
-      .run(thread.id, thread.projectId, thread.title);
-    return thread;
+  #createStandaloneWorkspace({ name, path, branch }: ProjectFields): string {
+    const id = randomUUID();
+    this.#db.prepare("INSERT INTO projects (id, name, path, branch, standalone) VALUES (?, ?, ?, ?, 1)")
+      .run(id, name, path, branch);
+    return id;
   }
 
-  moveEmptyThread(id: string, projectId: string): Thread | undefined {
-    return this.#db.prepare(`
-      UPDATE threads SET projectId = ? WHERE id = ?
+  #removeStandaloneWorkspace(id: string): void {
+    this.#db.prepare("DELETE FROM projects WHERE id = ? AND standalone = 1").run(id);
+  }
+
+  createThread(project: string | ProjectFields): Thread {
+    if (typeof project === "string") return this.#insertThread(project);
+    this.#db.exec("BEGIN IMMEDIATE");
+    try {
+      const thread = this.#insertThread(this.#createStandaloneWorkspace(project));
+      this.#db.exec("COMMIT");
+      return thread;
+    } catch (error) {
+      this.#db.exec("ROLLBACK");
+      throw error;
+    }
+  }
+
+  #insertThread(projectId: string): Thread {
+    const id = randomUUID();
+    this.#db.prepare("INSERT INTO threads (id, projectId, title) VALUES (?, ?, ?)").run(id, projectId, "New thread");
+    return this.thread(id)!;
+  }
+
+  moveEmptyThread(id: string, project: string | ProjectFields): Thread | undefined {
+    this.#db.exec("BEGIN IMMEDIATE");
+    try {
+      const current = this.#db.prepare(`
+      SELECT projectId FROM threads WHERE id = ?
         AND NOT EXISTS (SELECT 1 FROM turns WHERE threadId = threads.id)
         AND NOT EXISTS (SELECT 1 FROM harness_sessions WHERE threadId = threads.id)
-      RETURNING *
-    `).get(projectId, id) as Thread | undefined;
+      `).get(id) as { projectId: string } | undefined;
+      if (current) {
+        const projectId = typeof project === "string" ? project : this.#createStandaloneWorkspace(project);
+        this.#db.prepare("UPDATE threads SET projectId = ? WHERE id = ?").run(projectId, id);
+        if (projectId !== current.projectId) this.#removeStandaloneWorkspace(current.projectId);
+      }
+      this.#db.exec("COMMIT");
+      return current && this.thread(id);
+    } catch (error) {
+      this.#db.exec("ROLLBACK");
+      throw error;
+    }
   }
 
   deleteThread(id: string): void {
     this.#db.exec("BEGIN IMMEDIATE");
     try {
+      const workspace = this.workspaceForThread(id);
       this.#activate(id, null);
       this.#db.prepare("DELETE FROM native_turn_origins WHERE turnId IN (SELECT id FROM turns WHERE threadId = ?)").run(id);
       this.#db.prepare("DELETE FROM harness_sessions WHERE threadId = ?").run(id);
       this.#db.prepare("DELETE FROM turns WHERE threadId = ?").run(id);
       this.#db.prepare("DELETE FROM threads WHERE id = ?").run(id);
+      if (workspace) this.#removeStandaloneWorkspace(workspace.id);
       this.#db.exec("COMMIT");
     } catch (error) {
       this.#db.exec("ROLLBACK");
@@ -528,7 +588,7 @@ export class Store {
   start(turn: Turn, projectId: string, images: StoredImage[] = [], rerun = false): boolean {
     this.#db.exec("BEGIN IMMEDIATE");
     try {
-      if (this.thread(turn.threadId)?.projectId !== projectId) {
+      if (this.workspaceForThread(turn.threadId)?.id !== projectId) {
         this.#db.exec("ROLLBACK");
         return false;
       }

@@ -141,9 +141,9 @@ function CommandLog({ turnId, commandId }: { turnId: string; commandId: string }
   </>;
 }
 
-export function Conversation({ projectId, turns, pending, selectedDiff, interactions, respond, showDiff, opening, retryCodex,
+export function Conversation({ threadId, turns, pending, selectedDiff, interactions, respond, showDiff, opening, retryCodex,
   rerun, previewVariant, compareVariants, rollback, branchLocked }: {
-  projectId: string;
+  threadId: string;
   turns: Turn[];
   pending?: PendingTurn;
   selectedDiff: string | null;
@@ -162,8 +162,8 @@ export function Conversation({ projectId, turns, pending, selectedDiff, interact
   const stick = useRef(true);
   const replyComponents = useMemo<Components>(() => ({
     ...markdownComponents,
-    a: ({ node: _node, ...props }) => <DesktopLink {...props} projectId={projectId} />,
-  }), [projectId]);
+    a: ({ node: _node, ...props }) => <DesktopLink {...props} threadId={threadId} />,
+  }), [threadId]);
   const visibleTurns = pending ? [...turns, pending] : turns;
   const latestLocalTurn = turns.findLast(({ external }) => !external);
   const retryId = latestLocalTurn?.provider === "codex" && latestLocalTurn.status === "failed"

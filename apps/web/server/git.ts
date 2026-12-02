@@ -1,6 +1,6 @@
 import { execFile } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { cp, mkdtemp, realpath, rm } from "node:fs/promises";
+import { cp, mkdir, mkdtemp, realpath, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { basename, join, resolve } from "node:path";
 import { promisify } from "node:util";
@@ -29,8 +29,23 @@ export async function locateProject(input: string) {
   return { path, name: basename(path), branch };
 }
 
-export async function scratchProject() {
-  const path = await mkdtemp(join(tmpdir(), "baton-scratch-"));
+export async function listProjectFiles(cwd: string): Promise<string[]> {
+  const files = await git(cwd, ["ls-files", "--cached", "--others", "--deleted", "--exclude-standard", "-t", "-z"],
+    gitEnv, 32 * 1024 * 1024);
+  const removed = new Set<string>();
+  const candidates: string[] = [];
+  for (const entry of files.split("\0")) {
+    const path = entry.slice(2);
+    // Git reports deleted tracked paths with both H (cached) and R (removed).
+    if (entry.startsWith("R ")) removed.add(path);
+    else if (path && !path.endsWith("/")) candidates.push(path);
+  }
+  return candidates.filter((path) => !removed.has(path));
+}
+
+export async function scratchProject(directory?: string) {
+  if (directory) await mkdir(directory, { recursive: true, mode: 0o700 });
+  const path = await mkdtemp(join(directory ?? tmpdir(), directory ? "thread-" : "baton-scratch-"));
   try {
     await git(path, ["init", "--quiet", "--template=", "-b", "main"]);
     return await locateProject(path);

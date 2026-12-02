@@ -16,7 +16,7 @@ export type PublicRelease = {
   downloadUrl?: string;
 };
 export type Project = { id: string; name: string; path: string; branch: string };
-export type Thread = { id: string; projectId: string; title: string; activeLeafTurnId?: string | null; initialCheckpoint?: string | null };
+export type Thread = { id: string; projectId: string | null; title: string; activeLeafTurnId?: string | null; initialCheckpoint?: string | null; workspacePath?: string };
 export type NativeSessionRecord = {
   threadId: string;
   provider: Provider;

@@ -1,12 +1,14 @@
-import { useEffect, useRef, useState, type ReactNode } from "react";
+import { useEffect, useId, useRef, useState, type ReactNode } from "react";
 import type { Model, PermissionMode } from "@baton/harness";
 import { Toolbar } from "@base-ui/react/toolbar";
 import { ArrowUp, Check, ChevronDown, CornerUpRight, FolderGit2, ListPlus, LoaderCircle, Paperclip, ShieldAlert, ShieldCheck, Square, X } from "lucide-react";
 import { Button, IconButton, Select, Tooltip } from "./components/ui/Controls.tsx";
 import { Popover } from "./components/ui/Overlays.tsx";
 import { ProviderMark } from "./Conversation.tsx";
+import { FileSuggestions, useFileSuggestions } from "./FileSuggestions.tsx";
 import { fileImageType, imageTypes } from "./images.ts";
-import type { Catalog, Project, Provider } from "./types.ts";
+import { activeFileMention, insertFileMention, isProviderMentionAtCursor } from "./mentions.ts";
+import type { Catalog, Project, Provider, Thread } from "./types.ts";
 import { providerIds, providerName } from "./types.ts";
 
 export type ModelSelection = { provider: Provider; model: string; reasoning?: string };
@@ -24,6 +26,18 @@ function effortLabel(effort: string) {
   return effort === "xhigh" ? "Extra high" : effort.charAt(0).toUpperCase() + effort.slice(1);
 }
 
+function ModelStatus({ provider, catalog, loading }: { provider: Provider; catalog?: Catalog; loading: boolean }) {
+  const status = catalog?.[provider];
+  if (loading) return <p role="status"><LoaderCircle size={14} className="spin" aria-hidden="true" /> Loading local models…</p>;
+  if (status?.enabled === false) return <p>Enable this provider in Settings.</p>;
+  if (status?.enabled && (!status.available || !status.signedIn)) {
+    return <p>{status.error || (status.available
+      ? provider === "deepseek" ? "Configure an API key in DeepSeek Harness." : "Sign in to the local CLI to load models."
+      : "The local CLI was unavailable.")}</p>;
+  }
+  return !status?.models.length ? <p>Uses the default model configured in the CLI.</p> : null;
+}
+
 function ImagePreview({ file, disabled, remove }: { file: File; disabled: boolean; remove: () => void }) {
   const [src, setSrc] = useState<string>();
   useEffect(() => {
@@ -37,7 +51,8 @@ function ImagePreview({ file, disabled, remove }: { file: File; disabled: boolea
   </li>;
 }
 
-export function Composer({ draft, setDraft, images, addImages, removeImage, selection, setSelection, routedProvider, projectPicker, catalog, loadingModels, queueing, queueBlocked, queue, locked, stopTurn, steerTurn, steerByDefault, steering, submit, permissionMode }: {
+export function Composer({ projectId, draft, setDraft, images, addImages, removeImage, selection, setSelection, routedProvider, projectPicker, catalog, loadingModels, queueing, queueBlocked, queue, locked, stopTurn, steerTurn, steerByDefault, steering, submit, permissionMode }: {
+  projectId: Thread["projectId"];
   draft: string;
   setDraft: (value: string) => void;
   images: File[];
@@ -46,7 +61,7 @@ export function Composer({ draft, setDraft, images, addImages, removeImage, sele
   selection: ModelSelection;
   setSelection: (value: ModelSelection) => void;
   routedProvider?: Provider;
-  projectPicker?: { project: Project; projects: Project[]; disabled: boolean; onChange: (id: string) => void };
+  projectPicker?: { projectId: Thread["projectId"]; projects: Project[]; disabled: boolean; onChange: (id: Thread["projectId"]) => void };
   catalog?: Catalog;
   loadingModels: boolean;
   queueing: boolean;
@@ -64,12 +79,27 @@ export function Composer({ draft, setDraft, images, addImages, removeImage, sele
   const [dropping, setDropping] = useState(false);
   const picker = useRef<HTMLInputElement>(null);
   const editor = useRef<HTMLTextAreaElement>(null);
+  const suggestionsId = useId();
+  const [cursor, setCursor] = useState<number | null>(null);
+  const [composing, setComposing] = useState(false);
+  const [dismissed, setDismissed] = useState<{ draft: string; cursor: number | null }>();
+  const [option, setOption] = useState<number>();
+  const suggestionsCursor = locked || composing || (dismissed?.draft === draft && dismissed.cursor === cursor) ? null : cursor;
+  const agent = routedProvider && suggestionsCursor !== null && isProviderMentionAtCursor(draft, suggestionsCursor)
+    ? routedProvider : undefined;
+  const mention = projectId && !agent && suggestionsCursor !== null ? activeFileMention(draft, suggestionsCursor) : undefined;
+  const suggestions = useFileSuggestions(projectId, mention?.query);
+  const paths = suggestions?.paths ?? [];
   const selectionRequest = selectedModel(catalog, selection);
   const status = catalog?.[selection.provider];
   const routed = routedProvider && routedProvider !== selection.provider ? routedProvider : undefined;
   const reasoningLabel = routed ? `${providerName[routed]} reasoning level` : "Reasoning level";
   const effectiveSelection = routed ? { provider: routed, model: "" } : selection;
   const effectiveModel = selectedModel(catalog, effectiveSelection);
+  const agentModels = agent ? catalog?.[agent].models ?? [] : [];
+  const optionCount = agent ? agentModels.length : paths.length;
+  const initialOption = Math.max(0, agentModels.findIndex(({ id }) => id === effectiveModel?.id));
+  const activeOption = Math.min(option ?? initialOption, optionCount - 1);
   const efforts = effectiveModel?.reasoning ?? [];
   const selectedEffort = effectiveSelection.reasoning ?? "";
   const effortOptions = [{ value: "", label: effectiveModel?.defaultReasoning
@@ -80,6 +110,37 @@ export function Composer({ draft, setDraft, images, addImages, removeImage, sele
   const sendLabel = steerByDefault ? "Steer message" : queueing ? "Queue message" : "Send message";
   const sendDraft = steerByDefault ? steerTurn : submit;
   const draftUnavailable = (!draft.trim() && !images.length) || locked || steering;
+
+  function trackCursor(input: HTMLTextAreaElement) {
+    const next = input.selectionStart === input.selectionEnd ? input.selectionStart : null;
+    if (next !== cursor) setOption(undefined);
+    setCursor(next);
+  }
+
+  function applySuggestion(next: { draft: string; cursor: number }) {
+    setDismissed(next);
+    if (next.draft === draft) return;
+    setDraft(next.draft);
+    const input = editor.current;
+    requestAnimationFrame(() => {
+      if (!input?.isConnected || document.activeElement !== input || input.value !== next.draft) return;
+      input.setSelectionRange(next.cursor, next.cursor);
+      setCursor(next.cursor);
+    });
+  }
+
+  function chooseFile(path: string) {
+    if (!mention) return;
+    const next = insertFileMention(draft, mention, path);
+    if (next.draft.length <= 25_000) applySuggestion(next);
+  }
+
+  function chooseAgentModel(model: Model) {
+    if (!agent || cursor === null) return;
+    setSelection(effectiveSelection.model === model.id ? effectiveSelection : { provider: agent, model: model.id });
+    const space = cursor === draft.length && !/\s$/.test(draft) && draft.length < 25_000 ? " " : "";
+    applySuggestion({ draft: draft + space, cursor: cursor + space.length });
+  }
 
   return (
     <div className="composer-area">
@@ -116,16 +177,65 @@ export function Composer({ draft, setDraft, images, addImages, removeImage, sele
           {images.map((file, index) => <ImagePreview key={`${file.name}-${file.lastModified}-${index}`}
             file={file} disabled={locked} remove={() => removeImage(index)} />)}
         </ul>}
-        <textarea ref={editor} rows={2} value={draft} maxLength={25_000} onChange={(event) => setDraft(event.target.value)}
+        <textarea ref={editor} rows={2} value={draft} maxLength={25_000} onChange={(event) => {
+          setDraft(event.currentTarget.value);
+          trackCursor(event.currentTarget);
+          setOption(undefined);
+          setDismissed(undefined);
+        }}
           aria-label="Message Baton" placeholder={dropping ? "Drop images here" : "Message Baton…"}
+          aria-autocomplete="list"
+          aria-controls={optionCount ? suggestionsId : undefined}
+          aria-activedescendant={activeOption >= 0 ? suggestionsId + "-" + activeOption : undefined}
+          onFocus={(event) => trackCursor(event.currentTarget)}
+          onSelect={(event) => trackCursor(event.currentTarget)}
+          onBlur={() => setCursor(null)}
+          onCompositionStart={() => setComposing(true)}
+          onCompositionEnd={(event) => { setComposing(false); trackCursor(event.currentTarget); }}
           onKeyDown={(event) => {
             const { isComposing, keyCode } = event.nativeEvent;
             // WebKit can report the IME confirmation key (229) after compositionend.
-            if (event.key === "Enter" && !event.shiftKey && !isComposing && keyCode !== 229) {
+            if (isComposing || keyCode === 229) return;
+            if ((mention || agent) && event.key === "Escape") {
               event.preventDefault();
+              setDismissed({ draft, cursor });
+              return;
+            }
+            if (activeOption >= 0 && !event.shiftKey && !event.metaKey && !event.ctrlKey && !event.altKey) {
+              if (event.key === "ArrowDown" || event.key === "ArrowUp") {
+                event.preventDefault();
+                const next = (activeOption + (event.key === "ArrowDown" ? 1 : -1) + optionCount) % optionCount;
+                setOption(next);
+                document.getElementById(suggestionsId + "-" + next)?.scrollIntoView({ block: "nearest" });
+                return;
+              }
+              if (event.key === "Enter" || event.key === "Tab") {
+                event.preventDefault();
+                if (agent) chooseAgentModel(agentModels[activeOption]);
+                else chooseFile(paths[activeOption]);
+                return;
+              }
+            }
+            if (event.key === "Enter" && !event.shiftKey) {
+              event.preventDefault();
+              if (mention && !suggestions) return;
               sendDraft?.();
             }
           }} />
+        {mention && <FileSuggestions id={suggestionsId} paths={suggestions?.paths} failed={!!suggestions?.failed}
+          selected={activeOption} onChoose={chooseFile} />}
+        {agent && <div className="composer-suggestions agent-models ui-floating" onMouseDown={(event) => event.preventDefault()}>
+          <div className="agent-models-heading"><ProviderMark provider={agent} small /><strong>{providerName[agent]} models</strong></div>
+          <div className="model-list">
+            <ModelStatus provider={agent} catalog={catalog} loading={loadingModels} />
+            {!!agentModels.length && <div id={suggestionsId} role="listbox" aria-label={providerName[agent] + " models"}>
+              {agentModels.map((model, index) => <div key={model.id} id={suggestionsId + "-" + index} role="option"
+                aria-selected={index === activeOption} className="agent-model-option" onClick={() => chooseAgentModel(model)}>
+                <span>{model.label}</span>{model.id === effectiveModel?.id && <Check size={14} aria-hidden="true" />}
+              </div>)}
+            </div>}
+          </div>
+        </div>}
         <div className="composer-controls">
           <input ref={picker} type="file" hidden multiple accept={imageTypes.join(",")} aria-label="Choose image files"
             onChange={(event) => {
@@ -154,20 +264,13 @@ export function Composer({ draft, setDraft, images, addImages, removeImage, sele
                 ))}
               </Toolbar.Root>
               <div className="model-list">
-                {loadingModels && <p><LoaderCircle size={14} className="spin" /> Loading local models…</p>}
-                {status?.enabled === false && <p>Enable this provider in Settings.</p>}
-                {status?.enabled && (!status.available || !status.signedIn) && (
-                  <p>{status.error || (status.available
-                    ? selection.provider === "deepseek" ? "Configure an API key in DeepSeek Harness." : "Sign in to the local CLI to load models."
-                    : "The local CLI was unavailable.")}</p>
-                )}
+                <ModelStatus provider={selection.provider} catalog={catalog} loading={loadingModels} />
                 {!!status?.models.length && <Toolbar.Root orientation="vertical" aria-label="Models">
                   {status.models.map((model) => <Toolbar.Button key={model.id} type="button" aria-pressed={selectionRequest?.id === model.id}
                     onClick={() => { setSelection({ provider: selection.provider, model: model.id }); setOpen(false); }}>
                     <span>{model.label}</span>{selectionRequest?.id === model.id && <Check size={14} />}
                   </Toolbar.Button>)}
                 </Toolbar.Root>}
-                {!loadingModels && status?.enabled !== false && !status?.models.length && <p>Uses the default model configured in the CLI.</p>}
               </div>
             </Popover>
             <div className="composer-effort">
@@ -180,9 +283,11 @@ export function Composer({ draft, setDraft, images, addImages, removeImage, sele
             </div>
           </div>
           {projectPicker && <Select className="composer-project" label="Choose a project" side="top"
-            value={projectPicker.project.id} disabled={projectPicker.disabled} onChange={projectPicker.onChange}
-            options={projectPicker.projects.map((project) => ({ value: project.id, label: project.name,
-              detail: project.path, icon: <FolderGit2 size={14} aria-hidden="true" /> }))} />}
+            value={projectPicker.projectId ?? ""} disabled={projectPicker.disabled}
+            onChange={(id) => projectPicker.onChange(id || null)}
+            options={[{ value: "", label: "No project" }, ...projectPicker.projects.map((project) => ({
+              value: project.id, label: project.name, detail: project.path, icon: <FolderGit2 size={14} aria-hidden="true" />,
+            }))]} />}
           <div className="send-controls">
             <span className={`permission-mode ${fullAccess ? "full-access" : ""}`} title="Global permission mode · Settings → General">
               {fullAccess ? <ShieldAlert size={15} aria-hidden="true" /> : <ShieldCheck size={15} aria-hidden="true" />}
