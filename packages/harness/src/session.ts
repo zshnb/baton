@@ -22,6 +22,7 @@ export type NativeTranscriptTurn = {
   answer: string;
   legacyCombinedPrompt?: string;
   legacyJoinedAnswer?: string;
+  steerOffsets?: { prompt: string; answerOffset: number }[];
   createdAt?: number;
   completedAt?: number;
 };

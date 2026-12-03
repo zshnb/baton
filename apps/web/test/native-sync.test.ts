@@ -22,16 +22,19 @@ test("Codex sync restores message boundaries in older replies and imports new re
   const parts = ["I will investigate.", "Found it.", "Fixed.\n\n- Verified"];
   const oldAnswer = parts.join("");
   const answer = parts.join("\n\n");
+  const steer = { id: randomUUID(), prompt: "Use the smaller solution", createdAt: Date.now() };
   const keys = ["linked", "unlinked", "imported", "new"];
   const existingIds: string[] = [];
   for (const key of keys.slice(0, 2)) {
     const turn: Turn = {
       id: randomUUID(), parentId: existingIds.at(-1) ?? null, threadId: thread.id,
-      provider: "codex", model: "", modelLabel: "Fixture", prompt: key, answer: oldAnswer, status: "completed",
+      provider: "codex", model: "", modelLabel: "Fixture", prompt: key,
+      answer: key === "linked" ? answer : oldAnswer, status: "completed",
+      ...(key === "linked" && { steers: [steer] }),
       activities: [], changes: [], error: null, createdAt: Date.now(), completedAt: Date.now(),
     };
     assert.equal(store.start(turn, project.id), true);
-    store.finish(turn, session, { wirePrompt: key, nativeKey: key === "linked" ? key : undefined });
+    store.finish(turn, session, { wirePrompt: key === "linked" ? key + "\n" + steer.prompt : key, nativeKey: key === "linked" ? key : undefined });
     existingIds.push(turn.id);
   }
   assert.equal(store.mergeNativeHistory(session, [{ key: "imported", prompt: "imported", answer: oldAnswer }]), 1);
@@ -39,7 +42,10 @@ test("Codex sync restores message boundaries in older replies and imports new re
   const data = keys.map((key) => ({
     id: key, status: "completed", items: [
       { type: "userMessage", content: [{ type: "text", text: key }] },
-      ...parts.map((text, index) => ({ type: "agentMessage", phase: index === 2 ? "final_answer" : "commentary", text })),
+      { type: "agentMessage", phase: "commentary", text: parts[0] },
+      ...(key === "linked" ? [{ type: "userMessage", content: [{ type: "text", text: steer.prompt }] }] : []),
+      { type: "agentMessage", phase: "commentary", text: parts[1] },
+      { type: "agentMessage", phase: "final_answer", text: parts[2] },
     ],
   }));
   const driver = new CodexDriver([process.execPath, "-e", `
@@ -55,6 +61,7 @@ test("Codex sync restores message boundaries in older replies and imports new re
   assert.equal(store.mergeNativeHistory(session, history), keys.length);
   const turns = store.turns(thread.id);
   assert.deepEqual(turns.map((turn) => turn.answer), keys.map(() => answer));
+  assert.deepEqual(turns[0].steers, [{ ...steer, answerOffset: parts[0].length }]);
   assert.deepEqual(turns.slice(0, 3).map((turn) => turn.id), [...existingIds, imported.id]);
   assert.equal(store.nativeSession(thread.id, "codex", session.profile)?.throughTurnId, existingIds[1]);
   assert.equal(store.mergeNativeHistory(session, history), 0);

@@ -1,12 +1,12 @@
 import { useEffect, useId, useRef, useState, type ReactNode } from "react";
 import type { Model, PermissionMode } from "@baton/harness";
 import { Toolbar } from "@base-ui/react/toolbar";
-import { ArrowUp, Check, ChevronDown, CornerUpRight, FolderGit2, ListPlus, LoaderCircle, Paperclip, ShieldAlert, ShieldCheck, Square, X } from "lucide-react";
+import { ArrowUp, Check, ChevronDown, CornerUpRight, FileText, FolderGit2, ListPlus, LoaderCircle, Paperclip, ShieldAlert, ShieldCheck, Square, X } from "lucide-react";
 import { Button, IconButton, Select, Tooltip } from "./components/ui/Controls.tsx";
 import { Popover } from "./components/ui/Overlays.tsx";
 import { ProviderMark } from "./Conversation.tsx";
 import { FileSuggestions, useFileSuggestions } from "./FileSuggestions.tsx";
-import { fileImageType, imageTypes } from "./images.ts";
+import { fileImageType, maxImageBytes } from "./images.ts";
 import { activeFileMention, insertFileMention, isProviderMentionAtCursor } from "./mentions.ts";
 import type { Catalog, Project, Provider, Thread } from "./types.ts";
 import { providerIds, providerName } from "./types.ts";
@@ -38,26 +38,28 @@ function ModelStatus({ provider, catalog, loading }: { provider: Provider; catal
   return !status?.models.length ? <p>Uses the default model configured in the CLI.</p> : null;
 }
 
-function ImagePreview({ file, disabled, remove }: { file: File; disabled: boolean; remove: () => void }) {
+function AttachmentPreview({ file, disabled, remove }: { file: File; disabled: boolean; remove: () => void }) {
   const [src, setSrc] = useState<string>();
   useEffect(() => {
+    if (!fileImageType(file) || file.size === 0 || file.size > maxImageBytes) return;
     const url = URL.createObjectURL(file);
     setSrc(url);
     return () => URL.revokeObjectURL(url);
   }, [file]);
-  return <li className="draft-image" title={file.name}>
-    <img src={src} alt={file.name || "Pasted image"} />
-    <IconButton label={`Remove ${file.name || "pasted image"}`} disabled={disabled} onClick={remove}><X size={13} /></IconButton>
+  const name = file.name || "Attachment";
+  return <li className={src ? "draft-image" : "file-attachment"} title={name}>
+    {src ? <img src={src} alt={name} /> : <><FileText size={16} aria-hidden="true" /><span>{name}</span></>}
+    <IconButton label={"Remove " + name} disabled={disabled} onClick={remove}><X size={13} /></IconButton>
   </li>;
 }
 
-export function Composer({ projectId, draft, setDraft, images, addImages, removeImage, selection, setSelection, routedProvider, projectPicker, catalog, loadingModels, queueing, queueBlocked, queue, locked, stopTurn, steerTurn, steerByDefault, steering, submit, permissionMode }: {
+export function Composer({ projectId, draft, setDraft, files, addFiles, removeFile, selection, setSelection, routedProvider, projectPicker, catalog, loadingModels, queueing, queueBlocked, queue, locked, stopTurn, steerTurn, steerByDefault, steering, submit, permissionMode }: {
   projectId: Thread["projectId"];
   draft: string;
   setDraft: (value: string) => void;
-  images: File[];
-  addImages: (files: File[]) => void;
-  removeImage: (index: number) => void;
+  files: File[];
+  addFiles: (files: File[]) => void;
+  removeFile: (index: number) => void;
   selection: ModelSelection;
   setSelection: (value: ModelSelection) => void;
   routedProvider?: Provider;
@@ -109,7 +111,7 @@ export function Composer({ projectId, draft, setDraft, images, addImages, remove
   useEffect(() => { if (locked) setOpen(false); }, [locked]);
   const sendLabel = steerByDefault ? "Steer message" : queueing ? "Queue message" : "Send message";
   const sendDraft = steerByDefault ? steerTurn : submit;
-  const draftUnavailable = (!draft.trim() && !images.length) || locked || steering;
+  const draftUnavailable = (!draft.trim() && !files.length) || locked || steering;
 
   function trackCursor(input: HTMLTextAreaElement) {
     const next = input.selectionStart === input.selectionEnd ? input.selectionStart : null;
@@ -153,10 +155,9 @@ export function Composer({ projectId, draft, setDraft, images, addImages, remove
         onPaste={(event) => {
           const files = Array.from(event.clipboardData.files.length ? event.clipboardData.files
             : Array.from(event.clipboardData.items, (item) => item.getAsFile()).filter((file) => file !== null));
-          const pasted = files.filter((file) => file.type.startsWith("image/") || fileImageType(file));
-          if (locked || !pasted.length) return;
+          if (locked || !files.length) return;
           if (!event.clipboardData.getData("text/plain")) event.preventDefault();
-          addImages(pasted);
+          addFiles(files);
         }}
         onDragOver={(event) => {
           if (!event.dataTransfer.types.includes("Files")) return;
@@ -171,11 +172,11 @@ export function Composer({ projectId, draft, setDraft, images, addImages, remove
           setDropping(false);
           if (!event.dataTransfer.files.length) return;
           event.preventDefault();
-          if (!locked) addImages(Array.from(event.dataTransfer.files));
+          if (!locked) addFiles(Array.from(event.dataTransfer.files));
         }}>
-        {!!images.length && <ul className="draft-images" aria-label="Attached images">
-          {images.map((file, index) => <ImagePreview key={`${file.name}-${file.lastModified}-${index}`}
-            file={file} disabled={locked} remove={() => removeImage(index)} />)}
+        {!!files.length && <ul className="draft-attachments" aria-label="Attachments">
+          {files.map((file, index) => <AttachmentPreview key={`${file.name}-${file.lastModified}-${index}`}
+            file={file} disabled={locked} remove={() => removeFile(index)} />)}
         </ul>}
         <textarea ref={editor} rows={2} value={draft} maxLength={25_000} onChange={(event) => {
           setDraft(event.currentTarget.value);
@@ -183,7 +184,7 @@ export function Composer({ projectId, draft, setDraft, images, addImages, remove
           setOption(undefined);
           setDismissed(undefined);
         }}
-          aria-label="Message Baton" placeholder={dropping ? "Drop images here" : "Message Baton…"}
+          aria-label="Message Baton" placeholder={dropping ? "Drop files here" : "Message Baton…"}
           aria-autocomplete="list"
           aria-controls={optionCount ? suggestionsId : undefined}
           aria-activedescendant={activeOption >= 0 ? suggestionsId + "-" + activeOption : undefined}
@@ -237,12 +238,12 @@ export function Composer({ projectId, draft, setDraft, images, addImages, remove
           </div>
         </div>}
         <div className="composer-controls">
-          <input ref={picker} type="file" hidden multiple accept={imageTypes.join(",")} aria-label="Choose image files"
+          <input ref={picker} type="file" hidden multiple aria-label="Choose files"
             onChange={(event) => {
-              addImages(Array.from(event.currentTarget.files ?? []));
+              addFiles(Array.from(event.currentTarget.files ?? []));
               event.currentTarget.value = "";
             }} />
-          <IconButton label="Attach images" disabled={locked} onClick={() => picker.current?.click()}>
+          <IconButton label="Attach files" disabled={locked} onClick={() => picker.current?.click()}>
             <Paperclip size={17} aria-hidden="true" />
           </IconButton>
           <div className="model-picker">

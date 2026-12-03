@@ -1,7 +1,7 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { Fragment, useEffect, useMemo, useRef, useState } from "react";
 import Markdown from "react-markdown";
 import type { Components } from "react-markdown";
-import { CircleHelp, Copy, FileCode2, GitCompareArrows, ListChecks, LoaderCircle, ShieldAlert, Terminal, Wrench } from "lucide-react";
+import { CircleHelp, Copy, Download, FileCode2, FileText, GitCompareArrows, ListChecks, LoaderCircle, ShieldAlert, Terminal, Wrench } from "lucide-react";
 import { Button, IconButton, Input, RadioChoices, Select } from "./components/ui/Controls.tsx";
 import { DesktopLink } from "./components/ui/DesktopLink.ts";
 import { Collapsible } from "./components/ui/Overlays.tsx";
@@ -11,6 +11,7 @@ import type { CommandOutput, Interaction, Provider, Turn } from "./types.ts";
 import { providerName } from "./types.ts";
 import { Stat, totals } from "./Diff.tsx";
 import { conversationMarkdown } from "./markdown.ts";
+import { turnReplySections } from "./turn-reply.ts";
 
 export function BatonMark() {
   return <span className="brand-mark" aria-hidden="true"><i></i><i></i></span>;
@@ -106,7 +107,7 @@ const markdownComponents: Components = {
   },
 };
 
-export type PendingTurn = Turn & { imagePreviews: { name: string; src: string }[] };
+export type PendingTurn = Turn & { filePreviews: { name: string; src?: string }[] };
 
 function CommandLog({ turnId, commandId }: { turnId: string; commandId: string }) {
   const [output, setOutput] = useState<CommandOutput>();
@@ -191,20 +192,20 @@ export function Conversation({ threadId, turns, pending, selectedDiff, interacti
         {visibleTurns.map((turn) => (
           <article className="turn" key={turn.id} aria-label={`${providerName[turn.provider]} turn`}>
             <div className="message-user">
-              {(!!turn.images?.length || (turn === pending && !!pending.imagePreviews.length)) && <div className="message-images" role="group" aria-label="Attached images">
-                {turn.images?.map(({ id, name }) => <img key={id} src={apiUrl(`/images/${id}`)} alt={name} loading="lazy" />)}
-                {turn === pending && pending.imagePreviews.map(({ name, src }) => <img key={src} src={src} alt={name} />)}
-              </div>}
+              {(!!turn.images?.length || !!turn.attachments?.length || (turn === pending && !!pending.filePreviews.length)) &&
+                <div className="message-attachments" role="group" aria-label="Attachments">
+                  {turn.images?.map(({ id, name }) => <img key={id} src={apiUrl(`/images/${id}`)} alt={name} loading="lazy" />)}
+                  {turn.attachments?.map(({ id, name }) => <a key={id} className="file-attachment"
+                    href={apiUrl(`/attachments/${id}`)} download={name} title={name} aria-label={"Download " + name}>
+                    <FileText size={16} aria-hidden="true" /><span>{name}</span><Download size={14} aria-hidden="true" />
+                  </a>)}
+                  {turn === pending && pending.filePreviews.map(({ name, src }, index) => src
+                    ? <img key={src} src={src} alt={name} />
+                    : <div key={index} className="file-attachment" title={name}><FileText size={16} aria-hidden="true" /><span>{name}</span></div>)}
+                </div>}
               {turn.prompt && <div className="bubble">{turn.prompt}</div>}
               <div className="user-meta"><time dateTime={new Date(turn.createdAt).toISOString()}>{clock.format(turn.createdAt)}</time>
                 {turn.prompt && <CopyButton text={turn.prompt} label="Copy message" />}</div>
-              {turn.steers?.map(({ id, prompt, createdAt }) => <div key={id} className="steered-message">
-                <div className="bubble">{prompt}</div>
-                <div className="user-meta"><span>Steered</span>
-                  <time dateTime={new Date(createdAt).toISOString()}>{clock.format(createdAt)}</time>
-                  <CopyButton text={prompt} label="Copy steered message" />
-                </div>
-              </div>)}
             </div>
             <div className="message-assistant">
               <div className="assistant-content">
@@ -250,8 +251,17 @@ export function Conversation({ threadId, turns, pending, selectedDiff, interacti
                     })}</div>
                   </Collapsible>
                 )}
-                {turn.answer && <div className="markdown"><Markdown {...conversationMarkdown} components={replyComponents}
-                  remarkRehypeOptions={{ clobberPrefix: `answer-${turn.id}-` }}>{turn.answer}</Markdown></div>}
+                {turnReplySections(turn).map(({ answer, steer }, index) => <Fragment key={index}>
+                  {answer.trim() && <div className="markdown"><Markdown {...conversationMarkdown} components={replyComponents}
+                    remarkRehypeOptions={{ clobberPrefix: `answer-${turn.id}-${index}-` }}>{answer}</Markdown></div>}
+                  {steer && <div className="steered-message">
+                    <div className="bubble">{steer.prompt}</div>
+                    <div className="user-meta"><span>Steered</span>
+                      <time dateTime={new Date(steer.createdAt).toISOString()}>{clock.format(steer.createdAt)}</time>
+                      <CopyButton text={steer.prompt} label="Copy steered message" />
+                    </div>
+                  </div>}
+                </Fragment>)}
                 {turn.status === "running" && <div className="turn-state" role="status">
                   <span className="working-dot" aria-hidden="true" />
                   <span className="turn-state-label">

@@ -8,6 +8,7 @@ import { test } from "node:test";
 import { AntigravityDriver, ClaudeDriver, CodexDriver, DeepSeekDriver } from "@baton/harness";
 import { createApi } from "../server/api.ts";
 import { Store } from "../server/store.ts";
+import { turnReplySections } from "../src/turn-reply.ts";
 import type { CommandOutputFrame, Opened, StreamMessage, Turn } from "../src/types.ts";
 
 async function* messages<T>(response: Response): AsyncGenerator<T> {
@@ -58,12 +59,16 @@ test("streams Codex message boundaries, thinking and command output and steers t
         notify("item/commandExecution/outputDelta", { itemId: "command", delta: " more output" });
         return send({ id, error: { code: -32600, message: "Rejected by fixture" } });
       }
-      assert.equal(params.input[0].text, "Use the smaller solution");
+      if (params.input[0].text === "Use the smaller solution") {
+        notify("item/agentMessage/delta", { itemId: "second-progress", delta: "Found it." });
+        setTimeout(() => send({ id, result: { turnId: "turn" } }), 25);
+        return;
+      }
+      assert.equal(params.input[0].text, "Verify it");
       send({ id, result: { turnId: "turn" } });
       notify("item/commandExecution/outputDelta", { itemId: "command", delta: "x".repeat(17000) + "final output" });
       notify("item/completed", { item: { ...command, aggregatedOutput: "native output payload", exitCode: 0 } });
       notify("item/reasoning/summaryTextDelta", { itemId: "thought", summaryIndex: 1, delta: "Second thought." });
-      notify("item/agentMessage/delta", { itemId: "second-progress", delta: "Found it." });
       notify("item/agentMessage/delta", { itemId: "answer", delta: "Done.\\n\\n- Verified" });
       notify("turn/completed", { turn: { id: "turn", status: "completed" } });
     });
@@ -111,6 +116,14 @@ test("streams Codex message boundaries, thinking and command output and steers t
     assert.equal((await post(route + "/steer", { prompt: "Use the smaller solution" })).status, 200);
     let finished: Turn | undefined;
     const tailEvents: StreamMessage[] = [];
+    for (let next = await events.next(); !next.done; next = await events.next()) {
+      const event = next.value;
+      tailEvents.push(event);
+      if (event.type === "text") streamedAnswer += event.text;
+      if (event.type === "steer") break;
+    }
+    assert.equal(streamedAnswer, "I will investigate.\n\nFound it.");
+    assert.equal((await post(route + "/steer", { prompt: "Verify it" })).status, 200);
     for await (const event of events) {
       tailEvents.push(event);
       if (event.type === "text") streamedAnswer += event.text;
@@ -120,8 +133,17 @@ test("streams Codex message boundaries, thinking and command output and steers t
     assert.equal(streamedAnswer, "I will investigate.\n\nFound it.\n\nDone.\n\n- Verified");
     assert.equal(finished.answer, streamedAnswer);
     assert.equal(finished.reasoning, "First thought.\n\nSecond thought.");
-    assert.deepEqual(finished.steers?.map(({ prompt }) => prompt), ["Use the smaller solution"]);
-    assert.equal(tailEvents.filter(({ type }) => type === "steer").length, 1);
+    const steers = tailEvents.filter((event) => event.type === "steer").map(({ message }) => message);
+    assert.deepEqual(steers.map(({ prompt, answerOffset }) => [prompt, answerOffset]), [
+      ["Use the smaller solution", "I will investigate.".length],
+      ["Verify it", "I will investigate.\n\nFound it.".length],
+    ]);
+    assert.deepEqual(finished.steers, steers);
+    assert.deepEqual(turnReplySections(finished).map(({ answer, steer }) => [answer, steer?.prompt]), [
+      ["I will investigate.", "Use the smaller solution"],
+      ["\n\nFound it.", "Verify it"],
+      ["\n\nDone.\n\n- Verified", undefined],
+    ]);
     assert.equal(finished.activities.length, 1);
     assert.doesNotMatch(JSON.stringify(finished), /live output|final output|native output payload|raw reasoning/);
     const finalTail = (await output.next()).value;

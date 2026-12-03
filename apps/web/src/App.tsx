@@ -13,7 +13,8 @@ import { useCopy, useNotify } from "./components/ui/Feedback.tsx";
 import { RerunDialog } from "./RerunDialog.tsx";
 import { NativeSessions } from "./NativeSessions.tsx";
 import { Settings } from "./Settings.tsx";
-import { encodeImage, fileImageType, maxImageBytes, maxImages } from "./images.ts";
+import { encodeAttachment, maxAttachmentBytes, maxAttachments } from "./attachments.ts";
+import { fileImageType, maxImageBytes } from "./images.ts";
 import { routePrompt } from "./mentions.ts";
 import { shellWord } from "./shell.ts";
 import type { Catalog, Change, ConversationWidth, Interaction, NativeSyncResult, Opened, Project, Provider, QueueMode, Thread, ThreadView, Turn, TurnVariantSummary, Workspace, WorkspaceChange } from "./types.ts";
@@ -35,7 +36,7 @@ type OutgoingTurn = {
   id: string;
   text: string;
   files: File[];
-  originalImages?: Turn["images"];
+  originalAttachments?: Pick<Turn, "images" | "attachments">;
   input: {
     threadId: string;
     projectId: Thread["projectId"];
@@ -51,8 +52,8 @@ type OutgoingTurn = {
   };
 };
 type Queues = Partial<Record<string, OutgoingTurn[]>>;
-const tooManyImages = (files: File[]) => files.length > maxImages || files.reduce((total, file) => total + file.size, 0) > maxImageBytes;
-const imageLimit = "Attach up to 4 images, 5 MB in total.";
+const tooManyFiles = (files: File[]) => files.length > maxAttachments || files.reduce((total, file) => total + file.size, 0) > maxAttachmentBytes;
+const attachmentLimit = "Attach up to 4 files, 25 MB in total.";
 
 function OpenProject({ close, onOpen }: { close: () => void; onOpen: (folder?: string) => Promise<void> }) {
   const desktop = isTauri();
@@ -189,7 +190,8 @@ export function App() {
   const [records, setRecords] = useState<Record<string, Turn[]>>({});
   const [detachedRoots, setDetachedRoots] = useState<Record<string, TurnVariantSummary[]>>({});
   const [drafts, setDrafts] = useState<Record<string, string>>({});
-  const [imageDrafts, setImageDrafts] = useState<Record<string, File[]>>({});
+  const [fileDrafts, setFileDrafts] = useState<Record<string, File[]>>({});
+  const fileDraftsRef = useRef(fileDrafts);
   const [model, setModel] = useState<ModelSelection>({ provider: "codex", model: "" });
   const [permissionMode, setPermissionMode] = useState<PermissionMode | null>(null);
   const [queueMode, setQueueMode] = useState<QueueMode | null>(null);
@@ -242,14 +244,14 @@ export function App() {
   const composerLocked = deletingCurrent || moving === current.id || !records[current.id] || !!branchPreview || branchPending;
   const draft = drafts[current.id] ?? "";
   const routedDraft = routePrompt(draft.trim());
-  const draftImages = imageDrafts[current.id] ?? [];
+  const draftFiles = fileDrafts[current.id] ?? [];
   const setDraft = (value: string) => setDrafts((state) => ({ ...state, [current.id]: value }));
   const setSendError = (value: string) => setSendErrors((state) => ({ ...state, [current.id]: value }));
   const visibleError = error || sendErrors[current.id];
   const models = catalog?.id === projectId ? catalog.value : undefined;
   const turns = records[current.id] ?? noTurns;
   const displayedTurns = branchPreview?.view.turns ?? turns;
-  const canSteerDraft = !!(run?.steerable && routedDraft.prompt && !draftImages.length
+  const canSteerDraft = !!(run?.steerable && routedDraft.prompt && !draftFiles.length
     && (!routedDraft.provider || routedDraft.provider === run.provider));
   const steerByDefault = queueMode === "steer" && canSteerDraft && (routedDraft.provider ?? model.provider) === run?.provider
     && (model.provider !== run.provider || !model.model || model.model === turns.at(-1)?.model);
@@ -485,7 +487,7 @@ export function App() {
       setWorkspace((state) => ({ ...state, threads: state.threads.filter(({ id }) => id !== thread.id) }));
       setRecords(({ [thread.id]: removed, ...state }) => state);
       setDrafts(({ [thread.id]: removed, ...state }) => state);
-      setImageDrafts(({ [thread.id]: removed, ...state }) => state);
+      updateFileDrafts(({ [thread.id]: removed, ...state }) => state);
       setSendErrors(({ [thread.id]: removed, ...state }) => state);
       updateQueue(thread.id, () => []);
       if (selectedThread.current === thread.id) {
@@ -512,18 +514,19 @@ export function App() {
     finally { setMoving(null); }
   }
 
-  function addImages(files: File[]) {
+  function updateFileDrafts(update: (drafts: Record<string, File[]>) => Record<string, File[]>) {
+    fileDraftsRef.current = update(fileDraftsRef.current);
+    setFileDrafts(fileDraftsRef.current);
+  }
+
+  function addFiles(files: File[]) {
     if (!files.length || composerLocked) return;
-    const images = [...draftImages, ...files];
-    if (files.some((file) => !fileImageType(file) || !file.size)) {
-      setSendError("Choose non-empty PNG, JPEG, or WebP images.");
+    const attachments = [...(fileDraftsRef.current[current.id] ?? []), ...files];
+    if (tooManyFiles(attachments)) {
+      setSendError(attachmentLimit);
       return;
     }
-    if (tooManyImages(images)) {
-      setSendError(imageLimit);
-      return;
-    }
-    setImageDrafts((state) => ({ ...state, [current.id]: images }));
+    updateFileDrafts((state) => ({ ...state, [current.id]: attachments }));
     setSendError("");
   }
 
@@ -544,9 +547,9 @@ export function App() {
 
   function send(retry?: { turn: Turn; nativeSessionId: string }) {
     const text = retry?.turn.prompt ?? draft.trim();
-    const sentFiles = retry ? [] : draftImages;
-    const hasImages = !!(retry ? retry.turn.images?.length : sentFiles.length);
-    if (composerLocked || branchBusy.current || noThread || steering.current.has(current.id) || (!text && !hasImages)) return;
+    const sentFiles = retry ? [] : fileDraftsRef.current[current.id] ?? [];
+    const hasFiles = retry ? !!(retry.turn.images?.length || retry.turn.attachments?.length) : sentFiles.length > 0;
+    if (composerLocked || branchBusy.current || noThread || steering.current.has(current.id) || (!text && !hasFiles)) return;
     const waiting = queueRef.current[current.id] ?? [];
     const queueing = inFlight.current.has(current.id) || waiting.length > 0;
     if (retry && queueing) return;
@@ -564,8 +567,8 @@ export function App() {
       setSendError("Open Settings to check the global permission mode before sending a message.");
       return;
     }
-    if (tooManyImages(sentFiles)) {
-      setSendError(imageLimit);
+    if (tooManyFiles(sentFiles)) {
+      setSendError(attachmentLimit);
       return;
     }
     const { prompt, provider: routed } = retry ? { prompt: text, provider: "codex" as const } : routePrompt(text);
@@ -577,10 +580,10 @@ export function App() {
     const selection: ModelSelection = retry ? { provider, model: retry.turn.model }
       : provider === model.provider ? model : { provider, model: "" };
     const chosen = retry ? undefined : selectedModel(models, selection);
-    if (!prompt && !hasImages) return;
+    if (!prompt && !hasFiles) return;
     const modelLabel = retry?.turn.modelLabel ?? chosen?.label ?? "Default model";
     const job: OutgoingTurn = {
-      id: crypto.randomUUID(), text, files: sentFiles, originalImages: retry?.turn.images,
+      id: crypto.randomUUID(), text, files: sentFiles, originalAttachments: retry?.turn,
       input: {
         threadId: current.id, projectId, provider, prompt, model: chosen?.id ?? selection.model,
         modelLabel, permissionMode, reasoning: provider !== "antigravity" ? reasoningEffort(chosen, selection.reasoning) : undefined,
@@ -592,7 +595,7 @@ export function App() {
     setSendError("");
     if (!retry) {
       setDraft("");
-      if (sentFiles.length) setImageDrafts(({ [current.id]: sent, ...state }) => state);
+      if (sentFiles.length) updateFileDrafts(({ [current.id]: sent, ...state }) => state);
     }
     if (queueing) updateQueue(current.id, (items) => [...items, job]);
     else void runMessage(job);
@@ -601,7 +604,7 @@ export function App() {
   function steer(job?: OutgoingTurn) {
     const threadId = current.id;
     const { prompt, provider } = job?.input ?? routedDraft;
-    if (!run?.steerable || (provider && provider !== run.provider) || !prompt || (job?.files ?? draftImages).length
+    if (!run?.steerable || (provider && provider !== run.provider) || !prompt || (job?.files ?? fileDraftsRef.current[threadId])?.length
       || steering.current.has(threadId) || composerLocked) return;
     setSendError("");
     setSteeringIds((state) => ({ ...state, [threadId]: job?.id ?? "draft" }));
@@ -672,18 +675,22 @@ export function App() {
     closePreview();
     setRerunTurn(undefined);
     void runMessage({
-      id: crypto.randomUUID(), text: prompt, files: [], originalImages: rerunTurn.images,
+      id: crypto.randomUUID(), text: prompt, files: [], originalAttachments: rerunTurn,
       input: { threadId: current.id, projectId, provider: selection.provider, prompt,
         model: selection.model, modelLabel, reasoning: selection.reasoning, permissionMode, rerunOfTurnId: rerunTurn.id },
     });
   }
 
   async function runMessage(job: OutgoingTurn, fromQueue = false) {
-    const { input, files, originalImages } = job;
+    const { input, files, originalAttachments } = job;
     const { threadId, provider, model, modelLabel, prompt, retryTurnId } = input;
-    const imagePreviews = files.map((file) => ({ name: file.name, src: URL.createObjectURL(file) }));
+    const filePreviews = files.map((file) => ({
+      name: file.name,
+      src: fileImageType(file) && file.size > 0 && file.size <= maxImageBytes ? URL.createObjectURL(file) : undefined,
+    }));
     const pending: PendingTurn = {
-      id: `pending:${threadId}`, parentId: null, threadId, provider, model, modelLabel, prompt, images: originalImages, imagePreviews,
+      id: `pending:${threadId}`, parentId: null, threadId, provider, model, modelLabel, prompt, filePreviews,
+      images: originalAttachments?.images, attachments: originalAttachments?.attachments,
       answer: "", activities: [], changes: [], status: "running", error: null, createdAt: Date.now(), completedAt: null,
     };
     inFlight.current.add(threadId);
@@ -704,7 +711,7 @@ export function App() {
       });
     try {
       await streamTurn({
-        ...input, images: files.length ? await Promise.all(files.map(encodeImage)) : undefined,
+        ...input, attachments: files.length ? await Promise.all(files.map(encodeAttachment)) : undefined,
       }, (event) => {
         switch (event.type) {
           case "history":
@@ -771,7 +778,7 @@ export function App() {
         updateQueue(threadId, (items) => [job, ...items]);
       } else if (!retryTurnId && !input.rerunOfTurnId) {
         setDrafts((state) => ({ ...state, [threadId]: [job.text, state[threadId]].filter(Boolean).join("\n\n") }));
-        if (files.length) setImageDrafts((state) => ({
+        if (files.length) updateFileDrafts((state) => ({
           ...state, [threadId]: [...files, ...(state[threadId] ?? [])],
         }));
       }
@@ -780,7 +787,7 @@ export function App() {
       const stopped = stopRequested.current.delete(threadId);
       inFlight.current.delete(threadId);
       setRuns(({ [threadId]: finished, ...state }) => state);
-      for (const { src } of imagePreviews) URL.revokeObjectURL(src);
+      for (const { src } of filePreviews) if (src) URL.revokeObjectURL(src);
       if (completed && !stopped) startNext(threadId);
     }
   }
@@ -841,8 +848,8 @@ export function App() {
         <Button disabled={branchLocked} onClick={() => setConfirmBranch({ id: branchPreview.target.id, action: "delete-variant" })}>Delete variant</Button>
       </div>}
       {!noThread && <Composer key={`composer:${current.id}`} projectId={projectId} draft={draft} setDraft={setDraft} selection={model} setSelection={setModel} catalog={models}
-        images={draftImages} addImages={addImages}
-        removeImage={(index) => setImageDrafts((state) => ({
+        files={draftFiles} addFiles={addFiles}
+        removeFile={(index) => updateFileDrafts((state) => ({
           ...state, [current.id]: (state[current.id] ?? []).filter((_, position) => position !== index),
         }))}
         permissionMode={permissionMode} routedProvider={routedDraft.provider}
@@ -864,7 +871,7 @@ export function App() {
               <div className="queued-message">
                 <span title={job.input.prompt}>{job.input.prompt || job.files.map(({ name }) => name).join(", ")}</span>
                 <small>{providerName[job.input.provider]} · {job.input.modelLabel}
-                  {!!job.files.length && ` · ${job.files.length} ${job.files.length === 1 ? "image" : "images"}`}</small>
+                  {!!job.files.length && ` · ${job.files.length} ${job.files.length === 1 ? "file" : "files"}`}</small>
               </div>
               {run?.steerable && run.provider === job.input.provider && !job.files.length &&
                 <Button variant="ghost" disabled={!!steeringId || composerLocked} onClick={() => steer(job)}>Steer now</Button>}

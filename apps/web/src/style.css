@@ -220,12 +220,20 @@ kbd { color: var(--quiet); font: 11.5px var(--mono); white-space: nowrap; }
 .app[data-conversation-width="full"] .timeline { --conversation-max-width: 100%; }
 .turn + .turn { margin-top: 36px; }
 .message-user { display: flex; flex-direction: column; align-items: flex-end; margin-bottom: 12px; }
-.message-images { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 8px; max-width: min(78%, 520px); }
-.message-images img {
+.message-attachments { display: flex; flex-wrap: wrap; align-items: center; justify-content: flex-end; gap: 8px; max-width: min(78%, 520px); }
+.message-attachments img {
   display: block; width: min(120px, 100%); aspect-ratio: 1; object-fit: contain;
   border: 1px solid var(--border); border-radius: 14px; background: var(--subtle);
 }
-.message-images + .bubble { margin-top: 6px; }
+.message-attachments + .bubble { margin-top: 6px; }
+.file-attachment {
+  display: inline-flex; align-items: center; gap: 8px; min-width: 0; max-width: 100%; padding: 6px 9px;
+  border: 1px solid var(--border); border-radius: 10px; background: var(--subtle);
+  color: var(--text); font-size: 13px; text-decoration: none;
+}
+.file-attachment > span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.file-attachment > :is(svg, button) { flex: none; color: var(--muted); }
+a.file-attachment:hover { background: var(--hover); }
 .bubble {
   max-width: 76%; background: var(--subtle); border-radius: 20px; padding: 10px 16px;
   font-size: 15px; line-height: 1.65; white-space: pre-wrap; overflow-wrap: anywhere;
@@ -297,7 +305,7 @@ kbd { color: var(--quiet); font: 11.5px var(--mono); white-space: nowrap; }
 .activity pre { overflow: auto; max-height: 200px; background: var(--code); border-radius: 8px; padding: 9px; margin: 3px 0; font: 11.5px/1.5 var(--mono); white-space: pre-wrap; overflow-wrap: anywhere; }
 .activity-note { padding: 4px 8px; }
 .thinking { max-height: 240px; overflow: auto; padding: 4px 8px; color: var(--muted); }
-.steered-message { display: grid; justify-items: end; gap: 3px; margin-top: 8px; min-width: 0; max-width: 100%; }
+.steered-message { display: grid; justify-items: end; gap: 3px; margin-block: 8px 14px; min-width: 0; max-width: 100%; }
 .steered-message .user-meta { opacity: 1; }
 .turn-state, .turn-actions { margin-top: 8px; }
 .turn-state-label { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
@@ -324,7 +332,7 @@ kbd { color: var(--quiet); font: 11.5px var(--mono); white-space: nowrap; }
 .composer { position: relative; border: 1px solid var(--border); border-radius: 26px; background: var(--surface); box-shadow: var(--composer-shadow); }
 .composer:focus-within { border-color: var(--strong-border); }
 .composer.composer-dropping { outline: 2px solid var(--agy-fg); outline-offset: 2px; }
-.draft-images { display: flex; flex-wrap: wrap; gap: 8px; margin: 0; padding: 12px 14px 0; list-style: none; }
+.draft-attachments { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin: 0; padding: 12px 14px 0; list-style: none; }
 .draft-image { position: relative; width: 68px; height: 68px; border: 1px solid var(--border); border-radius: 12px; overflow: hidden; }
 .draft-image img { display: block; width: 100%; height: 100%; object-fit: cover; }
 .draft-image .icon-button { position: absolute; top: 3px; right: 3px; width: 24px; height: 24px; background: var(--surface); color: var(--text); }

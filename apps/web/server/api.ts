@@ -6,21 +6,24 @@ import { join } from "node:path";
 import { gt, parse as parseVersion } from "semver";
 import { z } from "zod";
 import { formatTurnPrompt, NativeSessionActiveWriterError, NativeSessionReferencedError, NativeSessionUnavailableError, type HarnessDriver, type HarnessSession, type HistoryItem, type PermissionMode } from "@baton/harness";
+import { maxAttachmentBytes, maxAttachments } from "../src/attachments.ts";
 import { imageTypes, maxImageBytes, maxImages, type ImageType } from "../src/images.ts";
 import { isProjectFileLink } from "../src/links.ts";
 import { fileSearchQueryLimit } from "../src/mentions.ts";
 import type { Catalog, Interaction, LoginState, NativeSessionRecord, NativeSyncResult, Project, Provider, ProviderStatus, PublicRelease, StreamMessage, Thread, ThreadView, Turn, WorkspaceChange } from "../src/types.ts";
 import { conversationWidths, queueModes, updateCommand } from "../src/types.ts";
 import { CommandOutputHub } from "./command-output.ts";
+import { attachmentName, stageAttachments } from "./attachments.ts";
 import { ProjectFileSearch } from "./file-search.ts";
 import { changesBetween, checkpointTree, deleteCheckpoints, deleteThreadCheckpoints, locateProject, restoreCheckpoint, saveCheckpoint, saveSafetyCheckpoint, scratchProject, snapshot } from "./git.ts";
 import { externalLink, openProjectFile, resolveProjectFile } from "./links.ts";
 import { configuredDriver, defaultProviderSettings, isolatedProvider, nativeLink, providerConfig, providerId, providerProfile } from "./providers.ts";
-import { Store, type StoredImage } from "./store.ts";
+import { Store, type StoredAttachment, type StoredImage } from "./store.ts";
 
 const permissionModes = z.enum(["auto", "full-access"]);
 const steerPrompt = z.string().trim().min(1).max(25_000);
 const maxEncodedImageBytes = Math.ceil(maxImageBytes / 3) * 4;
+const maxEncodedAttachmentBytes = Math.ceil(maxAttachmentBytes / 3) * 4;
 const newTurn = z.object({
   threadId: z.string().uuid(),
   projectId: z.uuid().nullish(),
@@ -38,6 +41,11 @@ const newTurn = z.object({
     mimeType: z.enum(imageTypes),
     data: z.string().min(1).max(maxEncodedImageBytes),
   })).max(maxImages).default([]),
+  attachments: z.array(z.object({
+    name: z.string().trim().min(1).max(255),
+    mimeType: z.string().max(255).optional(),
+    data: z.string().max(maxEncodedAttachmentBytes),
+  })).max(maxAttachments).default([]),
 });
 const threadProject = z.object({ projectId: z.uuid().nullable() });
 const response = z.object({
@@ -182,6 +190,27 @@ function decodeImages(images: z.infer<typeof newTurn>["images"]): StoredImage[] 
   });
 }
 
+function decodeAttachments(input: z.infer<typeof newTurn>) {
+  const images = decodeImages(input.images);
+  const attachments: StoredAttachment[] = [];
+  let imageBytes = images.reduce((total, image) => total + image.data.length, 0);
+  let totalBytes = imageBytes;
+  if (images.length + input.attachments.length > maxAttachments) throw new HttpError(400, "Attach up to 4 files.");
+  for (const { name, mimeType, data: encoded } of input.attachments) {
+    const data = Buffer.from(encoded, "base64");
+    totalBytes += data.length;
+    if (totalBytes > maxAttachmentBytes) throw new HttpError(413, "Attachments must be 25 MB or less in total.");
+    if (data.toString("base64") !== encoded) throw new HttpError(400, "Invalid attachment data.");
+    const file = { id: randomUUID(), name: attachmentName(name), data };
+    const imageType = imageTypes.find((type) => type === mimeType);
+    if (imageType && imageBytes + data.length <= maxImageBytes && matchesImageType(data, imageType)) {
+      images.push({ ...file, mimeType: imageType });
+      imageBytes += data.length;
+    } else attachments.push(file);
+  }
+  return { images, attachments };
+}
+
 function errorMessage(error: unknown): string {
   return (error instanceof Error ? error.message : String(error)).slice(0, 1_000);
 }
@@ -194,6 +223,7 @@ function historyItems(turns: Turn[], fullReplyId?: string): HistoryItem[] {
     const reply = turn.id === fullReplyId ? turn.answer : turn.answer.slice(-4_000);
     return [
       { role: "user", text: turn.prompt.slice(0, 4_000) + (turn.images?.length ? "\n[Images were attached to this message.]" : "")
+        + (turn.attachments?.length ? "\n[Files attached to this message: " + turn.attachments.map(({ name }) => name).join(", ") + ".]" : "")
         + (steers ? `\nAdditional instructions sent during the turn:\n${steers}` : "") },
       { role: "assistant", text: reply || "Turn completed." },
       ...(files.length ? [{ role: "user" as const, text: `Git changes from that turn: ${files.join(", ")}` }] : []),
@@ -568,11 +598,12 @@ export function createApi(options: {
 
   async function serveTurn(input: z.infer<typeof newTurn>, res: ServerResponse): Promise<void> {
     const { thread, project } = projectsThread(input.threadId);
-    let images = decodeImages(input.images);
-    if (input.retryTurnId && (!input.resumeCodexThread || images.length)) {
+    let { images, attachments } = decodeAttachments(input);
+    const hasAttachments = () => images.length + attachments.length > 0;
+    if (input.retryTurnId && (!input.resumeCodexThread || hasAttachments())) {
       throw new HttpError(400, "Retry with the original message attachments.");
     }
-    if (!input.prompt && !images.length && !input.retryTurnId && !input.rerunOfTurnId) throw new HttpError(400, "Enter a message or attach an image.");
+    if (!input.prompt && !hasAttachments() && !input.retryTurnId && !input.rerunOfTurnId) throw new HttpError(400, "Enter a message or attach a file.");
     if (input.projectId !== undefined && input.projectId !== thread.projectId) {
       throw new HttpError(409, "This thread changed projects. Reopen it before sending a message.");
     }
@@ -611,22 +642,26 @@ export function createApi(options: {
     }
     const rerun = original || undefined;
     const chain = rerun && !rerun.parentId ? [] : view(thread.id, rerun?.parentId ?? undefined).turns;
-    if (rerun && !images.length) images = store.turnImages(rerun.id).map((image) => ({ ...image, id: randomUUID() }));
+    const restoreAttachments = (id: string) => {
+      images = store.turnImages(id).map((image) => ({ ...image, id: randomUUID() }));
+      attachments = store.turnAttachments(id).map((file) => ({ ...file, id: randomUUID() }));
+    };
+    if (rerun && !hasAttachments()) restoreAttachments(rerun.id);
     if (input.retryTurnId) {
       const original = chain.find(({ id }) => id === input.retryTurnId);
       if (!original || original.provider !== "codex" || original.prompt !== input.prompt) {
         throw new HttpError(409, "The original Codex message is unavailable for retry.");
       }
-      images = store.turnImages(original.id).map((image) => ({ ...image, id: randomUUID() }));
-      if (!input.prompt && !images.length) throw new HttpError(400, "Enter a message or attach an image.");
+      restoreAttachments(original.id);
     }
-    if (!input.prompt && !images.length) throw new HttpError(400, "Enter a message or attach an image.");
+    if (!input.prompt && !hasAttachments()) throw new HttpError(400, "Enter a message or attach a file.");
     const previous = chain.filter(({ status }) => status === "completed");
     const id = randomUUID();
     const turn: Turn = {
       id, variantGroupId: rerun?.variantGroupId ?? id, branchAnchorId: rerun ? id : store.branchAnchor(thread.id), parentId: chain.at(-1)?.id ?? null, threadId: thread.id,
       provider: input.provider, model: input.model, modelLabel: input.modelLabel, prompt: input.prompt,
       ...(images.length ? { images: images.map(({ id, name, mimeType }) => ({ id, name, mimeType })) } : {}),
+      ...(attachments.length ? { attachments: attachments.map(({ id, name }) => ({ id, name })) } : {}),
       answer: "", activities: [], changes: [], status: "running", error: null,
       createdAt: Date.now(), completedAt: null,
     };
@@ -658,7 +693,9 @@ export function createApi(options: {
         return;
       }
       turn.baseCheckpoint = await saveCheckpoint(project.path, checkpointRef(turn, "base"), before);
-      if (!store.start(turn, project.id, images, !!rerun)) throw new HttpError(409, "This thread changed while the turn was starting.");
+      if (!store.start(turn, project.id, { images, attachments, rerun: !!rerun })) {
+        throw new HttpError(409, "This thread changed while the turn was starting.");
+      }
       started = true;
     } catch (error) {
       if (switched) await recoverWorkspace(project);
@@ -684,6 +721,7 @@ export function createApi(options: {
     let continuedInNewSession = false;
     let inheritedTurns: Set<string> | undefined;
     let origin: { wirePrompt: string; nativeKey?: string } | undefined;
+    let staged: Awaited<ReturnType<typeof stageAttachments>> | undefined;
     try {
       run.signal.signal.throwIfAborted();
       if (entry && (entry.permissionMode !== permissionMode
@@ -793,15 +831,18 @@ export function createApi(options: {
       run.signal.signal.throwIfAborted();
       const inlineContext = delta.length && !entry.session.injectHistory
         ? `Prior turns from the same thread (JSON):\n${JSON.stringify(delta)}` : undefined;
-      const turnInput = { prompt: input.prompt, inlineContext, ...(images.length ? { images } : {}) };
+      if (attachments.length) staged = await stageAttachments(attachments);
+      run.signal.signal.throwIfAborted();
+      const prompt = staged ? [input.prompt || "See the attached files.", staged.context].join("\n\n") : input.prompt;
+      const turnInput = { prompt, inlineContext, ...(images.length ? { images } : {}) };
       origin = { wirePrompt: formatTurnPrompt(turnInput) };
       const steer = entry.session.steer?.bind(entry.session);
       if (steer) {
         run.steer = async (prompt) => {
           if ((turn.steers?.length ?? 0) >= 32) throw new HttpError(409, "This turn has reached its steer limit. Queue the message for the next turn.");
+          const message = { id: randomUUID(), prompt, createdAt: Date.now(), answerOffset: turn.answer.length };
           try { await steer(prompt); }
           catch (error) { throw new HttpError(409, errorMessage(error)); }
-          const message = { id: randomUUID(), prompt, createdAt: Date.now() };
           (turn.steers ??= []).push(message);
           try { store.saveSteers(turn); }
           catch { /* The provider accepted the message. Retry saving it when the turn finishes. */ }
@@ -863,6 +904,7 @@ export function createApi(options: {
         run.send({ type: "steerable", enabled: false });
       }
       commandOutput.finishTurn(turn.id);
+      if (staged) await rm(staged.directory, { recursive: true, force: true }).catch(() => {});
       try {
         if (entry && (turn.status !== "completed" || run.signal.signal.aborted)) {
           warm.delete(key);
@@ -996,6 +1038,19 @@ export function createApi(options: {
         res.end(image.data);
         return;
       }
+      if (path[1] === "attachments" && path.length === 3) {
+        const file = store.attachment(z.uuid().parse(path[2]));
+        if (!file) throw new HttpError(404, "Attachment not found.");
+        const filename = encodeURIComponent(file.name).replace(/[!'()*]/g,
+          (character) => "%" + character.charCodeAt(0).toString(16));
+        res.writeHead(200, {
+          "Content-Type": "application/octet-stream", "Content-Length": file.data.length, "Cache-Control": "no-store",
+          "Content-Disposition": "attachment; filename*=UTF-8''" + filename,
+          "X-Content-Type-Options": "nosniff", "Cross-Origin-Resource-Policy": "same-origin",
+        });
+        res.end(file.data);
+        return;
+      }
       if (path.length === 1) return json(res, store.workspace());
       if (path[1] === "providers") {
         if (path.length === 2) return json(res, Object.fromEntries(providerId.options.map((provider) => [
@@ -1020,7 +1075,7 @@ export function createApi(options: {
       if (!localRequest) {
         throw new HttpError(403, "This request must come from the local Baton app.");
       }
-      const data = await body(req, path[1] === "turns" && path.length === 2 ? maxEncodedImageBytes + 256_000 : undefined);
+      const data = await body(req, path[1] === "turns" && path.length === 2 ? maxEncodedAttachmentBytes + 256_000 : undefined);
       if (options.desktop && url.pathname === "/api/open-link") {
         const { href, projectId, threadId } = z.object({
           href: z.string().trim().min(1).max(16_384), projectId: z.uuid().optional(), threadId: z.uuid().optional(),

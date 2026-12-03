@@ -17,6 +17,7 @@ export function RerunDialog({ turn, catalog, close, submit }: {
   });
   const [prompt, setPrompt] = useState(turn.prompt);
   const model = selectedModel(catalog, selection);
+  const attachmentCount = (turn.images?.length ?? 0) + (turn.attachments?.length ?? 0);
   return <Dialog className="open-dialog" title="Rerun turn" close={close}>
     <div className="dialog-header">
       <h2>Rerun turn</h2>
@@ -25,7 +26,7 @@ export function RerunDialog({ turn, catalog, close, submit }: {
     <p>Baton restores the workspace to this turn’s starting point. A successful run becomes the active variant.</p>
     <form onSubmit={(event) => {
       event.preventDefault();
-      if (enabled.includes(selection.provider) && (prompt.trim() || turn.images?.length)) submit({
+      if (enabled.includes(selection.provider) && (prompt.trim() || attachmentCount)) submit({
         provider: selection.provider, model: model?.id ?? "",
         reasoning: selection.provider === "antigravity" ? undefined : reasoningEffort(model, selection.reasoning),
       }, model?.label ?? "Default model", prompt.trim());
@@ -42,10 +43,10 @@ export function RerunDialog({ turn, catalog, close, submit }: {
       </div>
       <label htmlFor="rerun-prompt">Message</label>
       <textarea id="rerun-prompt" value={prompt} rows={5} maxLength={25_000} onChange={(event) => setPrompt(event.target.value)} />
-      {!!turn.images?.length && <p>{turn.images.length} original {turn.images.length === 1 ? "image" : "images"} attached</p>}
+      {!!attachmentCount && <p>{attachmentCount} original {attachmentCount === 1 ? "file" : "files"} attached</p>}
       <div className="dialog-actions">
         <Button onClick={close}>Cancel</Button>
-        <Button type="submit" variant="primary" disabled={!enabled.includes(selection.provider) || (!prompt.trim() && !turn.images?.length)}>Rerun</Button>
+        <Button type="submit" variant="primary" disabled={!enabled.includes(selection.provider) || (!prompt.trim() && !attachmentCount)}>Rerun</Button>
       </div>
     </form>
   </Dialog>;

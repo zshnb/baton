@@ -3,9 +3,10 @@ import { chmodSync, mkdirSync } from "node:fs";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import type { NativeTranscriptTurn, PermissionMode } from "@baton/harness";
-import type { Activity, Change, ConversationWidth, ImageAttachment, NativeSessionRecord, Opened, Project, Provider, ProviderSettings, QueueMode, SteeredMessage, Thread, ThreadView, Turn, Workspace } from "../src/types.ts";
+import type { Activity, Change, ConversationWidth, FileAttachment, ImageAttachment, NativeSessionRecord, Opened, Project, Provider, ProviderSettings, QueueMode, SteeredMessage, Thread, ThreadView, Turn, Workspace } from "../src/types.ts";
 
 export type StoredImage = ImageAttachment & { data: Uint8Array };
+export type StoredAttachment = FileAttachment & { data: Uint8Array };
 type ProjectFields = Omit<Project, "id">;
 type ThreadRow = Omit<Thread, "projectId"> & { projectId: string; standalone: number; path: string };
 // Standalone threads use their own Git workspace for checkpoints.
@@ -14,11 +15,12 @@ const selectThreads = "SELECT threads.*, projects.standalone, projects.path FROM
 function publicThread({ standalone, path, ...thread }: ThreadRow): Thread {
   return standalone ? { ...thread, projectId: null, workspacePath: path } : thread;
 }
-type TurnRow = Omit<Turn, "activities" | "changes" | "external" | "images" | "steers" | "variants" | "canRerun"> & {
+type TurnRow = Omit<Turn, "activities" | "changes" | "external" | "images" | "attachments" | "steers" | "variants" | "canRerun"> & {
   activities: string;
   changes: string;
   external: number | null;
   images: string;
+  attachments: string;
   steers: string;
   preferred: number;
 };
@@ -26,6 +28,7 @@ type NativeOrigin = {
   id: string;
   prompt: string;
   answer: string;
+  steers: string;
   sessionId: string | null;
   nativeKey: string | null;
   promptHash: string | null;
@@ -79,6 +82,10 @@ export class Store {
         mimeType TEXT NOT NULL, data BLOB NOT NULL
       );
       CREATE INDEX IF NOT EXISTS turn_images_turn ON turn_images(turnId);
+      CREATE TABLE IF NOT EXISTS turn_attachments (
+        id TEXT PRIMARY KEY, turnId TEXT NOT NULL REFERENCES turns(id) ON DELETE CASCADE, name TEXT NOT NULL, data BLOB NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS turn_attachments_turn ON turn_attachments(turnId);
       CREATE TABLE IF NOT EXISTS provider_settings (provider TEXT PRIMARY KEY, settings TEXT NOT NULL);
       CREATE TABLE IF NOT EXISTS appearance (id INTEGER PRIMARY KEY CHECK (id = 1), theme TEXT NOT NULL CHECK (theme IN ('light', 'dark')));
       CREATE TABLE IF NOT EXISTS permissions (
@@ -188,16 +195,20 @@ export class Store {
       SELECT turns.*, native_turn_origins.external, (
         SELECT json_group_array(json_object('id', id, 'name', name, 'mimeType', mimeType))
         FROM (SELECT id, name, mimeType FROM turn_images WHERE turnId = turns.id ORDER BY rowid)
-      ) AS images FROM turns
+      ) AS images, (
+        SELECT json_group_array(json_object('id', id, 'name', name))
+        FROM (SELECT id, name FROM turn_attachments WHERE turnId = turns.id ORDER BY rowid)
+      ) AS attachments FROM turns
       LEFT JOIN native_turn_origins ON native_turn_origins.turnId = turns.id
       WHERE ${selection} ORDER BY turns.rowid
     `).all(id) as TurnRow[];
-    return rows.map(({ external, images, steers, reasoning, preferred: _, ...row }) => ({
+    return rows.map(({ external, images, attachments, steers, reasoning, preferred: _, ...row }) => ({
       ...row,
       activities: JSON.parse(row.activities) as Activity[],
       changes: JSON.parse(row.changes) as Change[],
       ...(external ? { external: true as const } : {}),
       ...(images !== "[]" ? { images: JSON.parse(images) as ImageAttachment[] } : {}),
+      ...(attachments !== "[]" ? { attachments: JSON.parse(attachments) as FileAttachment[] } : {}),
       ...(steers !== "[]" ? { steers: JSON.parse(steers) as SteeredMessage[] } : {}),
       ...(reasoning ? { reasoning } : {}),
     }));
@@ -342,6 +353,14 @@ export class Store {
     return this.#db.prepare("SELECT id, name, mimeType, data FROM turn_images WHERE turnId = ? ORDER BY rowid").all(turnId) as StoredImage[];
   }
 
+  attachment(id: string): StoredAttachment | undefined {
+    return this.#db.prepare("SELECT id, name, data FROM turn_attachments WHERE id = ?").get(id) as StoredAttachment | undefined;
+  }
+
+  turnAttachments(turnId: string): StoredAttachment[] {
+    return this.#db.prepare("SELECT id, name, data FROM turn_attachments WHERE turnId = ? ORDER BY rowid").all(turnId) as StoredAttachment[];
+  }
+
   nativeSession(threadId: string, provider: Provider, profile: string, branchAnchorId = this.branchAnchor(threadId)): NativeSessionRecord | undefined {
     return this.#db.prepare("SELECT * FROM harness_sessions WHERE threadId = ? AND provider = ? AND profile = ? AND branchAnchorId = ? AND retired = 0 ORDER BY rowid DESC LIMIT 1")
       .get(threadId, provider, profile, branchAnchorId) as NativeSessionRecord | undefined;
@@ -387,7 +406,8 @@ export class Store {
     this.#db.exec("BEGIN IMMEDIATE");
     try {
       const rows = this.#db.prepare(`
-        SELECT turns.id, turns.prompt, turns.answer, origin.sessionId, origin.nativeKey, origin.promptHash, origin.answerHash, origin.external
+        SELECT turns.id, turns.prompt, turns.answer, turns.steers,
+          origin.sessionId, origin.nativeKey, origin.promptHash, origin.answerHash, origin.external
         FROM turns LEFT JOIN native_turn_origins AS origin ON origin.turnId = turns.id
         WHERE turns.threadId = ? AND turns.provider = ?
           AND (turns.status = 'completed' OR
@@ -407,6 +427,20 @@ export class Store {
       let parent = chain.at(-1)?.id ?? null;
       let changed = 0;
       const updateAnswer = this.#db.prepare("UPDATE turns SET answer = ? WHERE id = ?");
+      const updateSteers = this.#db.prepare("UPDATE turns SET steers = ? WHERE id = ?");
+      const restoreSteerOffsets = (row: NativeOrigin, native: NativeTranscriptTurn): boolean => {
+        const offsets = native.steerOffsets;
+        if (row.steers === "[]" || !offsets?.length
+          || (row.answer !== native.answer && row.answer !== native.legacyJoinedAnswer)) return false;
+        const steers = JSON.parse(row.steers) as SteeredMessage[];
+        if (steers.length !== offsets.length
+          || steers.some((steer, index) => normalize(steer.prompt) !== normalize(offsets[index].prompt))
+          || steers.every(({ answerOffset }) => answerOffset !== undefined)) return false;
+        updateSteers.run(JSON.stringify(steers.map((steer, index) => ({
+          ...steer, answerOffset: steer.answerOffset ?? offsets[index].answerOffset,
+        }))), row.id);
+        return true;
+      };
       for (const native of transcript) {
         const promptHash = fingerprint(native.prompt);
         const answerHash = fingerprint(native.answer);
@@ -419,6 +453,7 @@ export class Store {
               throw new Error("Antigravity history changed before its last synced message. Baton kept the existing conversation.");
             }
           }
+          const restored = restoreSteerOffsets(existing, native);
           if (existing.answer === native.legacyJoinedAnswer) {
             updateAnswer.run(native.answer, existing.id);
             this.#db.prepare("UPDATE native_turn_origins SET answerHash = ? WHERE turnId = ?").run(answerHash, existing.id);
@@ -450,7 +485,7 @@ export class Store {
               WHERE threadId = ? AND nativeSessionId != ? AND throughTurnId IN (SELECT id FROM descendants)
             `).run(existing.id, existing.id, session.threadId, session.nativeSessionId);
             changed++;
-          }
+          } else if (restored) changed++;
           continue;
         }
         const match = unlinked.findIndex((row) => {
@@ -460,10 +495,10 @@ export class Store {
         });
         if (match >= 0) {
           const [row] = unlinked.splice(match, 1);
-          if (row.answer === native.legacyJoinedAnswer) {
-            updateAnswer.run(native.answer, row.id);
-            changed++;
-          }
+          const restored = restoreSteerOffsets(row, native);
+          const reformatted = row.answer === native.legacyJoinedAnswer;
+          if (reformatted) updateAnswer.run(native.answer, row.id);
+          if (restored || reformatted) changed++;
           this.#saveOrigin(row.id, session.nativeSessionId, native.key, promptHash, answerHash, 0);
           continue;
         }
@@ -585,7 +620,9 @@ export class Store {
     }
   }
 
-  start(turn: Turn, projectId: string, images: StoredImage[] = [], rerun = false): boolean {
+  start(turn: Turn, projectId: string, { images = [], attachments = [], rerun = false }: {
+    images?: StoredImage[]; attachments?: StoredAttachment[]; rerun?: boolean;
+  } = {}): boolean {
     this.#db.exec("BEGIN IMMEDIATE");
     try {
       if (this.workspaceForThread(turn.threadId)?.id !== projectId) {
@@ -597,7 +634,7 @@ export class Store {
       turn.baseCheckpoint ??= null;
       turn.afterCheckpoint ??= null;
       if (!rerun && !turn.parentId) {
-        const title = turn.prompt.replace(/\s+/g, " ").trim() || images[0]?.name || "New thread";
+        const title = turn.prompt.replace(/\s+/g, " ").trim() || images[0]?.name || attachments[0]?.name || "New thread";
         this.#db.prepare("UPDATE threads SET title = ? WHERE id = ?")
           .run(title.length > 38 ? title.slice(0, 37) + "…" : title, turn.threadId);
       }
@@ -614,6 +651,9 @@ export class Store {
         this.#db.prepare("INSERT INTO turn_images (id, turnId, name, mimeType, data) VALUES (?, ?, ?, ?, ?)")
           .run(id, turn.id, name, mimeType, data);
       }
+      for (const { id, name, data } of attachments) {
+        this.#db.prepare("INSERT INTO turn_attachments (id, turnId, name, data) VALUES (?, ?, ?, ?)").run(id, turn.id, name, data);
+      }
       this.#db.exec("COMMIT");
       return true;
     } catch (error) {
@@ -623,7 +663,8 @@ export class Store {
   }
 
   saveSteers(turn: Turn): void {
-    this.#db.prepare("UPDATE turns SET steers = ? WHERE id = ?").run(JSON.stringify(turn.steers ?? []), turn.id);
+    this.#db.prepare("UPDATE turns SET answer = ?, steers = ? WHERE id = ?")
+      .run(turn.answer, JSON.stringify(turn.steers ?? []), turn.id);
   }
 
   finish(turn: Turn, session?: NativeSessionRecord, origin?: { wirePrompt: string; nativeKey?: string }, rerunProjectId?: string): void {

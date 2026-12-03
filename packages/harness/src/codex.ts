@@ -244,14 +244,29 @@ export class CodexDriver implements HarnessDriver {
         for (const native of page.data) {
           if (native.status === "inProgress") throw new Error("Finish the running turn in Codex before syncing it.");
           if (native.status !== "completed") continue;
-          const prompt = native.items.filter(({ type }) => type === "userMessage").flatMap(({ content }) =>
-            userText.parse(content).filter(({ type }) => type === "text").map(({ text }) => text ?? "")).join("\n");
-          const messages = native.items.filter(({ type }) => type === "agentMessage")
-            .map(({ text }) => z.string().parse(text)).filter(Boolean);
+          const prompts: string[] = [];
+          const messages: string[] = [];
+          const steerOffsets: NonNullable<NativeTranscriptTurn["steerOffsets"]> = [];
+          let answerLength = 0;
+          for (const item of native.items) {
+            if (item.type === "userMessage") {
+              const texts = userText.parse(item.content).filter(({ type }) => type === "text").map(({ text }) => text ?? "");
+              if (!texts.length) continue;
+              if (prompts.length) steerOffsets.push({ prompt: texts.join("\n"), answerOffset: answerLength });
+              prompts.push(...texts);
+            } else if (item.type === "agentMessage") {
+              const text = z.string().parse(item.text);
+              if (!text) continue;
+              answerLength += text.length + (messages.length ? agentMessageSeparator.length : 0);
+              messages.push(text);
+            }
+          }
+          const prompt = prompts.join("\n");
           const answer = messages.join(agentMessageSeparator);
           if (prompt.trim() && answer.trim()) turns.push({
             key: native.id, prompt, answer,
             ...(messages.length > 1 && { legacyJoinedAnswer: messages.join("") }),
+            ...(steerOffsets.length && { steerOffsets }),
             createdAt: native.startedAt == null ? undefined : native.startedAt * 1_000,
             completedAt: native.completedAt == null ? undefined : native.completedAt * 1_000,
           });

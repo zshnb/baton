@@ -187,8 +187,8 @@ test("M3 reruns at the original base, previews without writing, and applies the 
   const staleVariant = { ...prefix.turn, id: randomUUID(), status: "running" as const };
   const staleRoot = { ...staleVariant, id: randomUUID(), variantGroupId: randomUUID() };
   try {
-    assert.ok(stale.start(staleVariant, project.id, [], true));
-    assert.ok(stale.start(staleRoot, project.id, [], true));
+    assert.ok(stale.start(staleVariant, project.id, { rerun: true }));
+    assert.ok(stale.start(staleRoot, project.id, { rerun: true }));
   } finally { stale.close(); }
   const interrupted = await view();
   assert.equal(interrupted.turns[0].variants?.find(({ id }) => id === staleVariant.id)?.status, "interrupted");

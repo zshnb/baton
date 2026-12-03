@@ -37,9 +37,10 @@ export type Activity = { label: string; kind: "command" | "file_change" | "tool"
 export type CommandOutput = { text: string; truncated: boolean; finished: boolean };
 export type CommandOutputFrame = CommandOutput & { mode: "append" | "replace" };
 export const maxCommandTail = 16_384;
-export type SteeredMessage = { id: string; prompt: string; createdAt: number };
+export type SteeredMessage = { id: string; prompt: string; createdAt: number; answerOffset?: number };
 export type Interaction = Extract<TurnEvent, { kind: "approval" | "question" }>;
 export type ImageAttachment = { id: string; name: string; mimeType: ImageType };
+export type FileAttachment = { id: string; name: string };
 export type TurnVariantSummary = Pick<Turn, "id" | "provider" | "modelLabel" | "status"> & {
   additions: number; deletions: number; applied: boolean; canApply: boolean; canCompare: boolean;
 };
@@ -64,6 +65,7 @@ export type Turn = {
   modelLabel: string;
   prompt: string;
   images?: ImageAttachment[];
+  attachments?: FileAttachment[];
   answer: string;
   reasoning?: string;
   steers?: SteeredMessage[];

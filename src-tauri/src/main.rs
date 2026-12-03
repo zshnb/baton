@@ -11,7 +11,7 @@ use std::{
 
 use serde::Deserialize;
 use tauri::{
-    ipc::CapabilityBuilder, path::BaseDirectory, webview::NewWindowResponse, Manager, RunEvent, Url, WebviewUrl,
+    ipc::CapabilityBuilder, path::BaseDirectory, webview::{DownloadEvent, NewWindowResponse}, Manager, RunEvent, Url, WebviewUrl,
     WebviewWindowBuilder, WindowEvent,
 };
 
@@ -145,6 +145,7 @@ fn setup(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
         return Err("The service returned an invalid local endpoint.".into());
     }
     let prefix = format!("/{}/", endpoint.secret);
+    let attachment_prefix = format!("{prefix}api/attachments/");
     let page = format!("http://127.0.0.1:{}{}", endpoint.port, prefix).parse()?;
     let port = endpoint.port;
     let capability = CapabilityBuilder::new("desktop-workspace")
@@ -189,6 +190,17 @@ fn setup(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
         .on_new_window(|url, _| {
             open_external_link(&url);
             NewWindowResponse::Deny
+        })
+        .on_download(move |_, event| match event {
+            DownloadEvent::Requested { url, .. } => {
+                url.scheme() == "http"
+                    && url.host_str() == Some("127.0.0.1")
+                    && url.port() == Some(port)
+                    && url.path().strip_prefix(&attachment_prefix).is_some_and(|id| {
+                        id.len() == 36 && id.bytes().all(|byte| byte.is_ascii_hexdigit() || byte == b'-')
+                    })
+            }
+            _ => true,
         })
         .build()?;
     app.manage(service);
