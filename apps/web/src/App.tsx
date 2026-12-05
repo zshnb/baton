@@ -702,12 +702,13 @@ export function App() {
     const selection: ModelSelection = retry ? { provider, model: retry.turn.model }
       : provider === model.provider ? model : { provider, model: "" };
     const chosen = retry ? undefined : selectedModel(models, selection);
+    const modelId = chosen?.id ?? (!retry && models?.[provider].hiddenModelIds?.includes(selection.model) ? "" : selection.model);
     if (!prompt && !hasFiles) return;
     const modelLabel = retry?.turn.modelLabel ?? chosen?.label ?? "Default model";
     const job: OutgoingTurn = {
       id: crypto.randomUUID(), text, files: sentFiles, originalAttachments: retry?.turn,
       input: {
-        threadId: current.id, projectId, provider, prompt, model: chosen?.id ?? selection.model,
+        threadId: current.id, projectId, provider, prompt, model: modelId,
         modelLabel, permissionMode, reasoning: provider !== "antigravity" ? reasoningEffort(chosen, selection.reasoning) : undefined,
         resumeCodexThread: retry?.nativeSessionId, retryTurnId: retry?.turn.id,
       },
@@ -1053,6 +1054,11 @@ export function App() {
     {dialog && <OpenProject close={() => setDialog(false)} onOpen={openProject} />}
     {nativeThread && <NativeSessions threadId={nativeThread} close={() => setNativeThread(null)} />}
     {settingsOpen && <Settings close={() => { setSettingsOpen(false); refreshModels(); }} onChanged={refreshModels} modifier={modifier}
+      projectId={projectId} onModelVisibilityChanged={(provider, hiddenModelIds) => {
+        setModel((selection) => selection.provider === provider && hiddenModelIds.includes(selection.model)
+          ? { provider, model: "" } : selection);
+        refreshModels();
+      }}
       permissionMode={permissionMode} onPermissionChanged={(mode) => { permissionRequest.current++; setPermissionMode(mode); }}
       queueMode={queueMode} onQueueModeChanged={setQueueMode}
       conversationWidth={conversationWidth ?? "standard"} onConversationWidthChanged={setConversationWidth}

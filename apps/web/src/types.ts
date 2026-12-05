@@ -85,9 +85,10 @@ export type ProviderSettings = {
   enabled: boolean;
   executable: string;
   googleMethod: "oauth-personal" | "oauth-business";
+  hiddenModelIds?: string[];
 };
 export type ProviderStatus = Probe & { enabled: boolean; error?: string };
-export type Catalog = Record<Provider, ProviderStatus>;
+export type Catalog = Record<Provider, ProviderStatus & Pick<ProviderSettings, "hiddenModelIds">>;
 export type LoginState =
   | { status: "idle" | "succeeded" | "cancelled" }
   | { status: "waiting"; url?: string }

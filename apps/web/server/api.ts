@@ -17,7 +17,7 @@ import { attachmentName, stageAttachments } from "./attachments.ts";
 import { ProjectFileSearch } from "./file-search.ts";
 import { changesBetween, checkpointTree, deleteCheckpoints, deleteThreadCheckpoints, locateProject, restoreCheckpoint, saveCheckpoint, saveSafetyCheckpoint, scratchProject, snapshot } from "./git.ts";
 import { externalLink, openProjectFile, resolveProjectFile } from "./links.ts";
-import { configuredDriver, defaultProviderSettings, nativeLink, providerConfig, providerDirectory, providerId, providerProfile } from "./providers.ts";
+import { configuredDriver, defaultProviderSettings, modelVisibility, nativeLink, providerConfig, providerConnection, providerDirectory, providerId, providerProfile } from "./providers.ts";
 import { Store, type StoredAttachment, type StoredImage } from "./store.ts";
 
 const permissionModes = z.enum(["auto", "full-access"]);
@@ -283,7 +283,7 @@ export function createApi(options: {
     }
   }
 
-  function models(project?: Project): Promise<Catalog> {
+  function discoveredModels(project?: Project): Promise<Catalog> {
     const key = project?.id ?? "";
     const cached = catalogCache.get(key);
     if (cached && cached.expires > Date.now()) return cached.value;
@@ -291,6 +291,26 @@ export function createApi(options: {
       .then((entries) => Object.fromEntries(entries) as Catalog);
     catalogCache.set(key, { expires: Date.now() + 90_000, value });
     return value;
+  }
+
+  function catalogProject(id: string | null): Project | undefined {
+    if (id === null) return undefined;
+    const project = store.project(id);
+    if (!project) throw new HttpError(404, "Project not found.");
+    return project;
+  }
+
+  async function models(project?: Project): Promise<Catalog> {
+    const catalog = { ...await discoveredModels(project) };
+    for (const provider of providerId.options) {
+      const { hiddenModelIds } = settings(provider);
+      if (!hiddenModelIds?.length) continue;
+      const status = catalog[provider];
+      catalog[provider] = {
+        ...status, hiddenModelIds, models: status.models.filter(({ id }) => !hiddenModelIds.includes(id)),
+      };
+    }
+    return catalog;
   }
 
   async function providerQuota(provider: Provider): Promise<Quota> {
@@ -1017,7 +1037,10 @@ export function createApi(options: {
           provider, { settings: settings(provider), login: login(provider), profileDirectory: providerDirectory(provider, directory) },
         ])));
         const provider = providerId.parse(path[2]);
-        if (path[3] === "status") return json(res, await probe(provider, tmpdir()));
+        if (path[3] === "status") {
+          const project = catalogProject(url.searchParams.get("project"));
+          return json(res, await probe(provider, project?.path ?? tmpdir()));
+        }
         if (path.length === 4 && path[3] === "quota") return json(res, await providerQuota(provider));
         if (path[3] === "login") return json(res, login(provider));
       }
@@ -1026,10 +1049,7 @@ export function createApi(options: {
         return json(res, view(thread.id));
       }
       if (path[1] === "models") {
-        const id = url.searchParams.get("project");
-        const project = id === null ? undefined : store.project(id);
-        if (id !== null && !project) throw new HttpError(404, "Project not found.");
-        return json(res, await models(project));
+        return json(res, await models(catalogProject(url.searchParams.get("project"))));
       }
     }
     if (req.method === "POST") {
@@ -1080,11 +1100,16 @@ export function createApi(options: {
         const provider = providerId.parse(path[2]);
         if (path[3] === "settings") {
           requireIdleProvider(provider);
-          const config = providerConfig.parse(data);
+          const config = { ...settings(provider), ...providerConnection.parse(data) };
           store.saveProviderSettings(provider, config);
           logins.delete(provider);
           await resetProvider(provider);
           return json(res, config);
+        }
+        if (path.length === 4 && path[3] === "model-visibility") {
+          const visibility = modelVisibility.parse(data);
+          store.saveProviderSettings(provider, { ...settings(provider), ...visibility });
+          return json(res, visibility);
         }
         if (path[3] === "login") return json(res, startLogin(provider));
         if (path[3] === "cancel-login") {

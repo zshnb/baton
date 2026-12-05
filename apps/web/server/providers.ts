@@ -9,11 +9,15 @@ import { providerExecutable, providerIds } from "../src/types.ts";
 
 export const providerId = z.enum(providerIds);
 const optionalPath = z.string().max(4_000).refine((path) => path === "" || (isAbsolute(path) && !path.includes("\0")));
-export const providerConfig = z.object({
+export const providerConnection = z.object({
   enabled: z.boolean(),
   executable: optionalPath,
   googleMethod: z.enum(["oauth-personal", "oauth-business"]),
 });
+export const modelVisibility = z.object({
+  hiddenModelIds: z.array(z.string().min(1).max(250)).max(1_000).transform((ids) => [...new Set(ids)]),
+});
+export const providerConfig = providerConnection.extend(modelVisibility.partial().shape);
 export const defaultProviderSettings: ProviderSettings = {
   enabled: true, executable: "", googleMethod: "oauth-personal",
 };

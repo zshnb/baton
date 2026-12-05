@@ -38,9 +38,10 @@ test("streams edits and resumes provider sessions after restarting Baton without
   const loginStarted = Promise.withResolvers<void>();
   const openedUrls: string[] = [];
   let quotaReads = 0;
+  const reportedModels = [{ id: "standard", label: "Standard", isDefault: true }, { id: "fast", label: "Fast" }];
   const driver = (kind: Provider): HarnessDriver => ({
     kind,
-    async probe() { return { available: true, signedIn: true, models: [] }; },
+    async probe() { return { available: true, signedIn: true, models: reportedModels }; },
     ...(kind === "codex" ? { async readQuota() {
       return { weekly: { remainingPercent: 80 - ++quotaReads } };
     } } : {}),
@@ -148,8 +149,18 @@ test("streams edits and resumes provider sessions after restarting Baton without
     assert.equal((await request("/api/turns", {
       threadId: thread.id, provider: "codex", modelLabel: "Test", prompt: "Disabled",
     })).status, 409);
-    const configured = { ...disabled, enabled: true };
-    assert.equal((await request("/api/providers/codex/settings", configured)).status, 200);
+    const projectModels = async () => (await fetch(url + "/api/models?project=" + project.id)).json();
+    const visibility = { hiddenModelIds: ["standard"] };
+    const modelSettings = "/api/providers/codex/model-visibility";
+    const enabled = { ...disabled, enabled: true };
+    const configured = { ...enabled, ...visibility };
+    assert.equal((await request("/api/providers/codex/settings", enabled)).status, 200);
+    assert.deepEqual((await projectModels()).codex.models, reportedModels);
+    assert.deepEqual(await (await request(modelSettings, visibility)).json(), visibility);
+    assert.deepEqual((await projectModels()).codex.models, [reportedModels[1]]);
+    assert.deepEqual((await projectModels()).claude.models, reportedModels);
+    assert.deepEqual((await (await fetch(url + "/api/providers/codex/status?project=" + project.id)).json()).models, reportedModels);
+    assert.equal((await request("/api/providers/codex/settings", enabled)).status, 200);
     const login = await (await request("/api/providers/codex/login", {})).json() as LoginState;
     assert.equal(login.status, "waiting");
     await loginStarted.promise;
@@ -257,6 +268,9 @@ test("streams edits and resumes provider sessions after restarting Baton without
     const reopened = new Store(storage);
     assert.deepEqual(reopened.turns(thread.id), [first, second, third, fourth]);
     assert.deepEqual(reopened.providerSettings("codex"), configured);
+    assert.deepEqual((await projectModels()).codex.models, [reportedModels[1]]);
+    assert.equal((await request(modelSettings, { hiddenModelIds: [] })).status, 200);
+    assert.deepEqual((await projectModels()).codex.models, reportedModels);
     assert.deepEqual(reopened.nativeSessions(thread.id).map(({ provider, profile }) => [provider, JSON.parse(profile)]), [
       ["antigravity", { home: join(storage, "provider-data", "antigravity"), appDataDir: "antigravity-cli" }],
       ["codex", { home: join(storage, "provider-data", "codex") }],

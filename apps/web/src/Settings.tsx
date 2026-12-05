@@ -11,7 +11,7 @@ import { Collapsible, Dialog, DialogClose } from "./components/ui/Overlays.tsx";
 import { useNotify } from "./components/ui/Feedback.tsx";
 import { PathInput } from "./components/ui/PathInput.tsx";
 import { currentTheme, setTheme, themes, type Theme } from "./theme.ts";
-import type { ConversationWidth, LoginState, Provider, ProviderSettings, ProviderStatus, ProvidersResponse, QueueMode } from "./types.ts";
+import type { ConversationWidth, LoginState, Provider, ProviderSettings, ProviderStatus, ProvidersResponse, QueueMode, Thread } from "./types.ts";
 import { providerExecutable, providerIds as providers, providerName } from "./types.ts";
 
 const permissionOptions = [
@@ -76,10 +76,12 @@ function Shortcuts({ modifier }: { modifier: string }) {
   </section>)}</>;
 }
 
-export function Settings({ close, onChanged, modifier, permissionMode, onPermissionChanged, queueMode, onQueueModeChanged,
+export function Settings({ close, onChanged, projectId, onModelVisibilityChanged, modifier, permissionMode, onPermissionChanged, queueMode, onQueueModeChanged,
   conversationWidth, onConversationWidthChanged, activeRuns }: {
   close: () => void;
   onChanged: () => void;
+  projectId: Thread["projectId"];
+  onModelVisibilityChanged: (provider: Provider, hiddenModelIds: string[]) => void;
   modifier: string;
   permissionMode: PermissionMode | null;
   onPermissionChanged: (mode: PermissionMode) => void;
@@ -100,7 +102,7 @@ export function Settings({ close, onChanged, modifier, permissionMode, onPermiss
   const [statuses, setStatuses] = useState<Partial<Record<Provider, ProviderStatus>>>({});
   const [checking, setChecking] = useState<Partial<Record<Provider, boolean>>>({});
   const [probeErrors, setProbeErrors] = useState<Partial<Record<Provider, string>>>({});
-  const [pending, setPending] = useState<"instant" | "paths" | "login" | "permission" | "queue" | "width">();
+  const [pending, setPending] = useState<"instant" | "paths" | "login" | "permission" | "queue" | "width" | "models">();
   const [appearance, setAppearance] = useState(currentTheme);
   const [appearancePending, setAppearancePending] = useState(false);
   const [updatePending, setUpdatePending] = useState(false);
@@ -112,6 +114,7 @@ export function Settings({ close, onChanged, modifier, permissionMode, onPermiss
   const profileDirectory = provider && data?.[provider].profileDirectory;
   const login = provider && data?.[provider].login;
   const status = provider && statuses[provider];
+  const hiddenModelIds = saved?.hiddenModelIds ?? [];
   const dirty = !!saved && draft !== undefined && draft !== saved.executable;
   const connected = !!status?.signedIn;
   const loginPending = login?.status === "waiting";
@@ -121,14 +124,14 @@ export function Settings({ close, onChanged, modifier, permissionMode, onPermiss
     setChecking((previous) => ({ ...previous, [kind]: true }));
     setProbeErrors((previous) => ({ ...previous, [kind]: undefined }));
     try {
-      const result = await api<ProviderStatus>(`/providers/${kind}/status`);
+      const result = await api<ProviderStatus>(`/providers/${kind}/status${projectId ? `?project=${projectId}` : ""}`);
       if (probeIds.current[kind] === id) setStatuses((previous) => ({ ...previous, [kind]: result }));
     } catch (failure) {
       if (probeIds.current[kind] === id) setProbeErrors((previous) => ({ ...previous, [kind]: errorText(failure) }));
     } finally {
       if (probeIds.current[kind] === id) setChecking((previous) => ({ ...previous, [kind]: false }));
     }
-  }, []);
+  }, [projectId]);
 
   const load = useCallback(async () => {
     setLoadError("");
@@ -259,6 +262,21 @@ export function Settings({ close, onChanged, modifier, permissionMode, onPermiss
     } finally { operation.current = false; setPending(undefined); }
   }
 
+  async function changeModelVisibility(ids: string[]) {
+    if (!provider || operation.current) return;
+    operation.current = true;
+    setPending("models");
+    try {
+      const visibility = await api<{ hiddenModelIds: string[] }>(`/providers/${provider}/model-visibility`, { hiddenModelIds: ids });
+      setData((previous) => previous && { ...previous, [provider]: {
+        ...previous[provider], settings: { ...previous[provider].settings, ...visibility },
+      } });
+      onModelVisibilityChanged(provider, visibility.hiddenModelIds);
+    } catch (failure) {
+      notify({ title: "Could not save model visibility", description: errorText(failure), type: "error" });
+    } finally { operation.current = false; setPending(undefined); }
+  }
+
   async function signIn(cancel = false) {
     if (!provider || operation.current) return;
     operation.current = true;
@@ -273,7 +291,7 @@ export function Settings({ close, onChanged, modifier, permissionMode, onPermiss
   }
 
   const title = sections.find(({ id }) => id === section)?.label ?? "General";
-  const subtitle = section === "providers" ? "Manage local CLIs and account connections."
+  const subtitle = section === "providers" ? "Manage local CLIs, account connections, and model visibility."
     : section === "shortcuts" ? "Move through your workspace with the keyboard."
     : section === "updates" ? "Check for and install new versions of Baton."
     : "Manage appearance, permissions, and your local workspace.";
@@ -396,6 +414,22 @@ export function Settings({ close, onChanged, modifier, permissionMode, onPermiss
               </Button>
             </div>)}
             {login?.status === "failed" && <p className="provider-error" role="alert">{login.error}</p>}
+          </section>
+          <section className="settings-card" aria-labelledby="conversation-models-heading">
+            <div className="settings-card-head">
+              <h3 id="conversation-models-heading">Conversation models</h3>
+              {!!hiddenModelIds.length && <Button variant="ghost" disabled={!!pending} onClick={() => void changeModelVisibility([])}>Show all</Button>}
+            </div>
+            <p className="settings-help">Choose which models appear in the conversation. If none are shown, Baton uses the CLI’s default model.</p>
+            {checking[provider] ? <p className="settings-help" role="status">Loading models…</p>
+              : status?.models.length ? <div className="settings-models" role="group" aria-labelledby="conversation-models-heading">
+                {status.models.map(({ id, label }) => <label key={id} className="settings-model">
+                  <input type="checkbox" checked={!hiddenModelIds.includes(id)} disabled={!!pending}
+                    onChange={(event) => void changeModelVisibility(event.currentTarget.checked
+                      ? hiddenModelIds.filter((hidden) => hidden !== id) : [...hiddenModelIds, id])} />
+                  <span>{label}</span>
+                </label>)}
+              </div> : <p className="settings-help">{saved.enabled ? "No models reported by the CLI." : "Enable this provider to load models."}</p>}
           </section>
           <Collapsible className="settings-card settings-advanced" defaultOpen={!!saved.executable || dirty || (provider === "deepseek" && !connected)}
             label={<><strong>CLI &amp; Directories</strong><span>{draft ? "Custom executable" : "Using defaults"}</span></>}>
