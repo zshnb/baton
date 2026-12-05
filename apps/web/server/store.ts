@@ -3,7 +3,7 @@ import { chmodSync, mkdirSync } from "node:fs";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import type { NativeTranscriptTurn, PermissionMode } from "@baton/harness";
-import type { Activity, Change, ConversationWidth, FileAttachment, ImageAttachment, NativeSessionRecord, Opened, Project, Provider, ProviderSettings, QueueMode, SteeredMessage, Thread, ThreadView, Turn, Workspace } from "../src/types.ts";
+import type { Activity, Change, ConversationWidth, FileAttachment, ImageAttachment, NativeSessionRecord, Opened, Project, Provider, ProviderSettings, QueueMode, SteeredMessage, Thread, ThreadReadState, ThreadView, Turn, Workspace } from "../src/types.ts";
 
 export type StoredImage = ImageAttachment & { data: Uint8Array };
 export type StoredAttachment = FileAttachment & { data: Uint8Array };
@@ -64,6 +64,10 @@ export class Store {
       CREATE TABLE IF NOT EXISTS threads (
         id TEXT PRIMARY KEY, projectId TEXT NOT NULL REFERENCES projects(id), title TEXT NOT NULL,
         activeLeafTurnId TEXT REFERENCES turns(id), initialCheckpoint TEXT
+      );
+      CREATE TABLE IF NOT EXISTS thread_notifications (
+        threadId TEXT PRIMARY KEY REFERENCES threads(id) ON DELETE CASCADE,
+        completed INTEGER NOT NULL, read INTEGER NOT NULL DEFAULT 0
       );
       CREATE TABLE IF NOT EXISTS turns (
         id TEXT PRIMARY KEY, parentId TEXT REFERENCES turns(id), threadId TEXT NOT NULL REFERENCES threads(id),
@@ -188,6 +192,20 @@ export class Store {
   thread(id: string): Thread | undefined {
     const row = this.#db.prepare(`${selectThreads} WHERE threads.id = ?`).get(id) as ThreadRow | undefined;
     return row && publicThread(row);
+  }
+
+  threadNotifications(): Record<string, ThreadReadState> {
+    const rows = this.#db.prepare("SELECT threadId, completed, read FROM thread_notifications")
+      .all() as ({ threadId: string } & ThreadReadState)[];
+    return Object.fromEntries(rows.map(({ threadId, ...state }) => [threadId, state]));
+  }
+
+  markThreadRead(id: string, through: number): ThreadReadState {
+    const state = this.#db.prepare(`
+      UPDATE thread_notifications SET read = MAX(read, MIN(completed, ?))
+      WHERE threadId = ? RETURNING completed, read
+    `).get(through, id) as ThreadReadState | undefined;
+    return state ?? { completed: 0, read: 0 };
   }
 
   #readTurns(selection: string, id: string): Turn[] {
@@ -607,13 +625,40 @@ export class Store {
     this.#db.exec("BEGIN IMMEDIATE");
     try {
       const workspace = this.workspaceForThread(id);
-      this.#activate(id, null);
-      this.#db.prepare("DELETE FROM native_turn_origins WHERE turnId IN (SELECT id FROM turns WHERE threadId = ?)").run(id);
-      this.#db.prepare("DELETE FROM harness_sessions WHERE threadId = ?").run(id);
-      this.#db.prepare("DELETE FROM turns WHERE threadId = ?").run(id);
-      this.#db.prepare("DELETE FROM threads WHERE id = ?").run(id);
+      this.#deleteThread(id);
       if (workspace) this.#removeStandaloneWorkspace(workspace.id);
       this.#db.exec("COMMIT");
+    } catch (error) {
+      this.#db.exec("ROLLBACK");
+      throw error;
+    }
+  }
+
+  #deleteThread(id: string): void {
+    this.#activate(id, null);
+    this.#db.prepare("DELETE FROM native_turn_origins WHERE turnId IN (SELECT id FROM turns WHERE threadId = ?)").run(id);
+    this.#db.prepare("DELETE FROM harness_sessions WHERE threadId = ?").run(id);
+    this.#db.prepare("DELETE FROM turns WHERE threadId = ?").run(id);
+    this.#db.prepare("DELETE FROM threads WHERE id = ?").run(id);
+  }
+
+  projectThreadIds(projectId: string): string[] {
+    return (this.#db.prepare("SELECT id FROM threads WHERE projectId = ?").all(projectId) as { id: string }[])
+      .map(({ id }) => id);
+  }
+
+  deleteProject(id: string): string[] {
+    this.#db.exec("BEGIN IMMEDIATE");
+    try {
+      let threadIds: string[] = [];
+      if (this.project(id)) {
+        threadIds = this.projectThreadIds(id);
+        for (const threadId of threadIds) this.#deleteThread(threadId);
+        this.clearRecovery(id);
+        this.#db.prepare("DELETE FROM projects WHERE id = ?").run(id);
+      }
+      this.#db.exec("COMMIT");
+      return threadIds;
     } catch (error) {
       this.#db.exec("ROLLBACK");
       throw error;
@@ -667,9 +712,11 @@ export class Store {
       .run(turn.answer, JSON.stringify(turn.steers ?? []), turn.id);
   }
 
-  finish(turn: Turn, session?: NativeSessionRecord, origin?: { wirePrompt: string; nativeKey?: string }, rerunProjectId?: string): void {
+  finish(turn: Turn, session?: NativeSessionRecord, origin?: { wirePrompt: string; nativeKey?: string }, rerunProjectId?: string): ThreadReadState | undefined {
     this.#db.exec("BEGIN IMMEDIATE");
     try {
+      const newlyCompleted = turn.status === "completed"
+        && this.#db.prepare("SELECT status FROM turns WHERE id = ?").get(turn.id)?.status === "running";
       this.#db.prepare(`
         UPDATE turns SET answer = ?, reasoning = ?, steers = ?, activities = ?, changes = ?, status = ?, error = ?, completedAt = ?, afterCheckpoint = ? WHERE id = ?
       `).run(turn.answer, turn.reasoning ?? "", JSON.stringify(turn.steers ?? []), JSON.stringify(turn.activities), JSON.stringify(turn.changes), turn.status,
@@ -690,7 +737,13 @@ export class Store {
         this.#saveOrigin(turn.id, session.nativeSessionId, origin.nativeKey ?? null,
           fingerprint(origin.wirePrompt), fingerprint(turn.answer), 0);
       }
+      const notification = newlyCompleted ? this.#db.prepare(`
+        INSERT INTO thread_notifications (threadId, completed) VALUES (?, 1)
+        ON CONFLICT(threadId) DO UPDATE SET completed = completed + 1
+        RETURNING completed, read
+      `).get(turn.threadId) as ThreadReadState : undefined;
       this.#db.exec("COMMIT");
+      return notification;
     } catch (error) {
       this.#db.exec("ROLLBACK");
       throw error;

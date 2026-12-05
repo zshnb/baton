@@ -2,10 +2,11 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import type { PermissionMode } from "@baton/harness";
 import { isTauri } from "@tauri-apps/api/core";
 import { open as pickFolder } from "@tauri-apps/plugin-dialog";
+import { getCurrentWindow } from "@tauri-apps/api/window";
 import { ChevronDown, ChevronRight, FolderGit2, FolderOpen, GitBranch, GitCompareArrows, History, LoaderCircle, MessageSquare, PanelLeftClose, PanelLeftOpen, Plus, Settings2, Trash2, X } from "lucide-react";
 import { api, ApiError, streamTurn } from "./client.ts";
 import { Composer, reasoningEffort, selectedModel, type ModelSelection } from "./Composer.tsx";
-import { BatonMark, Conversation, type PendingTurn } from "./Conversation.tsx";
+import { BatonMark, Conversation, ProviderMark, type PendingTurn } from "./Conversation.tsx";
 import { Diff, Stat, totals } from "./Diff.tsx";
 import { Button, IconButton, Input, Tooltip } from "./components/ui/Controls.tsx";
 import { Dialog, DialogClose } from "./components/ui/Overlays.tsx";
@@ -17,8 +18,8 @@ import { encodeAttachment, maxAttachmentBytes, maxAttachments } from "./attachme
 import { fileImageType, maxImageBytes } from "./images.ts";
 import { routePrompt } from "./mentions.ts";
 import { shellWord } from "./shell.ts";
-import type { Catalog, Change, ConversationWidth, Interaction, NativeSyncResult, Opened, Project, Provider, QueueMode, Thread, ThreadView, Turn, TurnVariantSummary, Workspace, WorkspaceChange } from "./types.ts";
-import { providerIds, providerName, updateCommand } from "./types.ts";
+import type { Catalog, Change, ConversationWidth, Interaction, NativeSyncResult, Opened, Project, ProjectDeletion, Provider, QueueMode, Thread, ThreadReadState, ThreadView, Turn, TurnVariantSummary, Workspace, WorkspaceChange } from "./types.ts";
+import { providerIds, updateCommand } from "./types.ts";
 
 const empty: Workspace = { projects: [], threads: [] };
 const lastThread = "baton.lastThread";
@@ -28,6 +29,8 @@ const message = (error: unknown) => error instanceof Error ? error.message : Str
 const mac = /Mac/.test(navigator.platform);
 const modifier = mac ? "⌘" : "Ctrl+";
 const shortcut = (key: string) => <span className="tooltip-keys"><kbd>{mac ? "⌘" : "Ctrl"}</kbd><kbd>{key}</kbd></span>;
+const unreadLabel = (count: number) => `${count} unread ${count === 1 ? "reply" : "replies"}`;
+const windowIsForeground = () => document.hasFocus() && document.visibilityState === "visible";
 type RunningTurn = {
   turnId: string; provider: Provider; requests: Interaction[]; activity?: string; steerable?: boolean;
 };
@@ -108,7 +111,11 @@ function OpenProject({ close, onOpen }: { close: () => void; onOpen: (folder?: s
   </Dialog>;
 }
 
-function Sidebar({ workspace, current, collapsed, overlay, toggle, pick, open, newThread, runs, deleting, deleteThread, openSettings }: {
+function UnreadBadge({ count }: { count: number }) {
+  return count > 0 ? <span className="unread-badge" role="status" aria-label={unreadLabel(count)} title={unreadLabel(count)}>{count}</span> : null;
+}
+
+function Sidebar({ workspace, current, collapsed, overlay, toggle, pick, open, newThread, runs, unread, unreadTotal, deleting, deleteThread, confirmDeleteProject, openSettings }: {
   workspace: Workspace;
   current: Thread;
   collapsed: boolean;
@@ -118,8 +125,11 @@ function Sidebar({ workspace, current, collapsed, overlay, toggle, pick, open, n
   open: () => void;
   newThread: (projectId?: Thread["projectId"]) => void;
   runs: ThreadRuns;
+  unread: Record<string, number>;
+  unreadTotal: number;
   deleting: string | null;
   deleteThread: (thread: Thread) => void;
+  confirmDeleteProject: (project: Project) => void;
   openSettings: () => void;
 }) {
   const [closedGroups, setClosedGroups] = useState<Thread["projectId"][]>([]);
@@ -132,31 +142,43 @@ function Sidebar({ workspace, current, collapsed, overlay, toggle, pick, open, n
     const threads = workspace.threads.filter((thread) => thread.projectId === id);
     const expanded = !closedGroups.includes(id);
     const name = project?.name ?? "No project";
+    const groupUnread = expanded ? 0 : threads.reduce((total, thread) => total + (unread[thread.id] ?? 0), 0);
     const icon = project ? <FolderGit2 size={15} /> : <MessageSquare size={15} />;
     return <div className="project" key={id ?? "standalone"}>
       <div className="project-row">
-        <Tooltip text={project?.path ?? name}><button className="project-heading" type="button" aria-expanded={expanded} onClick={() =>
+        <Tooltip text={project?.path ?? name}><button className="project-heading" type="button" aria-expanded={expanded}
+          aria-label={groupUnread ? `${name}, ${unreadLabel(groupUnread)}` : undefined} onClick={() =>
           setClosedGroups((groups) => expanded ? [...groups, id] : groups.filter((entry) => entry !== id))}>
           {expanded ? <ChevronDown size={13} /> : <ChevronRight size={13} />}
-          {icon}<strong>{name}</strong>
+          {icon}<strong>{name}</strong>{groupUnread > 0 && <span className="unread-dot" aria-hidden="true" />}
         </button></Tooltip>
         <IconButton className="project-new" label={project ? `New thread in ${name}` : "New thread without a project"}
           onClick={() => newThread(id)}><Plus size={15} /></IconButton>
+        {project && <IconButton className="project-delete" label={`Delete project “${name}”`}
+          disabled={deleting !== null || threads.some((thread) => thread.id in runs)} onClick={() => confirmDeleteProject(project)}>
+          <Trash2 size={15} aria-hidden="true" />
+        </IconButton>}
       </div>
       {expanded && <div className="thread-list">
-        {threads.map((thread) => <div className="thread-row" key={thread.id}>
-          <Tooltip text={thread.title}><button type="button" className="thread-button" onClick={() => pick(thread)}
-            aria-current={current.id === thread.id ? "page" : undefined}>
-            {thread.id in runs && <LoaderCircle className="spin" size={14} />}
-            <span>{thread.title}</span>
-          </button></Tooltip>
-          {!(thread.id in runs) && <IconButton className="thread-delete"
-            label={`Permanently delete “${thread.title}”`}
-            tooltip="Delete this thread and linked Codex or Antigravity conversations"
-            disabled={deleting !== null} onClick={() => deleteThread(thread)}>
-            <Trash2 size={15} aria-hidden="true" />
-          </IconButton>}
-        </div>)}
+        {threads.map((thread) => {
+          const count = unread[thread.id] ?? 0;
+          const label = count ? `${thread.title}, ${unreadLabel(count)}` : thread.title;
+          return <div className="thread-row" key={thread.id}>
+            <Tooltip text={label}><button type="button" className="thread-button" onClick={() => pick(thread)}
+              data-unread={count > 0 || undefined} aria-label={label}
+              aria-current={current.id === thread.id ? "page" : undefined}>
+              {thread.id in runs && <LoaderCircle className="spin" size={14} />}
+              <span>{thread.title}</span>
+              {count > 0 && <span className="unread-dot" aria-hidden="true" />}
+            </button></Tooltip>
+            {!(thread.id in runs) && <IconButton className="thread-delete"
+              label={`Permanently delete “${thread.title}”`}
+              tooltip="Delete this thread and linked Codex or Antigravity conversations"
+              disabled={deleting !== null} onClick={() => deleteThread(thread)}>
+              <Trash2 size={15} aria-hidden="true" />
+            </IconButton>}
+          </div>;
+        })}
       </div>}
     </div>;
   }
@@ -164,6 +186,7 @@ function Sidebar({ workspace, current, collapsed, overlay, toggle, pick, open, n
   return <nav className="sidebar" aria-label="Projects and threads" inert={collapsed}>
     <div className="brand-row" data-tauri-drag-region={overlay ? "deep" : undefined}>
       {!overlay && <div className="brand"><BatonMark /><strong>Baton</strong></div>}
+      <UnreadBadge count={unreadTotal} />
       <IconButton label="Collapse sidebar" className="sidebar-toggle" onClick={toggle}><PanelLeftClose size={17} /></IconButton>
       <IconButton label="New thread" shortcut={shortcut("N")} onClick={() => newThread()}><Plus size={18} /></IconButton>
     </div>
@@ -188,6 +211,9 @@ export function App() {
   const [workspace, setWorkspace] = useState<Workspace>(empty);
   const [selected, setSelected] = useState("");
   const [records, setRecords] = useState<Record<string, Turn[]>>({});
+  const [threadNotifications, setThreadNotifications] = useState<Record<string, ThreadReadState>>({});
+  const [foreground, setForeground] = useState(windowIsForeground);
+  const foregroundRef = useRef(foreground);
   const [detachedRoots, setDetachedRoots] = useState<Record<string, TurnVariantSummary[]>>({});
   const [drafts, setDrafts] = useState<Record<string, string>>({});
   const [fileDrafts, setFileDrafts] = useState<Record<string, File[]>>({});
@@ -216,6 +242,8 @@ export function App() {
   const [error, setError] = useState("");
   const [sendErrors, setSendErrors] = useState<Record<string, string>>({});
   const [deleting, setDeleting] = useState<string | null>(null);
+  const [projectToDelete, setProjectToDelete] = useState<Project>();
+  const [deleteProjectError, setDeleteProjectError] = useState("");
   const [moving, setMoving] = useState<string | null>(null);
   const [runs, setRuns] = useState<ThreadRuns>({});
   const [queues, setQueues] = useState<Queues>({});
@@ -238,7 +266,7 @@ export function App() {
   const pending = sendState && "pending" in sendState ? sendState.pending : undefined;
   const queued = queues[current.id] ?? [];
   const steeringId = steeringIds[current.id];
-  const deletingCurrent = deleting === current.id;
+  const deletingCurrent = deleting === current.id || (projectId !== null && deleting === projectId);
   const branchLocked = sending || queued.length > 0 || deletingCurrent || moving === current.id || branchPending;
   const branchPreview = preview?.threadId === current.id ? preview : undefined;
   const composerLocked = deletingCurrent || moving === current.id || !records[current.id] || !!branchPreview || branchPending;
@@ -261,6 +289,74 @@ export function App() {
   const checkpoint = turns.findLast(({ afterCheckpoint }) => !!afterCheckpoint)?.afterCheckpoint;
   const statsKey = `${current.id}:${checkpoint ?? ""}`;
   const overlay = mac && isTauri();
+  const viewingThread = foreground && records[current.id] ? current.id : "";
+  const unread = Object.fromEntries(workspace.threads.filter(({ id }) => id !== viewingThread).map(({ id }) => {
+    const state = threadNotifications[id];
+    return [id, state ? state.completed - state.read : 0];
+  }));
+  const unreadTotal = Object.values(unread).reduce((total, count) => total + count, 0);
+
+  const mergeNotifications = useCallback((updates: Record<string, ThreadReadState>) => {
+    setThreadNotifications((previous) => {
+      const next = { ...previous };
+      for (const [id, state] of Object.entries(updates)) {
+        const existing = previous[id];
+        next[id] = existing ? {
+          completed: Math.max(existing.completed, state.completed),
+          read: Math.max(existing.read, state.read),
+        } : state;
+      }
+      return next;
+    });
+  }, []);
+
+  useEffect(() => {
+    let active = document.hasFocus();
+    let cancelled = false;
+    const refresh = () => {
+      void api<Record<string, ThreadReadState>>("/thread-notifications").then((updates) => {
+        if (!cancelled) mergeNotifications(updates);
+      }).catch(() => {});
+    };
+    const visibility = () => {
+      const visible = active && document.visibilityState === "visible";
+      foregroundRef.current = visible;
+      setForeground(visible);
+      if (visible) refresh();
+    };
+    const focus = () => { active = true; visibility(); };
+    const blur = () => { active = false; visibility(); };
+    refresh();
+    window.addEventListener("focus", focus);
+    window.addEventListener("blur", blur);
+    window.addEventListener("baton:focus", focus);
+    window.addEventListener("baton:blur", blur);
+    document.addEventListener("visibilitychange", visibility);
+    return () => {
+      cancelled = true;
+      window.removeEventListener("focus", focus);
+      window.removeEventListener("blur", blur);
+      window.removeEventListener("baton:focus", focus);
+      window.removeEventListener("baton:blur", blur);
+      document.removeEventListener("visibilitychange", visibility);
+    };
+  }, [mergeNotifications]);
+
+  const selectedNotifications = threadNotifications[viewingThread];
+  const readThrough = selectedNotifications && selectedNotifications.completed > selectedNotifications.read
+    ? selectedNotifications.completed : 0;
+  useEffect(() => {
+    if (!viewingThread || !readThrough) return;
+    void api<ThreadReadState>(`/threads/${viewingThread}/read`, { through: readThrough })
+      .then((state) => mergeNotifications({ [viewingThread]: state })).catch(() => {});
+  }, [viewingThread, readThrough, mergeNotifications]);
+
+  useEffect(() => {
+    if (overlay) void getCurrentWindow().setBadgeCount(unreadTotal || undefined).catch((failure) => {
+      console.warn("Could not update the Dock badge.", failure);
+    });
+  }, [overlay, unreadTotal]);
+
   const refreshModels = useCallback(() => {
     setCatalog(undefined);
     setModelRevision((value) => value + 1);
@@ -463,7 +559,7 @@ export function App() {
     function shortcut(event: KeyboardEvent) {
       if (event.defaultPrevented || event.repeat || event.isComposing || event.altKey ||
         !(mac ? event.metaKey && !event.ctrlKey : event.ctrlKey && !event.metaKey) ||
-        dialog || settingsOpen || nativeThread) return;
+        dialog || settingsOpen || nativeThread || projectToDelete) return;
       switch (event.code) {
         case "KeyN": if (event.shiftKey) return; void newThread(); break;
         case "KeyO": if (event.shiftKey) return; setDialog(true); break;
@@ -477,6 +573,47 @@ export function App() {
     return () => window.removeEventListener("keydown", shortcut);
   });
 
+  function forgetThreadState(ids: Set<string>) {
+    function keep<T>(state: Record<string, T>): Record<string, T> {
+      return Object.fromEntries(Object.entries(state).filter(([id]) => !ids.has(id)));
+    }
+    setRecords(keep);
+    setThreadNotifications(keep);
+    setDetachedRoots(keep);
+    setDrafts(keep);
+    updateFileDrafts(keep);
+    setSendErrors(keep);
+    queueRef.current = keep(queueRef.current);
+    setQueues(queueRef.current);
+  }
+
+  async function deleteProject(project: Project) {
+    if (deleting) return;
+    const threads = workspace.threads.filter(({ projectId }) => projectId === project.id);
+    if (creatingThread.current || moving || threads.some(({ id }) => inFlight.current.has(id))) {
+      setDeleteProjectError("Finish the current operation before deleting this project.");
+      return;
+    }
+    setDeleting(project.id);
+    setDeleteProjectError("");
+    try {
+      const result = await api<ProjectDeletion>(`/projects/${project.id}/delete`, {});
+      const removed = new Set([...result.threadIds, ...threads.map(({ id }) => id)]);
+      setWorkspace((state) => ({
+        projects: state.projects.filter(({ id }) => id !== project.id),
+        threads: state.threads.filter(({ id }) => !removed.has(id)),
+      }));
+      forgetThreadState(removed);
+      if (removed.has(selectedThread.current)) {
+        pick(workspace.threads.find(({ id }) => !removed.has(id)) ?? emptyThread);
+        setDrawer(null);
+      }
+      showWorkspaceChange(result, project.path);
+      setProjectToDelete(undefined);
+    } catch (failure) { setDeleteProjectError(message(failure)); }
+    finally { setDeleting(null); }
+  }
+
   async function deleteThread(thread: Thread) {
     if (deleting || inFlight.current.has(thread.id)) return;
     setDeleting(thread.id);
@@ -485,11 +622,7 @@ export function App() {
       const result = await api<WorkspaceChange>(`/threads/${thread.id}/delete`, {});
       showWorkspaceChange(result, thread.workspacePath ?? workspace.projects.find(({ id }) => id === thread.projectId)?.path);
       setWorkspace((state) => ({ ...state, threads: state.threads.filter(({ id }) => id !== thread.id) }));
-      setRecords(({ [thread.id]: removed, ...state }) => state);
-      setDrafts(({ [thread.id]: removed, ...state }) => state);
-      updateFileDrafts(({ [thread.id]: removed, ...state }) => state);
-      setSendErrors(({ [thread.id]: removed, ...state }) => state);
-      updateQueue(thread.id, () => []);
+      forgetThreadState(new Set([thread.id]));
       if (selectedThread.current === thread.id) {
         const remaining = workspace.threads.filter(({ id }) => id !== thread.id);
         const next = remaining.find(({ projectId }) => projectId === thread.projectId) ?? remaining[0] ?? emptyThread;
@@ -756,8 +889,14 @@ export function App() {
               setSendErrors((state) => ({ ...state, [threadId]: event.turn.error ?? "Rerun did not complete." }));
             }
             completed = event.turn.status === "completed";
-            if (completed && isTauri() && window.Notification.permission !== "denied") {
-              new window.Notification("Baton", { body: "Your reply is ready." });
+            if (event.notification) {
+              const { title, ...state } = event.notification;
+              mergeNotifications({ [threadId]: state });
+              const DesktopNotification = window.Notification;
+              if ((!foregroundRef.current || selectedThread.current !== threadId) &&
+                isTauri() && DesktopNotification && DesktopNotification.permission !== "denied") {
+                new DesktopNotification("Baton", { body: `Reply ready in “${title}”.` });
+              }
             }
             break;
         }
@@ -796,13 +935,16 @@ export function App() {
     className={`app ${collapsed ? "sidebar-collapsed" : ""} ${drawer ? "with-diff" : ""} ${overlay ? "mac-overlay" : ""}`}>
     {!collapsed && <button type="button" tabIndex={-1} className="sidebar-scrim" aria-label="Close sidebar" onClick={toggleSidebar} />}
     <Sidebar workspace={workspace} current={current} collapsed={collapsed} overlay={overlay} runs={runs} pick={pick}
+      unread={unread} unreadTotal={unreadTotal}
       deleting={deleting} deleteThread={(thread) => void deleteThread(thread)}
+      confirmDeleteProject={(project) => { setDeleteProjectError(""); setProjectToDelete(project); }}
       open={() => setDialog(true)} newThread={(id) => void newThread(id)} toggle={toggleSidebar}
       openSettings={() => setSettingsOpen(true)} />
     <main className="workspace" aria-label="Baton conversation">
       <header className="topbar" data-tauri-drag-region={overlay ? "deep" : undefined}>
         {collapsed && <div className="workspace-actions">
           <IconButton className="sidebar-restore" label="Expand sidebar" onClick={toggleSidebar}><PanelLeftOpen size={17} /></IconButton>
+          <UnreadBadge count={unreadTotal} />
           <IconButton label="New thread" shortcut={shortcut("N")} onClick={() => void newThread()}><Plus size={18} /></IconButton>
         </div>}
         {!noThread && <div className="breadcrumbs">
@@ -838,7 +980,7 @@ export function App() {
       {!branchPreview && !!detachedRoots[current.id]?.length && <div className="variant-preview" aria-label="Saved branches">
         <span>Saved branches</span>
         {detachedRoots[current.id].map((root) => <Button key={root.id} disabled={branchLocked}
-          onClick={() => void previewVariant(root.id, false)}>{providerName[root.provider]} · {root.modelLabel}</Button>)}
+          onClick={() => void previewVariant(root.id, false)}><ProviderMark provider={root.provider} small labelled />{root.modelLabel}</Button>)}
       </div>}
       {branchPreview && <div className="variant-preview" role="status">
         <span>Previewing {branchPreview.target.modelLabel}. Apply to continue from this workspace checkpoint.</span>
@@ -870,7 +1012,7 @@ export function App() {
             {queued.map((job) => <li key={job.id}>
               <div className="queued-message">
                 <span title={job.input.prompt}>{job.input.prompt || job.files.map(({ name }) => name).join(", ")}</span>
-                <small>{providerName[job.input.provider]} · {job.input.modelLabel}
+                <small><ProviderMark provider={job.input.provider} small labelled /> {job.input.modelLabel}
                   {!!job.files.length && ` · ${job.files.length} ${job.files.length === 1 ? "file" : "files"}`}</small>
               </div>
               {run?.steerable && run.provider === job.input.provider && !job.files.length &&
@@ -902,6 +1044,18 @@ export function App() {
         <Button disabled={branchPending} onClick={() => setConfirmBranch(undefined)}>Cancel</Button>
         <Button variant="primary" loading={branchPending} onClick={() => void changeBranch(confirmBranch.id, confirmBranch.action)}>
           {confirmBranch.action === "rollback" ? "Roll back and delete" : "Delete variant"}
+        </Button>
+      </div>
+    </Dialog>}
+    {projectToDelete && <Dialog className="open-dialog" title="Delete project"
+      close={() => setProjectToDelete(undefined)} pending={deleting === projectToDelete.id}>
+      <h2>Delete “{projectToDelete.name}”?</h2>
+      <p>This permanently deletes the project and its threads from Baton. Your local repository and conversations saved by your coding assistants will be kept.</p>
+      {deleteProjectError && <div className="dialog-error" role="alert">{deleteProjectError}</div>}
+      <div className="dialog-actions">
+        <DialogClose disabled={deleting !== null} render={<Button>Cancel</Button>} />
+        <Button variant="danger" loading={deleting === projectToDelete.id} onClick={() => void deleteProject(projectToDelete)}>
+          Delete project
         </Button>
       </div>
     </Dialog>}

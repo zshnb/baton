@@ -10,7 +10,7 @@ import { maxAttachmentBytes, maxAttachments } from "../src/attachments.ts";
 import { imageTypes, maxImageBytes, maxImages, type ImageType } from "../src/images.ts";
 import { isProjectFileLink } from "../src/links.ts";
 import { fileSearchQueryLimit } from "../src/mentions.ts";
-import type { Catalog, Interaction, LoginState, NativeSessionRecord, NativeSyncResult, Project, Provider, ProviderStatus, PublicRelease, StreamMessage, Thread, ThreadView, Turn, WorkspaceChange } from "../src/types.ts";
+import type { Catalog, Interaction, LoginState, NativeSessionRecord, NativeSyncResult, Project, ProjectDeletion, Provider, ProviderStatus, PublicRelease, StreamMessage, Thread, ThreadView, Turn, WorkspaceChange } from "../src/types.ts";
 import { conversationWidths, queueModes, updateCommand } from "../src/types.ts";
 import { CommandOutputHub } from "./command-output.ts";
 import { attachmentName, stageAttachments } from "./attachments.ts";
@@ -246,6 +246,7 @@ export function createApi(options: {
   const workspaceOperations = new Map<string, Promise<void>>();
   const syncing = new Map<string, { threadId: string; result: Promise<SyncResult> }>();
   const deleting = new Map<string, Promise<WorkspaceChange>>();
+  const deletingProjects = new Map<string, { path: string; result: Promise<ProjectDeletion> }>();
   const logins = new Map<Provider, LoginJob>();
   const catalogCache = new Map<string, { expires: number; value: Promise<Catalog> }>();
   let closing: Promise<void> | undefined;
@@ -293,7 +294,8 @@ export function createApi(options: {
   }
 
   function requireIdleProvider(provider: Provider): void {
-    if (workspaceOperations.size || syncing.size || login(provider).status === "waiting" || [...active.values()].some((run) => run.provider === provider)) {
+    if (workspaceOperations.size || deletingProjects.size || syncing.size || login(provider).status === "waiting"
+      || [...active.values()].some((run) => run.provider === provider)) {
       throw new HttpError(409, "Finish the current turn or sign-in before changing this provider.");
     }
   }
@@ -372,6 +374,34 @@ export function createApi(options: {
     if (deleting.has(id)) throw new HttpError(409, "This thread is being deleted.");
   }
 
+  function requireProjectNotDeleting(id: string): void {
+    if (deletingProjects.has(id)) throw new HttpError(409, "This project is being deleted.", "repository_busy");
+  }
+
+  function deleteProject(id: string): Promise<ProjectDeletion> {
+    const existing = deletingProjects.get(id);
+    if (existing) return existing.result;
+    const project = store.project(id);
+    if (!project) return Promise.resolve({ threadIds: [] });
+    const threadIds = store.projectThreadIds(id);
+    if (workspaceOperations.has(id) || threadIds.some((threadId) => deleting.has(threadId))
+      || [...active.values()].some((run) => run.projectId === id)) {
+      throw new HttpError(409, "Finish the current operation in this repository before deleting the project.", "repository_busy");
+    }
+    const pendingSync = syncing.get(id);
+    const result = (async () => {
+      await pendingSync?.result.catch(() => {});
+      await Promise.all(threadIds.flatMap(closeThreadSessions));
+      const backupRef = store.recovery(id);
+      const removed = store.deleteProject(id);
+      catalogCache.delete(id);
+      fileSearch.invalidate(project.path);
+      return { threadIds: removed, backupRef };
+    })().finally(() => deletingProjects.delete(id));
+    deletingProjects.set(id, { path: project.path, result });
+    return result;
+  }
+
   function deleteThread(id: string): Promise<WorkspaceChange> {
     const existing = deleting.get(id);
     if (existing) return existing;
@@ -381,6 +411,7 @@ export function createApi(options: {
     const thread = store.thread(id);
     if (!thread) return Promise.resolve({});
     const project = store.workspaceForThread(id)!;
+    requireProjectNotDeleting(project.id);
     if (workspaceOperations.has(project.id)) throw new HttpError(409, "This repository has a workspace operation in progress.");
     const pendingSync = syncing.get(project.id);
     const remove = async (): Promise<WorkspaceChange> => {
@@ -472,6 +503,7 @@ export function createApi(options: {
     project: Project, thread: Thread, operation: () => Promise<T>,
   ): Promise<T> {
     requireThreadNotDeleting(thread.id);
+    requireProjectNotDeleting(project.id);
     if (workspaceOperations.has(project.id) || syncing.has(project.id)
       || [...active.values()].some((run) => run.projectId === project.id)) {
       throw new HttpError(409, "Finish the current operation in this repository first.", "repository_busy");
@@ -544,6 +576,7 @@ export function createApi(options: {
 
   function synchronize(thread: Thread, project: Project): Promise<SyncResult> {
     requireThreadNotDeleting(thread.id);
+    requireProjectNotDeleting(project.id);
     const existing = syncing.get(project.id);
     if (existing?.threadId === thread.id) return existing.result;
     if (workspaceOperations.has(project.id) || existing || [...active.values()].some((run) => run.projectId === project.id)) {
@@ -616,6 +649,7 @@ export function createApi(options: {
     if (closing) throw new HttpError(503, "Baton is closing.");
     if (res.destroyed) return;
     requireThreadNotDeleting(thread.id);
+    requireProjectNotDeleting(project.id);
     if (projectsThread(thread.id).project.id !== project.id) {
       throw new HttpError(409, "This thread changed projects. Reopen it before sending a message.");
     }
@@ -933,7 +967,7 @@ export function createApi(options: {
           const recovery = store.recovery(project.id)!;
           await restoreCheckpoint(project.path, await snapshot(project.path), recovery);
         }
-        store.finish(turn, entry?.record, origin, rerun ? project.id : undefined);
+        const notification = store.finish(turn, entry?.record, origin, rerun ? project.id : undefined);
         if (entry && warm.get(key) === entry) {
           entry.record.throughTurnId = turn.id;
           const session = entry.session;
@@ -943,7 +977,8 @@ export function createApi(options: {
           }, 15 * 60_000).unref();
         }
         fileSearch.invalidate(project.path);
-        run.send({ type: "finished", turn, view: { ...view(thread.id), backupRef } });
+        run.send({ type: "finished", turn, view: { ...view(thread.id), backupRef },
+          notification: notification && { ...notification, title: store.thread(thread.id)?.title ?? thread.title } });
       } catch (error) {
         warm.delete(key);
         await entry?.session.close();
@@ -1052,6 +1087,7 @@ export function createApi(options: {
         return;
       }
       if (path.length === 1) return json(res, store.workspace());
+      if (path.length === 2 && path[1] === "thread-notifications") return json(res, store.threadNotifications());
       if (path[1] === "providers") {
         if (path.length === 2) return json(res, Object.fromEntries(providerId.options.map((provider) => [
           provider, { settings: settings(provider), login: login(provider) },
@@ -1136,12 +1172,25 @@ export function createApi(options: {
         }
       }
       if (path[1] === "projects") {
-        const { folder } = z.object({ folder: z.string().min(1).max(4_000) }).parse(data);
-        const project = await locateProject(folder).catch((error: unknown) => { throw new HttpError(400, errorMessage(error)); });
-        return json(res, store.openProject(project));
+        if (path.length === 4 && path[3] === "delete") {
+          return json(res, await deleteProject(z.uuid().parse(path[2])));
+        }
+        if (path.length === 2) {
+          const { folder } = z.object({ folder: z.string().min(1).max(4_000) }).parse(data);
+          const project = await locateProject(folder).catch((error: unknown) => { throw new HttpError(400, errorMessage(error)); });
+          if ([...deletingProjects.values()].some(({ path }) => path === project.path)) {
+            throw new HttpError(409, "This project is being deleted.", "repository_busy");
+          }
+          return json(res, store.openProject(project));
+        }
       }
       if (path[1] === "scratch") return json(res, store.openProject(await scratchProject()));
       if (path[1] === "threads") {
+        if (path.length === 4 && path[3] === "read") {
+          const id = z.uuid().parse(path[2]);
+          const { through } = z.object({ through: z.int().nonnegative() }).parse(data);
+          return json(res, store.markThreadRead(id, through));
+        }
         if (path.length === 4 && path[3] === "project") {
           const { thread, project } = projectsThread(z.uuid().parse(path[2]));
           requireThreadNotDeleting(thread.id);
@@ -1150,6 +1199,8 @@ export function createApi(options: {
           if (projectId && !store.project(projectId)) throw new HttpError(404, "Project not found.");
           const move = (target: string | Omit<Project, "id">) => {
             requireThreadNotDeleting(thread.id);
+            requireProjectNotDeleting(project.id);
+            if (projectId) requireProjectNotDeleting(projectId);
             if (store.workspaceForThread(thread.id)?.id !== project.id
               || [...active.values()].some((run) => run.threadId === thread.id)) {
               throw new HttpError(409, "This thread changed while switching projects.");
@@ -1171,6 +1222,7 @@ export function createApi(options: {
         if (path[2] && path[3] === "native-sessions") {
           const { thread, project } = projectsThread(path[2]);
           requireThreadNotDeleting(thread.id);
+          requireProjectNotDeleting(project.id);
           if (workspaceOperations.has(project.id) || [...active.values()].some((run) => run.projectId === project.id)) {
             throw new HttpError(409, "Finish the current turn before opening a native session.");
           }
@@ -1183,6 +1235,7 @@ export function createApi(options: {
           }
           await Promise.all(closeThreadSessions(thread.id));
           requireThreadNotDeleting(thread.id);
+          requireProjectNotDeleting(project.id);
           if (!store.thread(thread.id)) throw new HttpError(404, "Thread not found.");
           return json(res, links);
         }
@@ -1190,6 +1243,7 @@ export function createApi(options: {
           const { projectId } = threadProject.partial().parse(data);
           if (!projectId) return json(res, await withStandaloneWorkspace((workspace) => store.createThread(workspace)));
           if (!store.project(projectId)) throw new HttpError(404, "Project not found.");
+          requireProjectNotDeleting(projectId);
           return json(res, store.createThread(projectId));
         }
       }
@@ -1253,6 +1307,7 @@ export function createApi(options: {
         await Promise.all([...logins.values()].map((job) => job.settled.promise));
         await Promise.allSettled([...syncing.values()].map(({ result }) => result));
         await Promise.allSettled(deleting.values());
+        await Promise.allSettled([...deletingProjects.values()].map(({ result }) => result));
         await Promise.allSettled(workspaceOperations.values());
         for (const run of active.values()) stop(run);
         await Promise.all([...active.values()].map((run) => run.done.promise));

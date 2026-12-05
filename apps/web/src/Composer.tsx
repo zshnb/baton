@@ -93,6 +93,8 @@ export function Composer({ projectId, draft, setDraft, files, addFiles, removeFi
   const suggestions = useFileSuggestions(projectId, mention?.query);
   const paths = suggestions?.paths ?? [];
   const selectionRequest = selectedModel(catalog, selection);
+  const modelLabel = selectionRequest?.label ?? "Default model";
+  const modelDescription = `${providerName[selection.provider]} · ${modelLabel}`;
   const status = catalog?.[selection.provider];
   const routed = routedProvider && routedProvider !== selection.provider ? routedProvider : undefined;
   const reasoningLabel = routed ? `${providerName[routed]} reasoning level` : "Reasoning level";
@@ -248,11 +250,11 @@ export function Composer({ projectId, draft, setDraft, files, addFiles, removeFi
           </IconButton>
           <div className="model-picker">
             <Popover open={open} onOpenChange={setOpen} label="Model picker" trigger={
-              <button className="model-trigger" type="button" aria-label="Choose a model" disabled={locked}>
-              <ProviderMark provider={selection.provider} small />
-              <strong>{providerName[selection.provider]}</strong>
-              <span className="model-name">· {selectionRequest?.label ?? "Default model"}</span>
-              <ChevronDown size={13} />
+              <button className="model-trigger" type="button" aria-label={`Choose a model (${modelDescription})`}
+                title={modelDescription} disabled={locked}>
+                <ProviderMark provider={selection.provider} small />
+                <span className="model-name">{modelLabel}</span>
+                <ChevronDown size={13} aria-hidden="true" />
               </button>
             }>
               <Toolbar.Root className="provider-switch" aria-label="Provider">
@@ -275,7 +277,7 @@ export function Composer({ projectId, draft, setDraft, files, addFiles, removeFi
               </div>
             </Popover>
             <div className="composer-effort">
-              {routed && <span>{providerName[routed]} ·</span>}
+              {routed && <span className="routed-provider" title={providerName[routed]}><ProviderMark provider={routed} small /></span>}
               {effectiveModel && efforts.length > 0
                 ? <Select className="effort-select" label={reasoningLabel} side="top" disabled={locked}
                   value={efforts.includes(selectedEffort) ? selectedEffort : ""} options={effortOptions}

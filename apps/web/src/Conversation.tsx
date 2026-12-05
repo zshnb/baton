@@ -17,9 +17,11 @@ export function BatonMark() {
   return <span className="brand-mark" aria-hidden="true"><i></i><i></i></span>;
 }
 
-export function ProviderMark({ provider, small = false }: { provider: Provider; small?: boolean }) {
-  return <span aria-hidden="true" className={`provider-mark ${provider}${small ? " small" : ""}`}>
-    {provider === "claude" && <Terminal size={small ? 13 : 16} />}
+export function ProviderMark({ provider, small = false, labelled = false }: { provider: Provider; small?: boolean; labelled?: boolean }) {
+  const name = labelled ? providerName[provider] : undefined;
+  return <span role={labelled ? "img" : undefined} aria-label={name} aria-hidden={labelled ? undefined : true}
+    title={name} className={`provider-mark ${provider}${small ? " small" : ""}`}>
+    {provider === "claude" && <Terminal size={small ? 13 : 16} aria-hidden="true" />}
   </span>;
 }
 
@@ -213,14 +215,14 @@ export function Conversation({ threadId, turns, pending, selectedDiff, interacti
                   {turn.variants.map((variant) => <Button key={variant.id} variant={variant.id === turn.id ? "secondary" : "ghost"}
                     aria-pressed={variant.id === turn.id} disabled={branchLocked}
                     onClick={() => previewVariant(variant.id, variant.applied)}>
-                    {providerName[variant.provider]} · {variant.modelLabel}
+                    <ProviderMark provider={variant.provider} small labelled />{variant.modelLabel}
                     <Stat {...variant} />{variant.applied ? " ✓" : ""}{variant.status === "completed" ? "" : ` · ${variant.status}`}
                   </Button>)}
                   {turn.variants.filter(({ canCompare }) => canCompare).length > 1 &&
                     <Button variant="ghost" onClick={() => compareVariants(turn)}>Compare</Button>}
                 </div>}
                 <div className="assistant-header">
-                  <div className="identity"><ProviderMark provider={turn.provider} /><strong>{providerName[turn.provider]}</strong>
+                  <div className="identity"><ProviderMark provider={turn.provider} labelled />
                     <span className="identity-model">{turn.modelLabel}</span>
                     {turn.external && <span className="synced">Synced from native client</span>}</div>
                   {!!turn.changes.length && <button className="inline-diff" onClick={() => showDiff(turn.id)}

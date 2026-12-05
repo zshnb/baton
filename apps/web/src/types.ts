@@ -79,7 +79,9 @@ export type Turn = {
 };
 
 export type Workspace = { projects: Project[]; threads: Thread[] };
+export type ThreadReadState = { completed: number; read: number };
 export type Opened = { project: Project; thread: Thread };
+export type ProjectDeletion = { threadIds: string[]; backupRef?: string };
 export type ProviderSettings = {
   enabled: boolean;
   executable: string;
@@ -105,7 +107,7 @@ export type StreamMessage =
   | { type: "activity"; label: string }
   | { type: "interaction"; interaction: Interaction }
   | { type: "resolved"; requestId: string }
-  | { type: "finished"; turn: Turn; view?: ThreadView };
+  | { type: "finished"; turn: Turn; view?: ThreadView; notification?: ThreadReadState & { title: string } };
 export type NativeSyncResult = { changed: number; turns: Turn[] };
 
 export function updateCommand(activities: Activity[], activity: Activity): Activity[] {

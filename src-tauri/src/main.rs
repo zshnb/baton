@@ -163,6 +163,7 @@ fn setup(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
         .permission("core:window:allow-set-theme");
     #[cfg(target_os = "macos")]
     let capability = capability
+        .permission("core:window:allow-set-badge-count")
         .permission("core:window:allow-start-dragging")
         .permission("core:window:allow-internal-toggle-maximize");
     app.add_capability(capability)?;
@@ -220,9 +221,10 @@ fn main() {
             }
             match event {
                 WindowEvent::CloseRequested { .. } => window.app_handle().exit(0),
-                WindowEvent::Focused(true) => {
+                WindowEvent::Focused(focused) => {
                     if let Some(view) = window.get_webview_window("main") {
-                        let _ = view.eval("window.dispatchEvent(new Event('baton:focus'))");
+                        let event = if *focused { "baton:focus" } else { "baton:blur" };
+                        let _ = view.eval(format!("window.dispatchEvent(new Event('{event}'))"));
                     }
                 }
                 _ => {}

@@ -121,6 +121,9 @@ test("streams edits and resumes provider sessions after restarting Baton without
     assert.equal(opened.status, 200);
     const { project, thread } = await opened.json() as Opened;
     assert.equal(project.path, await realpath(repo));
+    const notifications = async () => (await fetch(url + "/api/thread-notifications")).json();
+    const markRead = (through: number) => request(`/api/threads/${thread.id}/read`, { through });
+    assert.deepEqual(await notifications(), {});
     const files = url + "/api/projects/" + project.id + "/files?q=exm";
     assert.equal((await fetch(files)).status, 403);
     assert.deepEqual(await (await fetch(files, { headers: { "X-Baton": "1" } })).json(), ["example.txt"]);
@@ -145,6 +148,7 @@ test("streams edits and resumes provider sessions after restarting Baton without
     const cancelled = await (await request("/api/providers/codex/cancel-login", {})).json() as LoginState;
     assert.deepEqual(cancelled, { status: "cancelled" });
 
+    let completions = 0;
     async function run(provider: Provider): Promise<Turn> {
       const result = await request("/api/turns", { threadId: thread.id, provider, modelLabel: "Test", prompt: `${provider} test` });
       assert.equal(result.status, 200);
@@ -168,10 +172,15 @@ test("streams edits and resumes provider sessions after restarting Baton without
             if (event.type === "turn") id = event.turn.id;
             if (event.type === "interaction") {
               assert.equal((await request(`/api/threads/${thread.id}/delete`, {})).status, 409);
+              assert.equal((await request(`/api/projects/${project.id}/delete`, {})).status, 409);
               const approval = await request(`/api/turns/${id}/respond`, { requestId: event.interaction.requestId, decision: "allow" });
               assert.equal(approval.status, 200);
             }
-            if (event.type === "finished") finished = event.turn;
+            if (event.type === "finished") {
+              finished = event.turn;
+              assert.equal(event.notification?.completed, ++completions);
+              assert.equal(event.notification?.title, "antigravity test");
+            }
           }
         }
       } finally {
@@ -189,12 +198,17 @@ test("streams edits and resumes provider sessions after restarting Baton without
 
     const first = await run("antigravity");
     const second = await run("codex");
+    assert.deepEqual(await (await markRead(1)).json(), { completed: 2, read: 1 });
     await service.close();
     service = createApi(options);
+    assert.deepEqual(await notifications(), { [thread.id]: { completed: 2, read: 1 } });
     assert.deepEqual(await (await fetch(url + "/api/queue-mode")).json(), { queueMode: "steer" });
     assert.deepEqual(await (await fetch(url + "/api/conversation-width")).json(), { conversationWidth: "wide" });
     const third = await run("antigravity");
     const fourth = await run("codex");
+    assert.deepEqual(await (await markRead(0)).json(), { completed: 4, read: 1 });
+    assert.deepEqual(await (await markRead(2)).json(), { completed: 4, read: 2 });
+    assert.deepEqual(await (await markRead(2)).json(), { completed: 4, read: 2 });
     assert.equal(first.status, "completed");
     assert.equal(second.status, "completed");
     assert.equal(second.parentId, first.id);
@@ -248,6 +262,7 @@ test("streams edits and resumes provider sessions after restarting Baton without
     assert.equal((await request(deletion, {})).status, 200);
     assert.deepEqual(deletedSessions.sort(), ["antigravity-1", "codex-2"]);
     assert.equal((await fetch(`${url}/api/threads/${thread.id}`)).status, 404);
+    assert.deepEqual(await notifications(), {});
     const workspace = await (await fetch(`${url}/api`)).json() as Workspace;
     assert.deepEqual(workspace, { projects: [project], threads: [keep] });
     assert.equal(await git("diff"), tree);
@@ -383,6 +398,29 @@ test("streams edits and resumes provider sessions after restarting Baton without
     assert.equal(await readFile(join(detached.workspacePath, "example.txt"), "utf8"), "codex\ncodex\n");
     assert.equal((await request(`/api/threads/${standalone.id}/delete`, {})).status, 200);
     assert.equal((await fetch(`${url}/api/threads/${standalone.id}`)).status, 404);
+
+    const extra = await (await request("/api/threads", { projectId: project.id })).json() as Thread;
+    const deleteProject = `/api/projects/${project.id}/delete`;
+    const worktree = await readFile(join(repo, "example.txt"), "utf8");
+    const refs = await git("for-each-ref");
+    const nativeDeletions = deletedSessions.slice();
+    assert.equal((await request(deleteProject, {}, { Origin: "http://example.test" })).status, 403);
+    const deleted = await request(deleteProject, {});
+    assert.equal(deleted.status, 200);
+    assert.deepEqual(new Set((await deleted.json()).threadIds), new Set([newThread.id, extra.id]));
+    assert.equal((await request(deleteProject, {})).status, 200);
+    assert.equal((await request("/api/threads", { projectId: project.id })).status, 404);
+    assert.equal((await fetch(`${url}/api/threads/${newThread.id}`)).status, 404);
+    const remaining = await (await fetch(`${url}/api`)).json() as Workspace;
+    assert.deepEqual(remaining.projects, [alternate.project]);
+    assert.deepEqual(new Set(remaining.threads.map(({ id }) => id)), new Set([keep.id, alternate.thread.id]));
+    assert.deepEqual(deletedSessions, nativeDeletions);
+    assert.equal(await git("for-each-ref"), refs);
+    assert.equal(await git("ls-files", "--stage"), staged);
+    assert.equal(await readFile(join(repo, "example.txt"), "utf8"), worktree);
+    const addedAgain = await (await request("/api/projects", { folder: repo })).json() as Opened;
+    assert.notEqual(addedAgain.project.id, project.id);
+    assert.notEqual(addedAgain.thread.id, newThread.id);
   } finally {
     await service.close();
     const closed = once(server, "close");
