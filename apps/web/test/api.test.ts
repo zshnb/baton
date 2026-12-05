@@ -37,9 +37,13 @@ test("streams edits and resumes provider sessions after restarting Baton without
   let handoffError: Error | undefined;
   const loginStarted = Promise.withResolvers<void>();
   const openedUrls: string[] = [];
+  let quotaReads = 0;
   const driver = (kind: Provider): HarnessDriver => ({
     kind,
     async probe() { return { available: true, signedIn: true, models: [] }; },
+    ...(kind === "codex" ? { async readQuota() {
+      return { weekly: { remainingPercent: 80 - ++quotaReads } };
+    } } : {}),
     async deleteNativeSession(_cwd, id) {
       if (kind === "codex" && deleteCodexError) throw new Error("Native store is busy");
       if (deletedSessions.includes(id)) throw new NativeSessionUnavailableError("Already deleted");
@@ -64,6 +68,9 @@ test("streams edits and resumes provider sessions after restarting Baton without
         nativeSessionId: id,
         async setModel() {},
         async *startTurn(input) {
+          if (kind === "claude") yield { kind: "quota", quota: {
+            weekly: { remainingPercent: 62 }, fiveHour: { remainingPercent: 30, resetsAt: 1 },
+          } };
           if (input.inlineContext) inline.push(input.inlineContext);
           yield { kind: "command", label: "Check workspace", data: { output: "Workspace ready" } };
           if (kind === "antigravity" && permissionMode !== "full-access") {
@@ -152,6 +159,10 @@ test("streams edits and resumes provider sessions after restarting Baton without
     assert.equal((await request("/api/providers/codex/settings", disabled)).status, 409);
     const cancelled = await (await request("/api/providers/codex/cancel-login", {})).json() as LoginState;
     assert.deepEqual(cancelled, { status: "cancelled" });
+    const quota = async (provider: Provider) => (await fetch(`${url}/api/providers/${provider}/quota`)).json();
+    assert.deepEqual(await quota("codex"), { weekly: { remainingPercent: 79 } });
+    assert.deepEqual(await quota("codex"), { weekly: { remainingPercent: 79 } });
+    assert.deepEqual(await quota("deepseek"), {});
 
     let completions = 0;
     async function run(provider: Provider): Promise<Turn> {
@@ -203,6 +214,7 @@ test("streams edits and resumes provider sessions after restarting Baton without
 
     const first = await run("antigravity");
     const second = await run("codex");
+    assert.deepEqual(await quota("codex"), { weekly: { remainingPercent: 78 } });
     assert.deepEqual(await (await markRead(1)).json(), { completed: 2, read: 1 });
     await service.close();
     service = createApi(options);
@@ -369,6 +381,7 @@ test("streams edits and resumes provider sessions after restarting Baton without
     const sendClaude = () => request("/api/turns", { ...handoffPrompt, threadId: claudeThread.id, provider: "claude" });
     await seedSharedSession(claudeThread, "claude");
     assert.match(await (await sendClaude()).text(), /"status":"completed"/);
+    assert.deepEqual(await quota("claude"), { weekly: { remainingPercent: 62 } });
     assert.equal(sessions.at(-1)?.requested, undefined);
     assert.match(inline.at(-1)!, /Earlier message in Baton/);
     const claudeId = sessions.at(-1)!.id;

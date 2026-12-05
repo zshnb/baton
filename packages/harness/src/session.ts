@@ -1,6 +1,8 @@
 import { JsonlRpc, RpcError } from "./rpc.ts";
 
 export type Model = { id: string; label: string; isDefault?: boolean; reasoning?: string[]; defaultReasoning?: string };
+export type QuotaWindow = { remainingPercent: number; resetsAt?: number };
+export type Quota = { fiveHour?: QuotaWindow; weekly?: QuotaWindow; groups?: Record<string, Omit<Quota, "groups">> };
 export type Probe = {
   available: boolean;
   signedIn: boolean;
@@ -42,6 +44,7 @@ type Done = {
 };
 export type TurnEvent =
   | { kind: "assistant_text" | "reasoning"; text: string }
+  | { kind: "quota"; quota: Quota }
   | { kind: "command" | "file_change" | "tool" | "plan"; label: string; data: unknown; commandId?: string; commandFinished?: boolean }
   | { kind: "command_output"; commandId: string; text: string; fallback?: boolean }
   | ((Approval | Ask) & { requestId: string })
@@ -50,6 +53,7 @@ export type TurnEvent =
 export interface HarnessDriver {
   readonly kind: "codex" | "antigravity" | "claude" | "deepseek";
   probe(cwd: string): Promise<Probe>;
+  readQuota?(cwd: string): Promise<Quota>;
   signIn?(cwd: string, options: LoginOptions): Promise<void>;
   deleteNativeSession?(cwd: string, nativeSessionId: string): Promise<void>;
   openSession(cwd: string, resumeNativeId?: string, permissionMode?: PermissionMode, options?: SessionOpenOptions): Promise<HarnessSession>;

@@ -5,7 +5,7 @@ import { z } from "zod";
 import { JsonlRpc, type Command, type Params } from "./rpc.ts";
 import {
   formatTurnPrompt, Session, type ApprovalDecision, type HarnessDriver, type HarnessSession,
-  type LoginOptions, type PermissionMode, type Probe, type TurnInput,
+  type LoginOptions, type PermissionMode, type Probe, type Quota, type TurnInput,
 } from "./session.ts";
 
 const exec = promisify(execFile);
@@ -20,6 +20,26 @@ const authStatus = z.object({
   loggedIn: z.boolean(), authMethod: z.string().nullish(), subscriptionType: z.string().nullish(),
 });
 const permissionRequest = z.object({ tool_name: z.string(), input: object });
+const utilizationWindow = z.object({ utilization: z.number().nonnegative(), resetsAt: z.number().positive().nullish() });
+const rateLimitInfo = z.object({
+  rateLimitType: z.string().optional(),
+  unifiedWindows: z.object({ five_hour: z.unknown(), seven_day: z.unknown() }).optional(),
+});
+
+function claudeQuota(value: unknown): Quota {
+  const event = rateLimitInfo.safeParse(value);
+  const quota: Quota = {};
+  if (!event.success) return quota;
+  for (const [wire, key] of [["five_hour", "fiveHour"], ["seven_day", "weekly"]] as const) {
+    const full = utilizationWindow.safeParse(event.data.unifiedWindows?.[wire]);
+    const window = full.success ? full : utilizationWindow.safeParse(event.data.rateLimitType === wire ? value : undefined);
+    if (window.success) {
+      const { utilization, resetsAt } = window.data;
+      quota[key] = { remainingPercent: Math.max(0, Math.round(100 * (1 - utilization))), resetsAt: resetsAt ?? undefined };
+    }
+  }
+  return quota;
+}
 const questionInput = z.object({
   questions: z.array(z.object({
     question: z.string(), multiSelect: z.boolean().optional(),
@@ -228,7 +248,10 @@ class ClaudeTurn extends Session {
 
   #onMessage(method: string, params: Params): void {
     if (!this.active || params.parent_tool_use_id) return;
-    if (method === "stream_event") {
+    if (method === "rate_limit_event") {
+      const quota = claudeQuota(params.rate_limit_info);
+      if (quota.fiveHour || quota.weekly) this.emit({ kind: "quota", quota });
+    } else if (method === "stream_event") {
       const event = envelope.parse(params.event);
       if (event.type === "message_start") this.#streamed = "";
       if (event.type !== "content_block_delta") return;

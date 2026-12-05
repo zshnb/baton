@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import type { PermissionMode } from "@baton/harness";
+import type { PermissionMode, Quota } from "@baton/harness";
 import { isTauri } from "@tauri-apps/api/core";
 import { open as pickFolder } from "@tauri-apps/plugin-dialog";
 import { getCurrentWindow } from "@tauri-apps/api/window";
@@ -224,6 +224,8 @@ export function App() {
   const [conversationWidth, setConversationWidth] = useState<ConversationWidth>();
   const [catalog, setCatalog] = useState<{ id: Thread["projectId"]; value: Catalog }>();
   const [modelRevision, setModelRevision] = useState(0);
+  const [quotas, setQuotas] = useState<Partial<Record<Provider, Quota>>>({});
+  const quotaRequests = useRef<Partial<Record<Provider, symbol>>>({});
   const [collapsed, setCollapsed] = useState(() => window.innerWidth < 720);
   const [drawer, setDrawer] = useState<string | null>(null);
   const [threadStats, setThreadStats] = useState<{ key: string; totals: ReturnType<typeof totals> }>();
@@ -272,6 +274,7 @@ export function App() {
   const composerLocked = deletingCurrent || moving === current.id || !records[current.id] || !!branchPreview || branchPending;
   const draft = drafts[current.id] ?? "";
   const routedDraft = routePrompt(draft.trim());
+  const quotaProvider = routedDraft.provider ?? model.provider;
   const draftFiles = fileDrafts[current.id] ?? [];
   const setDraft = (value: string) => setDrafts((state) => ({ ...state, [current.id]: value }));
   const setSendError = (value: string) => setSendErrors((state) => ({ ...state, [current.id]: value }));
@@ -359,8 +362,35 @@ export function App() {
 
   const refreshModels = useCallback(() => {
     setCatalog(undefined);
+    quotaRequests.current = {};
+    setQuotas({});
     setModelRevision((value) => value + 1);
   }, []);
+
+  const refreshQuota = useCallback(async (provider: Provider) => {
+    const request = Symbol(provider);
+    quotaRequests.current[provider] = request;
+    const quota = await api<Quota>(`/providers/${provider}/quota`).catch(() => ({}));
+    if (quotaRequests.current[provider] === request) setQuotas((previous) => ({ ...previous, [provider]: quota }));
+  }, []);
+
+  useEffect(() => {
+    if (noThread) return;
+    function refresh() {
+      if (document.visibilityState === "visible") void refreshQuota(quotaProvider);
+    }
+    refresh();
+    const timer = window.setInterval(refresh, 60_000);
+    window.addEventListener("focus", refresh);
+    window.addEventListener("baton:focus", refresh);
+    document.addEventListener("visibilitychange", refresh);
+    return () => {
+      window.clearInterval(timer);
+      window.removeEventListener("focus", refresh);
+      window.removeEventListener("baton:focus", refresh);
+      document.removeEventListener("visibilitychange", refresh);
+    };
+  }, [noThread, quotaProvider, modelRevision, refreshQuota]);
 
   const refreshPermission = useCallback(async () => {
     const request = ++permissionRequest.current;
@@ -848,6 +878,7 @@ export function App() {
               setSendErrors((state) => ({ ...state, [threadId]: event.turn.error ?? "Rerun did not complete." }));
             }
             completed = event.turn.status === "completed";
+            void refreshQuota(provider);
             if (event.notification) {
               const { title, ...state } = event.notification;
               mergeNotifications({ [threadId]: state });
@@ -949,6 +980,7 @@ export function App() {
         <Button disabled={branchLocked} onClick={() => setConfirmBranch({ id: branchPreview.target.id, action: "delete-variant" })}>Delete variant</Button>
       </div>}
       {!noThread && <Composer key={`composer:${current.id}`} projectId={projectId} draft={draft} setDraft={setDraft} selection={model} setSelection={setModel} catalog={models}
+        quota={quotas[quotaProvider]}
         files={draftFiles} addFiles={addFiles}
         removeFile={(index) => updateFileDrafts((state) => ({
           ...state, [current.id]: (state[current.id] ?? []).filter((_, position) => position !== index),

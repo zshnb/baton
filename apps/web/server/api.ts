@@ -5,7 +5,7 @@ import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 import { gt, parse as parseVersion } from "semver";
 import { z } from "zod";
-import { NativeSessionActiveWriterError, NativeSessionReferencedError, NativeSessionUnavailableError, type HarnessDriver, type HarnessSession, type HistoryItem, type PermissionMode } from "@baton/harness";
+import { NativeSessionActiveWriterError, NativeSessionReferencedError, NativeSessionUnavailableError, type HarnessDriver, type HarnessSession, type HistoryItem, type PermissionMode, type Quota } from "@baton/harness";
 import { maxAttachmentBytes, maxAttachments } from "../src/attachments.ts";
 import { imageTypes, maxImageBytes, maxImages, type ImageType } from "../src/images.ts";
 import { isProjectFileLink } from "../src/links.ts";
@@ -247,6 +247,8 @@ export function createApi(options: {
   const deletingProjects = new Map<string, { path: string; result: Promise<ProjectDeletion> }>();
   const logins = new Map<Provider, LoginJob>();
   const catalogCache = new Map<string, { expires: number; value: Promise<Catalog> }>();
+  const quotaReads = new Map<Provider, { expires: number; value: Promise<Quota> }>();
+  const observedQuotas = new Map<Provider, Quota>();
   let closing: Promise<void> | undefined;
 
   function projectsThread(id: string): { thread: Thread; project: Project } {
@@ -291,6 +293,30 @@ export function createApi(options: {
     return value;
   }
 
+  async function providerQuota(provider: Provider): Promise<Quota> {
+    if (!settings(provider).enabled || login(provider).status === "waiting") return {};
+    let reading = observedQuotas.get(provider);
+    const cached = quotaReads.get(provider);
+    if (cached && cached.expires > Date.now()) {
+      reading = await cached.value;
+    } else {
+      const harness = driver(provider);
+      if (harness.readQuota) {
+        const value = harness.readQuota(tmpdir()).catch(() => ({}));
+        quotaReads.set(provider, { expires: Date.now() + 30_000, value });
+        reading = await value;
+      }
+    }
+    const now = Date.now() / 1_000;
+    const activeWindows = ({ fiveHour, weekly }: Omit<Quota, "groups">) => ({
+      fiveHour: fiveHour?.resetsAt && fiveHour.resetsAt <= now ? undefined : fiveHour,
+      weekly: weekly?.resetsAt && weekly.resetsAt <= now ? undefined : weekly,
+    });
+    const groups = reading?.groups && Object.fromEntries(Object.entries(reading.groups)
+      .map(([group, windows]) => [group, activeWindows(windows)]));
+    return { ...activeWindows(reading ?? {}), groups };
+  }
+
   function requireIdleProvider(provider: Provider): void {
     if (workspaceOperations.size || deletingProjects.size || login(provider).status === "waiting"
       || [...active.values()].some((run) => run.provider === provider)) {
@@ -300,6 +326,8 @@ export function createApi(options: {
 
   async function resetProvider(provider: Provider): Promise<void> {
     catalogCache.clear();
+    quotaReads.delete(provider);
+    observedQuotas.delete(provider);
     const sessions: Promise<void>[] = [];
     for (const [key, entry] of warm) {
       if (!key.endsWith(`:${provider}`)) continue;
@@ -792,6 +820,8 @@ export function createApi(options: {
             turn.reasoning = (turn.reasoning ?? "") + text;
             run.send({ type: "reasoning", text });
           }
+        } else if (event.kind === "quota") {
+          observedQuotas.set(input.provider, { ...observedQuotas.get(input.provider), ...event.quota });
         } else if (event.kind === "command_output") {
           commandOutput.append(turn.id, event.commandId, event.text, event.fallback);
           if (event.text && !turn.activities.some(({ commandId }) => commandId === event.commandId)) {
@@ -861,6 +891,7 @@ export function createApi(options: {
           await restoreCheckpoint(project.path, await snapshot(project.path), recovery);
         }
         const notification = store.finish(turn, entry?.record, origin, rerun ? project.id : undefined);
+        quotaReads.delete(input.provider);
         if (entry && warm.get(key) === entry) {
           entry.record.throughTurnId = turn.id;
           const session = entry.session;
@@ -987,6 +1018,7 @@ export function createApi(options: {
         ])));
         const provider = providerId.parse(path[2]);
         if (path[3] === "status") return json(res, await probe(provider, tmpdir()));
+        if (path.length === 4 && path[3] === "quota") return json(res, await providerQuota(provider));
         if (path[3] === "login") return json(res, login(provider));
       }
       if (path[1] === "threads" && path[2]) {

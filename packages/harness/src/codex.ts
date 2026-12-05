@@ -3,7 +3,7 @@ import { tmpdir } from "node:os";
 import { isAbsolute } from "node:path";
 import { z } from "zod";
 import { JsonlRpc, RpcError, type Command, type Params } from "./rpc.ts";
-import { formatTurnPrompt, NativeSessionActiveWriterError, NativeSessionReferencedError, NativeSessionUnavailableError, Session, type HarnessDriver, type HarnessSession, type HistoryItem, type LoginOptions, type Model, type PermissionMode, type Probe, type SessionOpenOptions, type TurnInput } from "./session.ts";
+import { formatTurnPrompt, NativeSessionActiveWriterError, NativeSessionReferencedError, NativeSessionUnavailableError, Session, type HarnessDriver, type HarnessSession, type HistoryItem, type LoginOptions, type Model, type PermissionMode, type Probe, type Quota, type SessionOpenOptions, type TurnInput } from "./session.ts";
 
 const thread = z.object({ thread: z.object({ id: z.string().min(1) }) });
 const status = z.object({
@@ -28,6 +28,16 @@ const userQuestions = z.array(z.object({
   options: z.array(z.object({ label: z.string() })).nullish(),
 }));
 const agentMessageSeparator = "\n\n";
+const quotaBucket = z.object({ primary: z.unknown(), secondary: z.unknown() });
+const rateLimits = z.object({
+  rateLimits: quotaBucket.optional(),
+  rateLimitsByLimitId: z.object({ codex: quotaBucket.optional() }).nullish(),
+});
+const rateLimitWindow = z.object({
+  usedPercent: z.number().nonnegative(),
+  windowDurationMins: z.number(),
+  resetsAt: z.number().positive().nullish(),
+});
 function missingThread(error: unknown): boolean {
   return error instanceof RpcError && error.code === -32600 &&
     /no rollout found for thread id|thread not (?:found|loaded)/i.test(error.message);
@@ -107,6 +117,26 @@ export class CodexDriver implements HarnessDriver {
       throw error;
     } finally {
       await rpc?.close();
+    }
+  }
+
+  async readQuota(cwd: string): Promise<Quota> {
+    const rpc = await this.#connect(cwd, AbortSignal.timeout(8_000));
+    try {
+      const response = rateLimits.parse(await rpc.request("account/rateLimits/read", {}));
+      const bucket = response.rateLimitsByLimitId?.codex ?? response.rateLimits;
+      const quota: Quota = {};
+      for (const value of [bucket?.primary, bucket?.secondary]) {
+        const window = rateLimitWindow.safeParse(value);
+        if (!window.success) continue;
+        const { usedPercent, windowDurationMins, resetsAt } = window.data;
+        const reading = { remainingPercent: Math.max(0, Math.round(100 - usedPercent)), resetsAt: resetsAt ?? undefined };
+        if (windowDurationMins === 300) quota.fiveHour = reading;
+        if (windowDurationMins === 10_080) quota.weekly = reading;
+      }
+      return quota;
+    } finally {
+      await rpc.close();
     }
   }
 

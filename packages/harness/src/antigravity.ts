@@ -1,10 +1,20 @@
 import { lstatSync, rmSync } from "node:fs";
-import { homedir } from "node:os";
-import { join, resolve } from "node:path";
+import { spawn } from "node:child_process";
+import { mkdtemp, readFile, rm } from "node:fs/promises";
+import { homedir, tmpdir } from "node:os";
+import { basename, dirname, join, resolve } from "node:path";
+import { setTimeout as delay } from "node:timers/promises";
 import { DatabaseSync } from "node:sqlite";
 import { z } from "zod";
 import { JsonlRpc, RpcError, type Command, type Params } from "./rpc.ts";
-import { formatTurnPrompt, NativeSessionUnavailableError, Session, type HarnessDriver, type HarnessSession, type LoginOptions, type PermissionMode, type Probe, type TurnInput } from "./session.ts";
+import { formatTurnPrompt, NativeSessionUnavailableError, Session, type HarnessDriver, type HarnessSession, type LoginOptions, type PermissionMode, type Probe, type Quota, type TurnInput } from "./session.ts";
+
+const quotaBucket = z.object({
+  remaining_fraction: z.number().min(0).max(1),
+  reset_time: z.string().optional(),
+  disabled: z.boolean().optional(),
+});
+const quote = (value: string) => "'" + value.replaceAll("'", "'\"'\"'") + "'";
 
 const sessionState = z.object({
   sessionId: z.string().min(1).optional(),
@@ -82,6 +92,53 @@ export class AntigravityDriver implements HarnessDriver {
     } catch (error) {
       await rpc.close();
       throw error;
+    }
+  }
+
+  async readQuota(): Promise<Quota> {
+    if (process.platform !== "darwin" || !this.#dataDirectory) return {};
+    const temporary = await mkdtemp(join(tmpdir(), "baton-agy-quota-"));
+    const output = join(temporary, "quota.json");
+    // The TUI feeds its status callback JSON without sending an agent prompt.
+    const callback = 'const fs = require("node:fs"); const { quota } = JSON.parse(fs.readFileSync(0, "utf8")); fs.writeFileSync(process.argv[1], JSON.stringify(quota ?? {}), { mode: 0o600 });';
+    const settings = JSON.stringify({ statusLine: {
+      type: "command", enabled: true, command: [process.execPath, "-e", callback, output].map(quote).join(" "),
+    } });
+    const terminal = 'set timeout 9; spawn -noecho $env(BATON_AGY_EXECUTABLE) --sandbox --settings $env(BATON_AGY_QUOTA_SETTINGS); expect eof';
+    const child = spawn("/usr/bin/expect", ["-c", terminal], {
+      cwd: temporary, stdio: "ignore",
+      env: { ...process.env, TERM: "xterm-256color", AGY_CLI_DISABLE_AUTO_UPDATE: "1",
+        ANTIGRAVITY_GEMINI_DIR: dirname(this.#dataDirectory),
+        ANTIGRAVITY_APP_DATA_DIR: basename(this.#dataDirectory), BATON_AGY_EXECUTABLE: this.#command[0],
+        BATON_AGY_QUOTA_SETTINGS: settings },
+    });
+    let stopped = false;
+    const closed = new Promise<void>((done) => child.once("close", () => { stopped = true; done(); }));
+    child.once("error", () => { stopped = true; });
+    try {
+      for (let attempt = 0; attempt < 40 && !stopped; attempt++) {
+        await delay(200);
+        const raw = await readFile(output, "utf8").catch(() => "");
+        if (!raw) continue;
+        let buckets: Record<string, unknown>;
+        try { buckets = JSON.parse(raw); } catch { continue; }
+        const groups: NonNullable<Quota["groups"]> = {};
+        for (const group of ["gemini", "3p"]) {
+          for (const [suffix, key] of [["5h", "fiveHour"], ["weekly", "weekly"]] as const) {
+            const result = quotaBucket.safeParse(buckets?.[`${group}-${suffix}`]);
+            if (!result.success || result.data.disabled) continue;
+            const resetsAt = Date.parse(result.data.reset_time ?? "") / 1_000;
+            (groups[group] ??= {})[key] = { remainingPercent: Math.round(result.data.remaining_fraction * 100),
+              resetsAt: Number.isFinite(resetsAt) ? resetsAt : undefined };
+          }
+        }
+        if (Object.keys(groups).length) return { groups };
+      }
+      return {};
+    } finally {
+      child.kill();
+      await closed;
+      await rm(temporary, { recursive: true, force: true });
     }
   }
 

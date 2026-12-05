@@ -1,5 +1,5 @@
 import { useEffect, useId, useRef, useState, type ReactNode } from "react";
-import type { Model, PermissionMode } from "@baton/harness";
+import type { Model, PermissionMode, Quota, QuotaWindow } from "@baton/harness";
 import { Toolbar } from "@base-ui/react/toolbar";
 import { ArrowUp, Check, ChevronDown, CornerUpRight, FileText, FolderGit2, ListPlus, LoaderCircle, Paperclip, ShieldAlert, ShieldCheck, Square, X } from "lucide-react";
 import { Button, IconButton, Select, Tooltip } from "./components/ui/Controls.tsx";
@@ -24,6 +24,11 @@ export function reasoningEffort(model: Model | undefined, effort?: string) {
 
 function effortLabel(effort: string) {
   return effort === "xhigh" ? "Extra high" : effort.charAt(0).toUpperCase() + effort.slice(1);
+}
+
+function QuotaReading({ label, window }: { label: string; window: QuotaWindow }) {
+  const reset = window.resetsAt ? ` · Resets ${new Date(window.resetsAt * 1_000).toLocaleString()}` : "";
+  return <span title={`${window.remainingPercent}% remaining${reset}`}>{label} {window.remainingPercent}%</span>;
 }
 
 function ModelStatus({ provider, catalog, loading }: { provider: Provider; catalog?: Catalog; loading: boolean }) {
@@ -53,7 +58,7 @@ function AttachmentPreview({ file, disabled, remove }: { file: File; disabled: b
   </li>;
 }
 
-export function Composer({ projectId, draft, setDraft, files, addFiles, removeFile, selection, setSelection, routedProvider, projectPicker, catalog, loadingModels, queueing, queueBlocked, queue, locked, stopTurn, steerTurn, steerByDefault, steering, submit, permissionMode }: {
+export function Composer({ projectId, draft, setDraft, files, addFiles, removeFile, selection, setSelection, routedProvider, projectPicker, catalog, quota: providerQuota, loadingModels, queueing, queueBlocked, queue, locked, stopTurn, steerTurn, steerByDefault, steering, submit, permissionMode }: {
   projectId: Thread["projectId"];
   draft: string;
   setDraft: (value: string) => void;
@@ -65,6 +70,7 @@ export function Composer({ projectId, draft, setDraft, files, addFiles, removeFi
   routedProvider?: Provider;
   projectPicker?: { projectId: Thread["projectId"]; projects: Project[]; disabled: boolean; onChange: (id: Thread["projectId"]) => void };
   catalog?: Catalog;
+  quota?: Quota;
   loadingModels: boolean;
   queueing: boolean;
   queueBlocked: boolean;
@@ -100,6 +106,8 @@ export function Composer({ projectId, draft, setDraft, files, addFiles, removeFi
   const reasoningLabel = routed ? `${providerName[routed]} reasoning level` : "Reasoning level";
   const effectiveSelection = routed ? { provider: routed, model: "" } : selection;
   const effectiveModel = selectedModel(catalog, effectiveSelection);
+  const agyGroup = /claude|gpt|codex|opus|sonnet/i.test(effectiveModel?.label ?? "") ? "3p" : "gemini";
+  const quota = effectiveSelection.provider === "antigravity" ? providerQuota?.groups?.[agyGroup] : providerQuota;
   const agentModels = agent ? catalog?.[agent].models ?? [] : [];
   const optionCount = agent ? agentModels.length : paths.length;
   const initialOption = Math.max(0, agentModels.findIndex(({ id }) => id === effectiveModel?.id));
@@ -282,8 +290,12 @@ export function Composer({ projectId, draft, setDraft, files, addFiles, removeFi
                 ? <Select className="effort-select" label={reasoningLabel} side="top" disabled={locked}
                   value={efforts.includes(selectedEffort) ? selectedEffort : ""} options={effortOptions}
                   onChange={(effort) => setSelection({ ...effectiveSelection, model: effectiveModel.id, reasoning: effort || undefined })} />
-                : <strong title={reasoningLabel}>{effortOptions[0].label}</strong>}
+                : <strong title={effortOptions[0].label}>{effortOptions[0].label}</strong>}
             </div>
+            {(quota?.fiveHour || quota?.weekly) && <div className="composer-quota" role="group" aria-label={`${providerName[effectiveSelection.provider]} remaining quota`}>
+              {quota.fiveHour && <QuotaReading label="5h" window={quota.fiveHour} />}
+              {quota.weekly && <QuotaReading label="weekly" window={quota.weekly} />}
+            </div>}
           </div>
           {projectPicker && <Select className="composer-project" label="Choose a project" side="top"
             value={projectPicker.projectId ?? ""} disabled={projectPicker.disabled}

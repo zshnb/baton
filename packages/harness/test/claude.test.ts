@@ -17,6 +17,13 @@ test("Claude Code probes models, streams text once, brokers permissions, and res
     const fullAccess = args.includes("--dangerously-skip-permissions");
     const result = () => {
       const value = resumed ? "Resumed" : "Done";
+      send({type: "rate_limit_event", rate_limit_info: {status: "allowed", rateLimitType: "five_hour"}});
+      send({type: "rate_limit_event", rate_limit_info: resumed
+        ? {status: "allowed_warning", rateLimitType: "seven_day", utilization: 0.8}
+        : {status: "allowed", unifiedWindows: {
+          five_hour: {utilization: 0, resetsAt: 1796320000},
+          seven_day: {utilization: 0.34, resetsAt: 1796400000},
+        }}});
       send({type: "stream_event", event: {type: "message_start"}});
       send({type: "stream_event", event: {type: "content_block_delta", delta: { type: "text_delta", text: value }}});
       send({type: "assistant", message: {content: [{type: "text", text: value}]}});
@@ -70,12 +77,18 @@ test("Claude Code probes models, streams text once, brokers permissions, and res
   const session = await driver.openSession(process.cwd());
   await session.setModel("sonnet", "high");
   const first = await collect(session, true);
-  assert.deepEqual(first.map(({ kind }) => kind), ["command", "approval", "question", "assistant_text", "done"]);
+  assert.deepEqual(first.map(({ kind }) => kind), ["command", "approval", "question", "quota", "assistant_text", "done"]);
+  assert.deepEqual(first.find(({ kind }) => kind === "quota"), { kind: "quota", quota: {
+    fiveHour: { remainingPercent: 100, resetsAt: 1796320000 },
+    weekly: { remainingPercent: 66, resetsAt: 1796400000 },
+  } });
   assert.deepEqual(first.find(({ kind }) => kind === "assistant_text"), { kind: "assistant_text", text: "Done" });
 
   const resumed = await driver.openSession(process.cwd(), session.nativeSessionId, "full-access");
   assert.equal(resumed.nativeSessionId, session.nativeSessionId);
   const second = await collect(resumed);
+  assert.deepEqual(second.find(({ kind }) => kind === "quota"),
+    { kind: "quota", quota: { weekly: { remainingPercent: 20, resetsAt: undefined } } });
   assert.deepEqual(second.find(({ kind }) => kind === "assistant_text"), { kind: "assistant_text", text: "Resumed" });
   assert.ok(second.some((event) => event.kind === "done" && event.status === "completed"));
 });
