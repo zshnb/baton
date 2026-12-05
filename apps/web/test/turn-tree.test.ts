@@ -10,7 +10,7 @@ import { NativeSessionActiveWriterError, NativeSessionReferencedError } from "@b
 import type { HarnessDriver, HarnessSession } from "@baton/harness";
 import { createApi } from "../server/api.ts";
 import { checkpointTree, changesBetween, snapshot } from "../server/git.ts";
-import { defaultProviderSettings, providerProfile } from "../server/providers.ts";
+import { providerProfile } from "../server/providers.ts";
 import { Store } from "../server/store.ts";
 import type { Change, Opened, Provider, StreamMessage, ThreadView, VariantDiff, WorkspaceChange } from "../src/types.ts";
 
@@ -220,7 +220,7 @@ test("M3 reruns at the original base, previews without writing, and applies the 
   const externalFork = randomUUID();
   forkSources.set(externalFork, nativeSessionId);
   const sessions = new Store(directory);
-  const profile = providerProfile("codex", defaultProviderSettings, directory);
+  const profile = providerProfile("codex", directory);
   sessions.saveNativeSession({ threadId: other.id, provider: "codex", profile, nativeSessionId, throughTurnId: null });
   sessions.close();
   const removed = await post(`/threads/${other.id}/delete`);

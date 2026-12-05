@@ -48,15 +48,6 @@ const providerOptions = providers.map((value) => ({
   value, label: providerName[value], icon: <ProviderMark provider={value} small />,
 }));
 const providerCli = { codex: "Codex app-server", antigravity: "Antigravity ACP", claude: "Claude Code CLI", deepseek: "DeepSeek Harness ACP" };
-const providerHome = {
-  claude: ["Claude config directory", "~/.claude"],
-  deepseek: ["DeepSeek Harness home", "~/.dsh"],
-} as const;
-type Paths = Pick<ProviderSettings, "executable" | "home">;
-const pathsOf = (provider: Provider, { executable, home }: Paths): Paths => ({
-  executable, home: provider in providerHome ? home : "",
-});
-const hasPaths = (paths: Paths) => !!(paths.executable || paths.home);
 
 function connection(provider: Provider, settings?: ProviderSettings, status?: ProviderStatus, checking?: boolean, failure?: string) {
   if (!settings) return { label: "Loading settings", tone: "checking" };
@@ -105,7 +96,7 @@ export function Settings({ close, onChanged, modifier, permissionMode, onPermiss
   const [selectedProvider, setSelectedProvider] = useState<Provider>("codex");
   const [data, setData] = useState<ProvidersResponse>();
   const [loadError, setLoadError] = useState("");
-  const [drafts, setDrafts] = useState<Partial<Record<Provider, Paths>>>({});
+  const [drafts, setDrafts] = useState<Partial<Record<Provider, string>>>({});
   const [statuses, setStatuses] = useState<Partial<Record<Provider, ProviderStatus>>>({});
   const [checking, setChecking] = useState<Partial<Record<Provider, boolean>>>({});
   const [probeErrors, setProbeErrors] = useState<Partial<Record<Provider, string>>>({});
@@ -117,12 +108,11 @@ export function Settings({ close, onChanged, modifier, permissionMode, onPermiss
 
   const provider = section === "providers" ? selectedProvider : undefined;
   const saved = provider && data?.[provider].settings;
-  const savedPaths = provider && saved ? pathsOf(provider, saved) : undefined;
-  const draft = provider ? drafts[provider] ?? savedPaths : undefined;
-  const homePath = provider === "claude" || provider === "deepseek" ? providerHome[provider] : undefined;
+  const draft = provider ? drafts[provider] ?? saved?.executable : undefined;
+  const profileDirectory = provider && data?.[provider].profileDirectory;
   const login = provider && data?.[provider].login;
   const status = provider && statuses[provider];
-  const dirty = !!savedPaths && !!draft && JSON.stringify(savedPaths) !== JSON.stringify(draft);
+  const dirty = !!saved && draft !== undefined && draft !== saved.executable;
   const connected = !!status?.signedIn;
   const loginPending = login?.status === "waiting";
 
@@ -237,10 +227,6 @@ export function Settings({ close, onChanged, modifier, permissionMode, onPermiss
     if (claudeWaiting) schedule("claude");
     return () => { stopped = true; timers.forEach(clearTimeout); };
   }, [codexWaiting, agyWaiting, claudeWaiting, onChanged, refresh]);
-
-  function changePath(kind: Provider, settings: ProviderSettings, key: keyof Paths, value: string) {
-    setDrafts((previous) => ({ ...previous, [kind]: { ...previous[kind] ?? pathsOf(kind, settings), [key]: value } }));
-  }
 
   async function persist(fields: Partial<ProviderSettings>, mode: "instant" | "paths") {
     if (!provider || !saved || operation.current || loginPending) return;
@@ -365,8 +351,8 @@ export function Settings({ close, onChanged, modifier, permissionMode, onPermiss
               disabled={!!pending} onChange={setSelectedProvider} />
           </div>
         </section>}
-        {provider && saved && draft && <form key={provider} className="settings-provider-form" id="settings-provider-paths"
-          onSubmit={(event) => { event.preventDefault(); if (dirty) void persist(draft, "paths"); }}>
+        {provider && saved && draft !== undefined && <form key={provider} className="settings-provider-form" id="settings-provider-paths"
+          onSubmit={(event) => { event.preventDefault(); if (dirty) void persist({ executable: draft }, "paths"); }}>
           <section className="settings-card">
             <div className="settings-card-head">
               <h3>Enabled</h3>
@@ -387,8 +373,7 @@ export function Settings({ close, onChanged, modifier, permissionMode, onPermiss
             })()}
             <p className="settings-help">{connected && status?.authentication
               ? `${authNames[status.authentication.type] ?? status.authentication.type}${status.authentication.plan ? " · " + status.authentication.plan : ""}`
-              : provider === "deepseek" ? "Set DEEPSEEK_API_KEY in the Harness home’s .env file or configure a key in DeepSeek Harness."
-              : homePath ? "Uses the account signed in through the local CLI."
+              : provider === "deepseek" ? "Set DEEPSEEK_API_KEY in the .env file in the session directory shown below."
               : "Sign in to the separate profile Baton uses for this provider."}</p>
             {(probeErrors[provider] || status?.error) && <p className="provider-error" role="alert">{probeErrors[provider] || status?.error}</p>}
             {provider === "antigravity" && <div className="settings-account">
@@ -412,14 +397,12 @@ export function Settings({ close, onChanged, modifier, permissionMode, onPermiss
             </div>)}
             {login?.status === "failed" && <p className="provider-error" role="alert">{login.error}</p>}
           </section>
-          <Collapsible className="settings-card settings-advanced" defaultOpen={hasPaths(savedPaths ?? draft) || dirty}
-            label={<><strong>CLI &amp; Directories</strong><span>{hasPaths(draft) ? "Custom paths" : "Using defaults"}</span></>}>
+          <Collapsible className="settings-card settings-advanced" defaultOpen={!!saved.executable || dirty || (provider === "deepseek" && !connected)}
+            label={<><strong>CLI &amp; Directories</strong><span>{draft ? "Custom executable" : "Using defaults"}</span></>}>
             <div className="settings-fields">
-              <PathInput label="CLI executable" value={draft.executable} placeholder={`Use ${providerExecutable[provider]} from PATH`}
-                disabled={blocked} browse="file" onChange={(value) => changePath(provider, saved, "executable", value)} />
-              {homePath && <PathInput label={homePath[0]} value={draft.home}
-                placeholder={homePath[1]} disabled={blocked} browse="directory"
-                onChange={(value) => changePath(provider, saved, "home", value)} />}
+              <PathInput label="CLI executable" value={draft} placeholder={`Use ${providerExecutable[provider]} from PATH`}
+                disabled={blocked} browse="file" onChange={(value) => setDrafts((previous) => ({ ...previous, [provider]: value }))} />
+              {profileDirectory && <p className="settings-help settings-session-directory">Session directory <code>{profileDirectory}</code></p>}
             </div>
           </Collapsible>
         </form>}

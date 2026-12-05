@@ -5,19 +5,19 @@ import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 import { gt, parse as parseVersion } from "semver";
 import { z } from "zod";
-import { formatTurnPrompt, NativeSessionActiveWriterError, NativeSessionReferencedError, NativeSessionUnavailableError, type HarnessDriver, type HarnessSession, type HistoryItem, type PermissionMode } from "@baton/harness";
+import { NativeSessionActiveWriterError, NativeSessionReferencedError, NativeSessionUnavailableError, type HarnessDriver, type HarnessSession, type HistoryItem, type PermissionMode } from "@baton/harness";
 import { maxAttachmentBytes, maxAttachments } from "../src/attachments.ts";
 import { imageTypes, maxImageBytes, maxImages, type ImageType } from "../src/images.ts";
 import { isProjectFileLink } from "../src/links.ts";
 import { fileSearchQueryLimit } from "../src/mentions.ts";
-import type { Catalog, Interaction, LoginState, NativeSessionRecord, NativeSyncResult, Project, ProjectDeletion, Provider, ProviderStatus, PublicRelease, StreamMessage, Thread, ThreadView, Turn, WorkspaceChange } from "../src/types.ts";
+import type { Catalog, Interaction, LoginState, NativeSessionRecord, Project, ProjectDeletion, Provider, ProviderStatus, PublicRelease, StreamMessage, Thread, ThreadView, Turn, WorkspaceChange } from "../src/types.ts";
 import { conversationWidths, queueModes, updateCommand } from "../src/types.ts";
 import { CommandOutputHub } from "./command-output.ts";
 import { attachmentName, stageAttachments } from "./attachments.ts";
 import { ProjectFileSearch } from "./file-search.ts";
 import { changesBetween, checkpointTree, deleteCheckpoints, deleteThreadCheckpoints, locateProject, restoreCheckpoint, saveCheckpoint, saveSafetyCheckpoint, scratchProject, snapshot } from "./git.ts";
 import { externalLink, openProjectFile, resolveProjectFile } from "./links.ts";
-import { configuredDriver, defaultProviderSettings, isolatedProvider, nativeLink, providerConfig, providerId, providerProfile } from "./providers.ts";
+import { configuredDriver, defaultProviderSettings, nativeLink, providerConfig, providerDirectory, providerId, providerProfile } from "./providers.ts";
 import { Store, type StoredAttachment, type StoredImage } from "./store.ts";
 
 const permissionModes = z.enum(["auto", "full-access"]);
@@ -55,7 +55,6 @@ const response = z.object({
 });
 
 type SessionEntry = { session: HarnessSession; record: NativeSessionRecord; permissionMode: PermissionMode; imageModel?: string; timeout?: ReturnType<typeof setTimeout> };
-type SyncResult = NativeSyncResult & { codexHistory?: { sessionId: string; turnIds: string[] } };
 type Active = {
   projectId: string;
   threadId: string;
@@ -244,7 +243,6 @@ export function createApi(options: {
   const warm = new Map<string, SessionEntry>();
   const active = new Map<string, Active>();
   const workspaceOperations = new Map<string, Promise<void>>();
-  const syncing = new Map<string, { threadId: string; result: Promise<SyncResult> }>();
   const deleting = new Map<string, Promise<WorkspaceChange>>();
   const deletingProjects = new Map<string, { path: string; result: Promise<ProjectDeletion> }>();
   const logins = new Map<Provider, LoginJob>();
@@ -268,8 +266,8 @@ export function createApi(options: {
     }
   }
 
-  const settings = (provider: Provider) => ({ ...defaultProviderSettings, ...store.providerSettings(provider) });
-  const profileFor = (provider: Provider) => providerProfile(provider, settings(provider), directory);
+  const settings = (provider: Provider) => providerConfig.parse({ ...defaultProviderSettings, ...store.providerSettings(provider) });
+  const profileFor = (provider: Provider) => providerProfile(provider, directory);
   const driver = (provider: Provider, profile = profileFor(provider)) =>
     options.drivers?.[provider] ?? configuredDriver(provider, settings(provider), profile);
   const login = (provider: Provider): LoginState => logins.get(provider)?.state ?? { status: "idle" };
@@ -294,7 +292,7 @@ export function createApi(options: {
   }
 
   function requireIdleProvider(provider: Provider): void {
-    if (workspaceOperations.size || deletingProjects.size || syncing.size || login(provider).status === "waiting"
+    if (workspaceOperations.size || deletingProjects.size || login(provider).status === "waiting"
       || [...active.values()].some((run) => run.provider === provider)) {
       throw new HttpError(409, "Finish the current turn or sign-in before changing this provider.");
     }
@@ -388,9 +386,7 @@ export function createApi(options: {
       || [...active.values()].some((run) => run.projectId === id)) {
       throw new HttpError(409, "Finish the current operation in this repository before deleting the project.", "repository_busy");
     }
-    const pendingSync = syncing.get(id);
     const result = (async () => {
-      await pendingSync?.result.catch(() => {});
       await Promise.all(threadIds.flatMap(closeThreadSessions));
       const backupRef = store.recovery(id);
       const removed = store.deleteProject(id);
@@ -413,9 +409,7 @@ export function createApi(options: {
     const project = store.workspaceForThread(id)!;
     requireProjectNotDeleting(project.id);
     if (workspaceOperations.has(project.id)) throw new HttpError(409, "This repository has a workspace operation in progress.");
-    const pendingSync = syncing.get(project.id);
     const remove = async (): Promise<WorkspaceChange> => {
-      if (pendingSync?.threadId === id) await Promise.allSettled([pendingSync.result]);
       await Promise.all(closeThreadSessions(id));
       const retained = await deleteNativeSessions(project, store.nativeSessions(id));
       store.deleteThread(id);
@@ -436,7 +430,7 @@ export function createApi(options: {
       const referenced: NativeSessionRecord[] = [];
       for (const session of pending) {
         const { provider, profile, nativeSessionId } = session;
-        if (isolatedProvider(provider) && profile !== profileFor(provider)) continue;
+        if (profile !== profileFor(provider)) continue;
         try {
           const harness = driver(provider, profile);
           if (!harness.deleteNativeSession) throw new Error("This driver does not support native deletion.");
@@ -504,7 +498,7 @@ export function createApi(options: {
   ): Promise<T> {
     requireThreadNotDeleting(thread.id);
     requireProjectNotDeleting(project.id);
-    if (workspaceOperations.has(project.id) || syncing.has(project.id)
+    if (workspaceOperations.has(project.id)
       || [...active.values()].some((run) => run.projectId === project.id)) {
       throw new HttpError(409, "Finish the current operation in this repository first.", "repository_busy");
     }
@@ -574,62 +568,8 @@ export function createApi(options: {
     });
   }
 
-  function synchronize(thread: Thread, project: Project): Promise<SyncResult> {
-    requireThreadNotDeleting(thread.id);
-    requireProjectNotDeleting(project.id);
-    const existing = syncing.get(project.id);
-    if (existing?.threadId === thread.id) return existing.result;
-    if (workspaceOperations.has(project.id) || existing || [...active.values()].some((run) => run.projectId === project.id)) {
-      throw new HttpError(409, "Finish the current operation in this repository before syncing.", "repository_busy");
-    }
-    const result = (async () => {
-      let changed = 0;
-      let codexHistory: SyncResult["codexHistory"];
-      for (const provider of providerId.options) {
-        const config = settings(provider);
-        if (!config.enabled) continue;
-        const record = store.nativeSession(thread.id, provider, profileFor(provider));
-        if (!record) continue;
-        if (login(provider).status === "waiting") throw new HttpError(409, "Finish signing in before syncing native messages.");
-        const harness = driver(provider);
-        if (!harness.readNativeHistory) continue;
-        try {
-          let transcript = await harness.readNativeHistory(project.path, record.nativeSessionId).catch((error: unknown) => {
-            if (error instanceof NativeSessionUnavailableError) return null;
-            throw error;
-          });
-          if (!store.thread(thread.id)) return { changed: 0, turns: [] };
-          if (transcript && record.forkedThroughNativeTurnId) {
-            // The inherited turns are already represented in the Baton conversation.
-            const inherited = transcript.findIndex(({ key }) => key === record.forkedThroughNativeTurnId);
-            if (inherited < 0) throw new Error("The Codex fork no longer contains its original history boundary.");
-            transcript = transcript.slice(inherited + 1);
-          }
-          const imported = transcript ? store.mergeNativeHistory(record, transcript) : 0;
-          if (provider === "codex" && transcript) {
-            codexHistory = { sessionId: record.nativeSessionId, turnIds: transcript.map(({ key }) => key) };
-          }
-          changed += imported;
-          if (!transcript || imported) {
-            const key = `${thread.id}:${record.branchAnchorId ?? ""}:${provider}`;
-            const entry = warm.get(key);
-            if (entry) {
-              clearTimeout(entry.timeout);
-              warm.delete(key);
-              await entry.session.close();
-            }
-          }
-        } catch (error) {
-          throw new HttpError(502, `Could not sync ${provider} history. ${errorMessage(error)}`);
-        }
-      }
-      return { changed, turns: store.turns(thread.id), codexHistory };
-    })().finally(() => { syncing.delete(project.id); });
-    syncing.set(project.id, { threadId: thread.id, result });
-    return result;
-  }
-
   async function serveTurn(input: z.infer<typeof newTurn>, res: ServerResponse): Promise<void> {
+    if (closing) throw new HttpError(503, "Baton is closing.");
     const { thread, project } = projectsThread(input.threadId);
     let { images, attachments } = decodeAttachments(input);
     const hasAttachments = () => images.length + attachments.length > 0;
@@ -642,21 +582,13 @@ export function createApi(options: {
     }
     if (!settings(input.provider).enabled) throw new HttpError(409, "This provider is disabled in Settings.");
     if (login(input.provider).status === "waiting") throw new HttpError(409, "Finish signing in before starting a turn.");
-    if ([...active.values()].some((run) => run.projectId === project.id)) {
-      throw new HttpError(409, "Another turn is running in this repository.");
-    }
-    const { codexHistory } = await synchronize(thread, project);
-    if (closing) throw new HttpError(503, "Baton is closing.");
     if (res.destroyed) return;
     requireThreadNotDeleting(thread.id);
     requireProjectNotDeleting(project.id);
-    if (projectsThread(thread.id).project.id !== project.id) {
-      throw new HttpError(409, "This thread changed projects. Reopen it before sending a message.");
-    }
     if ([...active.values()].some((run) => run.projectId === project.id)) {
       throw new HttpError(409, "Another turn is running in this repository.");
     }
-    if (workspaceOperations.has(project.id) || syncing.has(project.id)) {
+    if (workspaceOperations.has(project.id)) {
       throw new HttpError(409, "Finish the current operation in this repository first.", "repository_busy");
     }
     const permissionMode = store.permissionMode();
@@ -752,9 +684,7 @@ export function createApi(options: {
     const imageModel = input.provider === "deepseek" && images.length ? input.model : undefined;
     let entry = warm.get(key);
     clearTimeout(entry?.timeout);
-    let continuedInNewSession = false;
-    let inheritedTurns: Set<string> | undefined;
-    let origin: { wirePrompt: string; nativeKey?: string } | undefined;
+    let origin: { nativeKey?: string } | undefined;
     let staged: Awaited<ReturnType<typeof stageAttachments>> | undefined;
     try {
       run.signal.signal.throwIfAborted();
@@ -777,7 +707,7 @@ export function createApi(options: {
             forked = await harness.forkSession(project.path, common.nativeSessionId, common.nativeKey, permissionMode);
             if (forked) {
               saved = { threadId: thread.id, provider: input.provider, profile, nativeSessionId: forked.nativeSessionId,
-                throughTurnId: common.id, forkedThroughNativeTurnId: common.nativeKey, branchAnchorId: turn.branchAnchorId };
+                throughTurnId: common.id, branchAnchorId: turn.branchAnchorId };
             }
           }
         }
@@ -786,34 +716,8 @@ export function createApi(options: {
         });
         const session = forked ?? await open(saved?.nativeSessionId).catch(async (error: unknown) => {
           if (saved && error instanceof NativeSessionActiveWriterError) {
-            if (codexHistory?.sessionId !== saved.nativeSessionId) {
-              throw new Error("Baton could not verify that the previous Codex turn had finished. Your message was not sent.");
-            }
-            run.signal.signal.throwIfAborted();
-            continuedInNewSession = true;
-            const lastNativeTurn = codexHistory.turnIds.at(-1);
-            if (lastNativeTurn && harness.forkSession) {
-              const inherited = store.nativeTurnIds(saved, new Set(codexHistory.turnIds));
-              const through = previous.findLast(({ id, external }) => !external && inherited.has(id));
-              if (through || !saved.forkedThroughNativeTurnId) {
-                const fork = await harness.forkSession(project.path, saved.nativeSessionId, lastNativeTurn, permissionMode);
-                if (fork) {
-                  saved = { ...saved, nativeSessionId: fork.nativeSessionId, throughTurnId: through?.id ?? null,
-                    forkedThroughNativeTurnId: lastNativeTurn };
-                  inheritedTurns = inherited;
-                  const label = "Continued in a new Codex session with the original history";
-                  turn.activities.push({ kind: "tool", label });
-                  run.send({ type: "activity", label });
-                  return fork;
-                }
-              }
-            }
-            run.signal.signal.throwIfAborted();
-            saved = undefined;
-            const label = "Continued in a new Codex session with recent Baton history";
-            turn.activities.push({ kind: "tool", label });
-            run.send({ type: "activity", label });
-            return open();
+            before = undefined;
+            throw new Error("Codex is still using this session. Finish that turn and try again.", { cause: error });
           }
           if (input.resumeCodexThread) {
             throw new Error(`thread/resume: thread ${input.resumeCodexThread} is still unavailable for retry. ${errorMessage(error)}`, { cause: error });
@@ -835,32 +739,22 @@ export function createApi(options: {
         } };
         warm.set(key, entry);
         // Claude preselects its ID and creates the native session during the turn.
-        if (!saved && !rerun && !continuedInNewSession && input.provider !== "claude") store.saveNativeSession(entry.record);
+        if (!saved && !rerun && input.provider !== "claude") store.saveNativeSession(entry.record);
       }
       run.session = entry.session;
       run.signal.signal.throwIfAborted();
       if (input.model) await entry.session.setModel(input.model, input.reasoning);
-      const throughTurnId = continuedInNewSession ? entry.record.throughTurnId
-        : store.nativeSession(thread.id, input.provider, entry.record.profile, turn.branchAnchorId)?.throughTurnId ?? entry.record.throughTurnId;
+      const { throughTurnId } = entry.record;
       const seen = previous.findIndex(({ id }) => id === throughTurnId);
       const missing = previous.slice(seen + 1);
-      const alreadyNative = inheritedTurns ?? store.nativeTurnIds(entry.record);
+      const alreadyNative = store.nativeTurnIds(entry.record);
       const latest = previous.at(-1);
       const fullReplyId = latest && (latest.provider !== input.provider || latest.model !== input.model) ? latest.id : undefined;
       const delta = historyItems(missing.filter(({ id }) => !alreadyNative.has(id)), fullReplyId);
       if (delta.length && entry.session.injectHistory) {
         await entry.session.injectHistory(delta);
         entry.record = { ...entry.record, throughTurnId: missing.at(-1)!.id };
-        if (!rerun && !continuedInNewSession) store.saveNativeSession(entry.record);
-      }
-      if (continuedInNewSession) {
-        if (before !== await snapshot(project.path)) {
-          before = undefined;
-          throw new Error("The workspace changed while Baton was opening a new Codex session. Your message was not sent.");
-        }
-        run.signal.signal.throwIfAborted();
-        entry.record = { ...entry.record, throughTurnId: previous.at(-1)?.id ?? null };
-        store.saveNativeSession(entry.record);
+        if (!rerun) store.saveNativeSession(entry.record);
       }
       run.signal.signal.throwIfAborted();
       const inlineContext = delta.length && !entry.session.injectHistory
@@ -869,7 +763,7 @@ export function createApi(options: {
       run.signal.signal.throwIfAborted();
       const prompt = staged ? [input.prompt || "See the attached files.", staged.context].join("\n\n") : input.prompt;
       const turnInput = { prompt, inlineContext, ...(images.length ? { images } : {}) };
-      origin = { wirePrompt: formatTurnPrompt(turnInput) };
+      origin = {};
       const steer = entry.session.steer?.bind(entry.session);
       if (steer) {
         run.steer = async (prompt) => {
@@ -956,7 +850,6 @@ export function createApi(options: {
         }
         turn.completedAt = Date.now();
         await run.steering?.catch(() => {});
-        if (origin && turn.steers?.length) origin.wirePrompt = [origin.wirePrompt, ...turn.steers.map(({ prompt }) => prompt)].join("\n");
         if (rerun && run.signal.signal.aborted && turn.status === "completed") {
           turn.status = "interrupted";
           turn.error = "Turn stopped.";
@@ -1090,7 +983,7 @@ export function createApi(options: {
       if (path.length === 2 && path[1] === "thread-notifications") return json(res, store.threadNotifications());
       if (path[1] === "providers") {
         if (path.length === 2) return json(res, Object.fromEntries(providerId.options.map((provider) => [
-          provider, { settings: settings(provider), login: login(provider) },
+          provider, { settings: settings(provider), login: login(provider), profileDirectory: providerDirectory(provider, directory) },
         ])));
         const provider = providerId.parse(path[2]);
         if (path[3] === "status") return json(res, await probe(provider, tmpdir()));
@@ -1214,11 +1107,6 @@ export function createApi(options: {
         if (path.length === 4 && path[3] === "delete") {
           return json(res, await deleteThread(z.uuid().parse(path[2])));
         }
-        if (path[2] && path[3] === "sync-native") {
-          const { thread, project } = projectsThread(path[2]);
-          const { changed } = await synchronize(thread, project);
-          return json(res, { changed, turns: view(thread.id).turns });
-        }
         if (path[2] && path[3] === "native-sessions") {
           const { thread, project } = projectsThread(path[2]);
           requireThreadNotDeleting(thread.id);
@@ -1305,7 +1193,6 @@ export function createApi(options: {
       closing ??= (async () => {
         for (const job of logins.values()) job.controller.abort();
         await Promise.all([...logins.values()].map((job) => job.settled.promise));
-        await Promise.allSettled([...syncing.values()].map(({ result }) => result));
         await Promise.allSettled(deleting.values());
         await Promise.allSettled([...deletingProjects.values()].map(({ result }) => result));
         await Promise.allSettled(workspaceOperations.values());

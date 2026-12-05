@@ -4,7 +4,7 @@ import { join, resolve } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { z } from "zod";
 import { JsonlRpc, RpcError, type Command, type Params } from "./rpc.ts";
-import { formatTurnPrompt, NativeSessionUnavailableError, Session, type HarnessDriver, type HarnessSession, type LoginOptions, type NativeTranscriptTurn, type PermissionMode, type Probe, type TurnInput } from "./session.ts";
+import { formatTurnPrompt, NativeSessionUnavailableError, Session, type HarnessDriver, type HarnessSession, type LoginOptions, type PermissionMode, type Probe, type TurnInput } from "./session.ts";
 
 const sessionState = z.object({
   sessionId: z.string().min(1).optional(),
@@ -47,11 +47,6 @@ const form = z.object({
 });
 const cancelled = { outcome: { outcome: "cancelled" } };
 const selected = (optionId: string) => ({ outcome: { outcome: "selected", optionId } });
-const replayChunk = z.object({
-  sessionUpdate: z.enum(["user_message_chunk", "agent_message_chunk"]),
-  messageId: z.string().optional(),
-  content: z.object({ type: z.literal("text"), text: z.string() }),
-});
 const missingSession = (error: unknown) => error instanceof RpcError &&
   error.code === -32002 && error.message.includes("Session not found");
 
@@ -172,51 +167,6 @@ export class AntigravityDriver implements HarnessDriver {
     } catch (error) {
       await rpc.close();
       throw error;
-    }
-  }
-
-  async readNativeHistory(cwd: string, nativeSessionId: string): Promise<NativeTranscriptTurn[]> {
-    const { rpc, agentCapabilities } = await this.#initialize(cwd);
-    const turns: NativeTranscriptTurn[] = [];
-    let current: NativeTranscriptTurn | undefined;
-    let previousUserChunk = false;
-    let previousMessageId: string | undefined;
-    let length = 0;
-    try {
-      if (!agentCapabilities?.loadSession) throw new Error("Antigravity does not support loading session history.");
-      rpc.onNotification = (method, params) => {
-        if (method !== "session/update" || params.sessionId !== nativeSessionId) return;
-        const chunk = replayChunk.safeParse(params.update);
-        if (!chunk.success) return;
-        const { sessionUpdate, content, messageId } = chunk.data;
-        length += content.text.length;
-        // shortcut: bound full ACP replays until the vendor exposes a history cursor.
-        if (length > 16_000_000) throw new Error("Antigravity session history is too large to sync.");
-        if (sessionUpdate === "user_message_chunk") {
-          if (!current || !previousUserChunk || previousMessageId !== messageId) {
-            current = { key: `position-${turns.length + 1}`, prompt: content.text, answer: "" };
-            turns.push(current);
-          } else if (messageId === undefined) {
-            // Anonymous replay updates contain whole prompts. Keep the old fingerprint and position for saved imports.
-            current.legacyCombinedPrompt = (current.legacyCombinedPrompt ?? current.prompt) + content.text;
-            if (content.text.trim()) current.prompt = content.text;
-          } else {
-            current.prompt += content.text;
-          }
-          previousUserChunk = true;
-          previousMessageId = messageId;
-        } else {
-          previousUserChunk = false;
-          if (current) current.answer += content.text;
-        }
-      };
-      await rpc.request("session/load", { sessionId: nativeSessionId, cwd, mcpServers: [] }, 45_000);
-      return turns.filter(({ prompt, answer }) => prompt.trim() && answer.trim());
-    } catch (error) {
-      if (missingSession(error)) throw new NativeSessionUnavailableError(String(error));
-      throw error;
-    } finally {
-      await rpc.close();
     }
   }
 

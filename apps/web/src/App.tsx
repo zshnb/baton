@@ -18,7 +18,7 @@ import { encodeAttachment, maxAttachmentBytes, maxAttachments } from "./attachme
 import { fileImageType, maxImageBytes } from "./images.ts";
 import { routePrompt } from "./mentions.ts";
 import { shellWord } from "./shell.ts";
-import type { Catalog, Change, ConversationWidth, Interaction, NativeSyncResult, Opened, Project, ProjectDeletion, Provider, QueueMode, Thread, ThreadReadState, ThreadView, Turn, TurnVariantSummary, Workspace, WorkspaceChange } from "./types.ts";
+import type { Catalog, Change, ConversationWidth, Interaction, Opened, Project, ProjectDeletion, Provider, QueueMode, Thread, ThreadReadState, ThreadView, Turn, TurnVariantSummary, Workspace, WorkspaceChange } from "./types.ts";
 import { providerIds, updateCommand } from "./types.ts";
 
 const empty: Workspace = { projects: [], threads: [] };
@@ -441,47 +441,6 @@ export function App() {
     }).catch(() => { if (!cancelled) setThreadStats(undefined); });
     return () => { cancelled = true; };
   }, [current.id, noThread, statsKey]);
-
-  useEffect(() => {
-    if (noThread || deletingCurrent || sending || branchPending) return;
-    let cancelled = false;
-    let pending = false;
-    let timer: ReturnType<typeof setTimeout> | undefined;
-
-    function schedule(delay: number) {
-      if (cancelled || document.visibilityState !== "visible" || pending) return;
-      clearTimeout(timer);
-      timer = setTimeout(async () => {
-        if (cancelled || document.visibilityState !== "visible" || inFlight.current.has(current.id)) return;
-        pending = true;
-        let retry = false;
-        try {
-          const result = await api<NativeSyncResult>(`/threads/${current.id}/sync-native`, {});
-          if (!cancelled && !inFlight.current.has(current.id) && result.changed) {
-            setRecords((state) => ({ ...state, [current.id]: result.turns }));
-          }
-        } catch (failure) {
-          retry = failure instanceof ApiError && failure.code === "repository_busy";
-          if (!retry && !cancelled && !inFlight.current.has(current.id)) setError(message(failure));
-        } finally {
-          pending = false;
-          if (retry) schedule(1_000);
-        }
-      }, delay);
-    }
-    const check = () => schedule(250);
-    window.addEventListener("focus", check);
-    window.addEventListener("baton:focus", check);
-    document.addEventListener("visibilitychange", check);
-    check();
-    return () => {
-      cancelled = true;
-      clearTimeout(timer);
-      window.removeEventListener("focus", check);
-      window.removeEventListener("baton:focus", check);
-      document.removeEventListener("visibilitychange", check);
-    };
-  }, [current.id, noThread, deletingCurrent, sending, branchPending]);
 
   useEffect(() => {
     if (noThread || sending || !records[current.id]?.some(({ status }) => status === "running")) return;

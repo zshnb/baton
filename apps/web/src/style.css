@@ -639,6 +639,7 @@ a.file-attachment:hover { background: var(--hover); }
 .settings-advanced > .ui-disclosure > span { margin-inline-start: auto; color: var(--quiet); font-size: 11.5px; }
 .settings-advanced > .ui-disclosure .activity-arrow { margin-inline-start: 0; }
 .settings-fields { display: grid; gap: 9px; padding: 4px 7px 8px; }
+.settings-session-directory code { display: block; overflow-wrap: anywhere; }
 .settings-savebar {
   grid-row: 3; display: flex; align-items: center; justify-content: flex-end; flex-wrap: wrap; gap: 6px;
   margin: 0 19px 12px; padding: 6px 7px 6px 11px; border: 1px solid var(--border); border-radius: 10px;

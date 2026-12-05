@@ -24,7 +24,6 @@ export type NativeSessionRecord = {
   nativeSessionId: string;
   throughTurnId: string | null;
   branchAnchorId?: string;
-  forkedThroughNativeTurnId?: string | null;
 };
 export type NativeSessionLink = {
   provider: Provider;
@@ -85,8 +84,6 @@ export type ProjectDeletion = { threadIds: string[]; backupRef?: string };
 export type ProviderSettings = {
   enabled: boolean;
   executable: string;
-  home: string;
-  appDataDir: string;
   googleMethod: "oauth-personal" | "oauth-business";
 };
 export type ProviderStatus = Probe & { enabled: boolean; error?: string };
@@ -95,7 +92,7 @@ export type LoginState =
   | { status: "idle" | "succeeded" | "cancelled" }
   | { status: "waiting"; url?: string }
   | { status: "failed"; error: string };
-export type ProvidersResponse = Record<Provider, { settings: ProviderSettings; login: LoginState }>;
+export type ProvidersResponse = Record<Provider, { settings: ProviderSettings; login: LoginState; profileDirectory: string }>;
 export type StreamMessage =
   | { type: "history"; turns: Turn[] }
   | { type: "turn"; turn: Turn }
@@ -108,7 +105,6 @@ export type StreamMessage =
   | { type: "interaction"; interaction: Interaction }
   | { type: "resolved"; requestId: string }
   | { type: "finished"; turn: Turn; view?: ThreadView; notification?: ThreadReadState & { title: string } };
-export type NativeSyncResult = { changed: number; turns: Turn[] };
 
 export function updateCommand(activities: Activity[], activity: Activity): Activity[] {
   const index = activities.findIndex(({ commandId }) => commandId === activity.commandId);

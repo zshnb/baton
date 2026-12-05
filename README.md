@@ -113,7 +113,7 @@ Baton 用一套克制、轻量的原生桌面界面驱动你本机已安装并�
 
 ### 本地 CLI 统一管理与隔离会话
 
-在 **Settings → Providers** 一站式启用、登录、检测连接与配置自定义 CLI 路径。Codex 与 Antigravity 使用独立本地配置保存会话，不污染原生客户端列表；Claude Code 与 DeepSeek 可在右上角 **Native sessions** 一键复制原生续接命令。
+在 **Settings → Providers** 一站式启用、登录、检测连接与配置自定义 CLI 路径。四个编码助手都使用 Baton 专用目录保存会话。Claude Code 与 DeepSeek 可在右上角 **Native sessions** 复制使用专用目录的续接命令，终端里发送的新消息留在原生记录中。
 
 </td>
 <td width="52%">
@@ -172,7 +172,7 @@ Baton 用一套克制、轻量的原生桌面界面驱动你本机已安装并�
 npm install -g @deepseek-ai/dsh
 ```
 
-在 DeepSeek Harness 的 **Settings → Models** 中保存 API Key，或在 `~/.dsh/.env` 中配置 `DEEPSEEK_API_KEY`（如自定义了 Harness home，则在对应目录下配置）。回到 Baton，在 **Settings → Providers → DeepSeek** 中检查连接，即可用 `@deepseek` 发送消息。完整文档请参阅 [DeepSeek Harness 官方指南](https://github.com/deepseek-ai/deepseek-harness/blob/master/docs/user/guide/index.md)。
+在 Baton 的 **Settings → Providers → DeepSeek → CLI & Directories** 查看会话目录，默认是 `~/.baton/provider-data/deepseek`。在该目录下的 `.env` 中配置 `DEEPSEEK_API_KEY`，再检查连接，即可用 `@deepseek` 发送消息。完整文档请参阅 [DeepSeek Harness 官方指南](https://github.com/deepseek-ai/deepseek-harness/blob/master/docs/user/guide/index.md)。
 
 如桌面端提示找不到 CLI，在终端运行 `command -v dsh`，将输出的绝对路径填入 **DeepSeek → CLI & Directories → CLI executable**。
 
@@ -209,7 +209,7 @@ npm install -g @deepseek-ai/dsh
 - **本地数据库**：项目、对话树与偏好设置保存在 `~/.baton/baton-m3.sqlite`（可通过环境变量 `BATON_DATA_DIR` 指定其他目录），各账号凭据仍由对应官方 CLI 自行管理。
 - **无侵入 Git 检查点**：快照保存于仓库隐藏引用 `refs/baton/checkpoints/`，不修改你的分支提交历史，切换时保留 Git 暂存区与 `.gitignore` 目录，遇到可能覆盖忽略文件的路径会自动停止。
 - **自动安全备份**：工作区存在未记录的手改内容时，切换分支前会自动备份至 `refs/baton/safety/`，通过提示里的恢复命令可将备份完整导出到新的临时目录。
-- **隔离会话目录**：Codex 与 Antigravity 在 Baton 中使用独立的本地配置保存并恢复会话，不会出现在原生客户端的默认列表里；首次使用专用配置时可能需要在 **Settings → Providers** 重新登录，原有共享会话不会迁入专用目录。
+- **隔离会话目录**：Codex、Antigravity、Claude Code 和 DeepSeek 各自使用 Baton 专用目录。首次使用专用配置时可能需要在 **Settings → Providers** 重新登录或配置 API Key。升级后，原有 Baton 对话仍可查看和继续，旧的共享原生会话留在原来的目录。
 
 <details>
 <summary><strong>清理隔离会话目录</strong></summary>
@@ -218,6 +218,8 @@ npm install -g @deepseek-ai/dsh
 
 - Codex：`~/.baton/provider-data/codex`
 - Antigravity：`~/.baton/provider-data/antigravity`
+- Claude Code：`~/.baton/provider-data/claude`
+- DeepSeek：`~/.baton/provider-data/deepseek`
 
 如设置了 `BATON_DATA_DIR`，请在对应目录下查找 `provider-data`。移走整个目录会清除其中的设置和凭据，之后可能需要重新登录。Baton 自己的聊天记录保存在单独的 SQLite 数据库中，可以在应用内逐条删除。
 

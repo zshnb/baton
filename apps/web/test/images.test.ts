@@ -8,7 +8,7 @@ import { test } from "node:test";
 import { AntigravityDriver, ClaudeDriver, CodexDriver, DeepSeekDriver } from "@baton/harness";
 import { createApi } from "../server/api.ts";
 import { Store } from "../server/store.ts";
-import type { NativeSyncResult, Opened, StreamMessage, Turn } from "../src/types.ts";
+import type { Opened, StreamMessage, Turn } from "../src/types.ts";
 
 const screenshot = {
   name: "Screenshot.png", mimeType: "image/png",
@@ -19,14 +19,13 @@ const nativeSessionId = "918c387d-a58c-46bf-99b4-65563a745738";
 
 for (const provider of ["codex", "antigravity", "deepseek"] as const) {
   test(provider === "deepseek" ? "DeepSeek resumes a warm text session with the image model"
-    : `${provider} sends, stores, and syncs images without duplicating turns`, { timeout: 10_000 }, async (t) => {
+    : `${provider} sends and stores images without duplicating turns`, { timeout: 10_000 }, async (t) => {
     const storage = await mkdtemp(join(tmpdir(), "baton-images-"));
-    const transcript = join(storage, "native.json");
     const imageModel = JSON.stringify(["deepseek-official", "deepseek-flash"]);
     const command = [process.execPath, "-e", `
       const assert = require("node:assert/strict");
       const fs = require("node:fs");
-      const [kind, transcript, image, answer, native] = JSON.parse(process.argv[1]);
+      const [kind, image, answer, native] = JSON.parse(process.argv[1]);
       const codex = kind === "codex";
       const deepseek = kind === "deepseek";
       const patch = deepseek ? fs.readFileSync(process.argv.at(-1), "utf8") : "";
@@ -49,7 +48,6 @@ for (const provider of ["codex", "antigravity", "deepseek"] as const) {
       require("node:readline").createInterface({ input: process.stdin }).on("line", async (line) => {
         const { id, method, params } = JSON.parse(line);
         const result = (result) => send({ id, result });
-        const history = () => fs.existsSync(transcript) ? JSON.parse(fs.readFileSync(transcript, "utf8")) : [];
         switch (method) {
           case "initialized": break;
           case "initialize":
@@ -86,33 +84,22 @@ for (const provider of ["codex", "antigravity", "deepseek"] as const) {
               ? { type: "image", url: "data:" + image.mimeType + ";base64," + image.data }
               : { type: "image", mimeType: image.mimeType, data: image.data });
             assert.equal(content.length, 2);
-            const previous = history();
-            const turn = { id: "turn-" + (previous.length + 1), status: "completed",
-              items: [{ type: "userMessage", content }, { type: "agentMessage", text: answer }] };
-            fs.writeFileSync(transcript, JSON.stringify([...previous, turn]));
+            const turnId = crypto.randomUUID();
             if (codex) {
-              result({ turn: { id: turn.id } });
-              notify("turn/started", { threadId: native, turn: { id: turn.id } });
-              notify("item/agentMessage/delta", { threadId: native, turnId: turn.id, delta: answer });
-              notify("turn/completed", { threadId: native, turn: { id: turn.id, status: "completed" } });
+              result({ turn: { id: turnId } });
+              notify("turn/started", { threadId: native, turn: { id: turnId } });
+              notify("item/agentMessage/delta", { threadId: native, turnId: turnId, delta: answer });
+              notify("turn/completed", { threadId: native, turn: { id: turnId, status: "completed" } });
             } else {
               update("agent_message_chunk", { type: "text", text: answer });
               result({ stopReason: "end_turn" });
             }
             break;
           }
-          case "thread/turns/list": result({ data: history() }); break;
-          case "session/load":
-            for (const turn of history()) {
-              for (const content of turn.items[0].content) update("user_message_chunk", content);
-              update("agent_message_chunk", { type: "text", text: answer });
-            }
-            result({ sessionId: native });
-            break;
           default: throw new Error(method);
         }
       });
-    `, "--", JSON.stringify([provider, transcript, screenshot, assistant, nativeSessionId])] as const;
+    `, "--", JSON.stringify([provider, screenshot, assistant, nativeSessionId])] as const;
     const service = createApi({
       directory: storage, drivers: {
         codex: new CodexDriver(command), antigravity: new AntigravityDriver(command),
@@ -162,21 +149,12 @@ for (const provider of ["codex", "antigravity", "deepseek"] as const) {
     assert.equal(thumbnail.headers.get("cross-origin-resource-policy"), "same-origin");
     assert.equal(Buffer.from(await thumbnail.arrayBuffer()).toString("base64"), screenshot.data);
 
-    const sync = async (count: number) => {
-      const response = await post(`/threads/${thread.id}/sync-native`, {});
-      assert.equal(response.status, 200);
-      const { changed, turns } = await response.json() as NativeSyncResult;
-      assert.equal(changed, 0);
-      assert.equal(turns.length, count);
-      assert.deepEqual(turns[index].images, sent.images);
-    };
-    await sync(index + 1);
     if (provider === "codex") {
       const retried = await run({ ...input, retryTurnId: sent.id, resumeCodexThread: nativeSessionId });
       assert.notEqual(retried.images?.[0].id, sent.images?.[0].id);
-      await sync(2);
     }
     const { turns: saved } = await (await fetch(`${base}/threads/${thread.id}`)).json() as { turns: Turn[] };
+    assert.equal(saved.length, provider === "antigravity" ? 1 : 2);
     assert.deepEqual(saved[index].images, sent.images);
     await service.close();
     const reopened = new Store(storage);

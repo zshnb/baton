@@ -1,8 +1,8 @@
-import { createHash, randomUUID } from "node:crypto";
+import { randomUUID } from "node:crypto";
 import { chmodSync, mkdirSync } from "node:fs";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
-import type { NativeTranscriptTurn, PermissionMode } from "@baton/harness";
+import type { PermissionMode } from "@baton/harness";
 import type { Activity, Change, ConversationWidth, FileAttachment, ImageAttachment, NativeSessionRecord, Opened, Project, Provider, ProviderSettings, QueueMode, SteeredMessage, Thread, ThreadReadState, ThreadView, Turn, Workspace } from "../src/types.ts";
 
 export type StoredImage = ImageAttachment & { data: Uint8Array };
@@ -24,28 +24,6 @@ type TurnRow = Omit<Turn, "activities" | "changes" | "external" | "images" | "at
   steers: string;
   preferred: number;
 };
-type NativeOrigin = {
-  id: string;
-  prompt: string;
-  answer: string;
-  steers: string;
-  sessionId: string | null;
-  nativeKey: string | null;
-  promptHash: string | null;
-  answerHash: string | null;
-  external: number | null;
-};
-
-const normalize = (text: string) => text.trim().replace(/\s+/g, " ");
-const fingerprint = (text: string) => createHash("sha256").update(normalize(text)).digest("hex");
-
-function legacyPrompt(prompt: string): string {
-  const separator = "\n\nCurrent request:\n";
-  const split = prompt.lastIndexOf(separator);
-  return prompt.startsWith("Prior turns from the same thread (JSON):\n") && split >= 0
-    ? prompt.slice(split + separator.length) : prompt;
-}
-
 export class Store {
   #db: DatabaseSync;
 
@@ -391,20 +369,19 @@ export class Store {
 
   saveNativeSession(session: NativeSessionRecord): void {
     this.#db.prepare(`
-      INSERT INTO harness_sessions (threadId, provider, profile, nativeSessionId, throughTurnId, forkedThroughNativeTurnId, branchAnchorId)
-      VALUES (?, ?, ?, ?, ?, ?, ?)
+      INSERT INTO harness_sessions (threadId, provider, profile, nativeSessionId, throughTurnId, branchAnchorId)
+      VALUES (?, ?, ?, ?, ?, ?)
       ON CONFLICT(threadId, provider, profile, branchAnchorId, nativeSessionId) DO UPDATE SET
-        throughTurnId = excluded.throughTurnId,
-        forkedThroughNativeTurnId = excluded.forkedThroughNativeTurnId
-    `).run(session.threadId, session.provider, session.profile, session.nativeSessionId, session.throughTurnId, session.forkedThroughNativeTurnId ?? null, session.branchAnchorId ?? this.branchAnchor(session.threadId));
+        throughTurnId = excluded.throughTurnId
+    `).run(session.threadId, session.provider, session.profile, session.nativeSessionId, session.throughTurnId, session.branchAnchorId ?? this.branchAnchor(session.threadId));
   }
 
-  nativeTurnIds(session: NativeSessionRecord, nativeKeys?: ReadonlySet<string>): Set<string> {
+  nativeTurnIds(session: NativeSessionRecord): Set<string> {
     const rows = this.#db.prepare(`
-      SELECT turns.id, native_turn_origins.nativeKey FROM turns JOIN native_turn_origins ON native_turn_origins.turnId = turns.id
+      SELECT turns.id FROM turns JOIN native_turn_origins ON native_turn_origins.turnId = turns.id
       WHERE turns.threadId = ? AND turns.provider = ? AND native_turn_origins.sessionId = ?
-    `).all(session.threadId, session.provider, session.nativeSessionId) as { id: string; nativeKey: string | null }[];
-    return new Set(rows.filter(({ nativeKey }) => !nativeKeys || (nativeKey !== null && nativeKeys.has(nativeKey))).map(({ id }) => id));
+    `).all(session.threadId, session.provider, session.nativeSessionId) as { id: string }[];
+    return new Set(rows.map(({ id }) => id));
   }
 
   nativeForkPoint(chain: Turn[], profile: string): { id: string; nativeSessionId: string; nativeKey: string } | undefined {
@@ -420,134 +397,13 @@ export class Store {
     }
   }
 
-  mergeNativeHistory(session: NativeSessionRecord, transcript: NativeTranscriptTurn[]): number {
-    this.#db.exec("BEGIN IMMEDIATE");
-    try {
-      const rows = this.#db.prepare(`
-        SELECT turns.id, turns.prompt, turns.answer, turns.steers,
-          origin.sessionId, origin.nativeKey, origin.promptHash, origin.answerHash, origin.external
-        FROM turns LEFT JOIN native_turn_origins AS origin ON origin.turnId = turns.id
-        WHERE turns.threadId = ? AND turns.provider = ?
-          AND (turns.status = 'completed' OR
-            (turns.provider = 'antigravity' AND turns.status = 'interrupted' AND origin.sessionId IS NOT NULL))
-          AND (origin.sessionId IS NULL OR origin.sessionId = ?)
-        ORDER BY turns.rowid
-      `).all(session.threadId, session.provider, session.nativeSessionId) as NativeOrigin[];
-      const activeIds = new Set(this.turns(session.threadId).map(({ id }) => id));
-      const linked = new Map(rows.filter(({ nativeKey, id }) => nativeKey && activeIds.has(id)).map((row) => [row.nativeKey, row]));
-      const unlinked = rows.filter(({ nativeKey, id }) => !nativeKey && activeIds.has(id));
-      const observed = new Set(transcript.map(({ key }) => key));
-      if (observed.size !== transcript.length) throw new Error("The provider returned duplicate native turn identifiers.");
-      if (session.provider === "antigravity" && [...linked.keys()].some((key) => key && !observed.has(key))) {
-        throw new Error("Antigravity history was shortened. Baton kept the existing conversation.");
-      }
-      const chain = this.turns(session.threadId);
-      let parent = chain.at(-1)?.id ?? null;
-      let changed = 0;
-      const updateAnswer = this.#db.prepare("UPDATE turns SET answer = ? WHERE id = ?");
-      const updateSteers = this.#db.prepare("UPDATE turns SET steers = ? WHERE id = ?");
-      const restoreSteerOffsets = (row: NativeOrigin, native: NativeTranscriptTurn): boolean => {
-        const offsets = native.steerOffsets;
-        if (row.steers === "[]" || !offsets?.length
-          || (row.answer !== native.answer && row.answer !== native.legacyJoinedAnswer)) return false;
-        const steers = JSON.parse(row.steers) as SteeredMessage[];
-        if (steers.length !== offsets.length
-          || steers.some((steer, index) => normalize(steer.prompt) !== normalize(offsets[index].prompt))
-          || steers.every(({ answerOffset }) => answerOffset !== undefined)) return false;
-        updateSteers.run(JSON.stringify(steers.map((steer, index) => ({
-          ...steer, answerOffset: steer.answerOffset ?? offsets[index].answerOffset,
-        }))), row.id);
-        return true;
-      };
-      for (const native of transcript) {
-        const promptHash = fingerprint(native.prompt);
-        const answerHash = fingerprint(native.answer);
-        const existing = linked.get(native.key);
-        if (existing) {
-          if (session.provider === "antigravity") {
-            const legacyMatch = existing.external && native.legacyCombinedPrompt !== undefined &&
-              existing.promptHash === fingerprint(native.legacyCombinedPrompt);
-            if ((!legacyMatch && existing.promptHash !== promptHash) || (!existing.external && existing.answerHash !== answerHash)) {
-              throw new Error("Antigravity history changed before its last synced message. Baton kept the existing conversation.");
-            }
-          }
-          const restored = restoreSteerOffsets(existing, native);
-          if (existing.answer === native.legacyJoinedAnswer) {
-            updateAnswer.run(native.answer, existing.id);
-            this.#db.prepare("UPDATE native_turn_origins SET answerHash = ? WHERE turnId = ?").run(answerHash, existing.id);
-            changed++;
-            continue;
-          }
-          if (existing.external && existing.answerHash !== answerHash) {
-            const saved = normalize(existing.answer);
-            if (!normalize(native.answer).startsWith(saved) && !normalize(native.legacyJoinedAnswer ?? "").startsWith(saved)) {
-              throw new Error("A synced native reply was rewritten. Baton kept the existing conversation.");
-            }
-            this.#db.prepare("UPDATE turns SET answer = ?, completedAt = COALESCE(?, completedAt) WHERE id = ?")
-              .run(native.answer, native.completedAt ?? null, existing.id);
-            this.#db.prepare("UPDATE native_turn_origins SET answerHash = ? WHERE turnId = ?").run(answerHash, existing.id);
-            this.#db.prepare(`
-              WITH RECURSIVE
-                descendants(id) AS (
-                  SELECT id FROM turns WHERE id = ?
-                  UNION ALL SELECT t.id FROM turns t JOIN descendants d ON t.parentId = d.id
-                ),
-                preceding(id, parentId, status, distance) AS (
-                  SELECT p.id, p.parentId, p.status, 0 FROM turns t JOIN turns p ON p.id = t.parentId WHERE t.id = ?
-                  UNION ALL SELECT p.id, p.parentId, p.status, a.distance + 1
-                    FROM turns p JOIN preceding a ON p.id = a.parentId
-                )
-              UPDATE harness_sessions SET throughTurnId = (
-                SELECT id FROM preceding WHERE status = 'completed' ORDER BY distance LIMIT 1
-              )
-              WHERE threadId = ? AND nativeSessionId != ? AND throughTurnId IN (SELECT id FROM descendants)
-            `).run(existing.id, existing.id, session.threadId, session.nativeSessionId);
-            changed++;
-          } else if (restored) changed++;
-          continue;
-        }
-        const match = unlinked.findIndex((row) => {
-          const promptMatches = row.promptHash ? row.promptHash === promptHash
-            : fingerprint(row.prompt) === fingerprint(session.provider === "antigravity" ? legacyPrompt(native.prompt) : native.prompt);
-          return promptMatches && (row.answer === native.legacyJoinedAnswer || normalize(row.answer) === normalize(native.answer));
-        });
-        if (match >= 0) {
-          const [row] = unlinked.splice(match, 1);
-          const restored = restoreSteerOffsets(row, native);
-          const reformatted = row.answer === native.legacyJoinedAnswer;
-          if (reformatted) updateAnswer.run(native.answer, row.id);
-          if (restored || reformatted) changed++;
-          this.#saveOrigin(row.id, session.nativeSessionId, native.key, promptHash, answerHash, 0);
-          continue;
-        }
-        const id = randomUUID();
-        const now = Date.now();
-        this.#db.prepare(`
-          INSERT INTO turns (id, parentId, threadId, provider, model, modelLabel, prompt, answer, activities,
-            changes, status, error, createdAt, completedAt, variantGroupId, branchAnchorId)
-          VALUES (?, ?, ?, ?, '', 'Synced from native client', ?, ?, '[]', '[]', 'completed', NULL, ?, ?, ?, ?)
-        `).run(id, parent, session.threadId, session.provider, native.prompt, native.answer,
-          native.createdAt ?? now, native.completedAt ?? null, id, session.branchAnchorId ?? this.branchAnchor(session.threadId));
-        this.#saveOrigin(id, session.nativeSessionId, native.key, promptHash, answerHash, 1);
-        parent = id;
-        this.#activate(session.threadId, id);
-        changed++;
-      }
-      this.#db.exec("COMMIT");
-      return changed;
-    } catch (error) {
-      this.#db.exec("ROLLBACK");
-      throw error;
-    }
-  }
-
-  #saveOrigin(turnId: string, sessionId: string, nativeKey: string | null, promptHash: string, answerHash: string, external: number): void {
+  #saveOrigin(turnId: string, sessionId: string, nativeKey: string | null): void {
+    // Older databases require the two fingerprint columns used by native history sync.
     this.#db.prepare(`
       INSERT INTO native_turn_origins (turnId, sessionId, nativeKey, promptHash, answerHash, external)
-      VALUES (?, ?, ?, ?, ?, ?)
-      ON CONFLICT(turnId) DO UPDATE SET sessionId = excluded.sessionId, nativeKey = excluded.nativeKey,
-        promptHash = excluded.promptHash, answerHash = excluded.answerHash
-    `).run(turnId, sessionId, nativeKey, promptHash, answerHash, external);
+      VALUES (?, ?, ?, '', '', 0)
+      ON CONFLICT(turnId) DO UPDATE SET sessionId = excluded.sessionId, nativeKey = excluded.nativeKey
+    `).run(turnId, sessionId, nativeKey);
   }
 
   openProject(fields: ProjectFields): Opened {
@@ -712,7 +568,7 @@ export class Store {
       .run(turn.answer, JSON.stringify(turn.steers ?? []), turn.id);
   }
 
-  finish(turn: Turn, session?: NativeSessionRecord, origin?: { wirePrompt: string; nativeKey?: string }, rerunProjectId?: string): ThreadReadState | undefined {
+  finish(turn: Turn, session?: NativeSessionRecord, origin?: { nativeKey?: string }, rerunProjectId?: string): ThreadReadState | undefined {
     this.#db.exec("BEGIN IMMEDIATE");
     try {
       const newlyCompleted = turn.status === "completed"
@@ -734,8 +590,7 @@ export class Store {
       }
       const replayableInterruption = turn.provider === "antigravity" && turn.status === "interrupted" && turn.answer.trim();
       if (session && origin && (turn.status === "completed" || replayableInterruption)) {
-        this.#saveOrigin(turn.id, session.nativeSessionId, origin.nativeKey ?? null,
-          fingerprint(origin.wirePrompt), fingerprint(turn.answer), 0);
+        this.#saveOrigin(turn.id, session.nativeSessionId, origin.nativeKey ?? null);
       }
       const notification = newlyCompleted ? this.#db.prepare(`
         INSERT INTO thread_notifications (threadId, completed) VALUES (?, 1)

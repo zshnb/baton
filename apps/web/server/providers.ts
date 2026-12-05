@@ -12,34 +12,26 @@ const optionalPath = z.string().max(4_000).refine((path) => path === "" || (isAb
 export const providerConfig = z.object({
   enabled: z.boolean(),
   executable: optionalPath,
-  home: optionalPath,
-  appDataDir: z.string().max(100).regex(/^(?:|[A-Za-z0-9_-][A-Za-z0-9_.-]*)$/),
   googleMethod: z.enum(["oauth-personal", "oauth-business"]),
 });
 export const defaultProviderSettings: ProviderSettings = {
-  enabled: true, executable: "", home: "", appDataDir: "", googleMethod: "oauth-personal",
+  enabled: true, executable: "", googleMethod: "oauth-personal",
 };
 
-export const isolatedProvider = (provider: Provider) => provider === "codex" || provider === "antigravity";
+export const providerDirectory = (provider: Provider, directory: string) => resolve(directory, "provider-data", provider);
 
-export function providerProfile(provider: Provider, settings: ProviderSettings, directory: string): string {
-  if (isolatedProvider(provider)) {
-    return JSON.stringify({
-      home: resolve(directory, "provider-data", provider),
-      appDataDir: provider === "antigravity" ? "antigravity-cli" : undefined,
-    });
-  }
-  const home = provider === "claude"
-    ? settings.home || process.env.CLAUDE_CONFIG_DIR || join(homedir(), ".claude")
-    : resolve(settings.home || process.env.DSH_HOME || join(homedir(), ".dsh"));
-  return JSON.stringify({ home });
+export function providerProfile(provider: Provider, directory: string): string {
+  return JSON.stringify({
+    home: providerDirectory(provider, directory),
+    appDataDir: provider === "antigravity" ? "antigravity-cli" : undefined,
+  });
 }
 
 const savedLocation = z.object({ home: z.string().min(1), appDataDir: z.string().min(1).optional() });
 
 export function configuredDriver(provider: Provider, settings: ProviderSettings, profile: string): HarnessDriver {
   const { home, appDataDir } = savedLocation.parse(JSON.parse(profile));
-  if (isolatedProvider(provider)) mkdirSync(home, { recursive: true, mode: 0o700 });
+  mkdirSync(home, { recursive: true, mode: 0o700 });
   if (provider === "codex") {
     return new CodexDriver([settings.executable || "codex", "app-server", "--stdio", "-c", `sqlite_home=${JSON.stringify(home)}`], home);
   }
@@ -60,8 +52,8 @@ export function nativeLink(session: NativeSessionRecord, settings: ProviderSetti
   const executable = settings.executable ? shellWord(settings.executable) : providerExecutable[provider];
   const invoke = provider === "claude" ? `CLAUDE_CONFIG_DIR=${shellWord(home)} ${executable} --resume ${shellWord(nativeSessionId)}`
     : `DSH_HOME=${shellWord(home)} ${executable} --profile headless --session-id ${shellWord(nativeSessionId)} --permission-mode workspace-write -`;
-  const profileNote = provider === "claude" ? "Baton resumes this session. Messages sent in the CLI stay in the Claude Code transcript."
-    : "Type or paste a task after running the command, then press Ctrl+D. CLI messages stay in the DeepSeek transcript.";
+  const profileNote = provider === "claude" ? "This command uses Baton’s Claude Code profile. CLI messages stay in the native transcript."
+    : "This command uses Baton’s DeepSeek profile. Enter a task and press Ctrl+D. CLI messages stay in the native transcript.";
   return {
     nativeSessionId, provider, resumeCommand: `cd ${shellWord(cwd)} && ${invoke}`,
     profileNote,

@@ -16,16 +16,6 @@ export type HistoryItem = { role: "user" | "assistant"; text: string };
 export class NativeSessionUnavailableError extends Error {}
 export class NativeSessionActiveWriterError extends Error {}
 export class NativeSessionReferencedError extends Error {}
-export type NativeTranscriptTurn = {
-  key: string;
-  prompt: string;
-  answer: string;
-  legacyCombinedPrompt?: string;
-  legacyJoinedAnswer?: string;
-  steerOffsets?: { prompt: string; answerOffset: number }[];
-  createdAt?: number;
-  completedAt?: number;
-};
 export type PromptImage = { mimeType: string; data: Uint8Array };
 export type TurnInput = { prompt: string; inlineContext?: string; images?: PromptImage[] };
 export function formatTurnPrompt({ prompt, inlineContext, images }: TurnInput): string {
@@ -61,7 +51,6 @@ export interface HarnessDriver {
   readonly kind: "codex" | "antigravity" | "claude" | "deepseek";
   probe(cwd: string): Promise<Probe>;
   signIn?(cwd: string, options: LoginOptions): Promise<void>;
-  readNativeHistory?(cwd: string, nativeSessionId: string): Promise<NativeTranscriptTurn[]>;
   deleteNativeSession?(cwd: string, nativeSessionId: string): Promise<void>;
   openSession(cwd: string, resumeNativeId?: string, permissionMode?: PermissionMode, options?: SessionOpenOptions): Promise<HarnessSession>;
   forkSession?(cwd: string, nativeSessionId: string, lastTurnId: string, permissionMode: PermissionMode): Promise<HarnessSession | undefined>;

@@ -3,7 +3,7 @@ import { tmpdir } from "node:os";
 import { isAbsolute } from "node:path";
 import { z } from "zod";
 import { JsonlRpc, RpcError, type Command, type Params } from "./rpc.ts";
-import { formatTurnPrompt, NativeSessionActiveWriterError, NativeSessionReferencedError, NativeSessionUnavailableError, Session, type HarnessDriver, type HarnessSession, type HistoryItem, type LoginOptions, type Model, type NativeTranscriptTurn, type PermissionMode, type Probe, type SessionOpenOptions, type TurnInput } from "./session.ts";
+import { formatTurnPrompt, NativeSessionActiveWriterError, NativeSessionReferencedError, NativeSessionUnavailableError, Session, type HarnessDriver, type HarnessSession, type HistoryItem, type LoginOptions, type Model, type PermissionMode, type Probe, type SessionOpenOptions, type TurnInput } from "./session.ts";
 
 const thread = z.object({ thread: z.object({ id: z.string().min(1) }) });
 const status = z.object({
@@ -27,15 +27,6 @@ const userQuestions = z.array(z.object({
   id: z.string(), question: z.string(), isOther: z.boolean().optional(), isSecret: z.boolean().optional(),
   options: z.array(z.object({ label: z.string() })).nullish(),
 }));
-const historyPage = z.object({
-  data: z.array(z.object({
-    id: z.string(), status: z.string(),
-    startedAt: z.number().nullish(), completedAt: z.number().nullish(),
-    items: z.array(z.looseObject({ type: z.string() })),
-  })),
-  nextCursor: z.string().nullish(),
-});
-const userText = z.array(z.object({ type: z.string(), text: z.string().optional() }));
 const agentMessageSeparator = "\n\n";
 function missingThread(error: unknown): boolean {
   return error instanceof RpcError && error.code === -32600 &&
@@ -228,60 +219,6 @@ export class CodexDriver implements HarnessDriver {
       if (cursor) pages.add(cursor);
     } while (cursor);
     return match;
-  }
-
-  async readNativeHistory(cwd: string, nativeSessionId: string): Promise<NativeTranscriptTurn[]> {
-    const rpc = await this.#connect(cwd);
-    const turns: NativeTranscriptTurn[] = [];
-    const cursors = new Set<string>();
-    let cursor: string | null | undefined;
-    try {
-      do {
-        const page = historyPage.parse(await rpc.request("thread/turns/list", {
-          // Full pages can contain image data URLs. Keep Baton image turns below the RPC frame limit.
-          threadId: nativeSessionId, cursor, limit: 2, sortDirection: "asc", itemsView: "full",
-        }));
-        for (const native of page.data) {
-          if (native.status === "inProgress") throw new Error("Finish the running turn in Codex before syncing it.");
-          if (native.status !== "completed") continue;
-          const prompts: string[] = [];
-          const messages: string[] = [];
-          const steerOffsets: NonNullable<NativeTranscriptTurn["steerOffsets"]> = [];
-          let answerLength = 0;
-          for (const item of native.items) {
-            if (item.type === "userMessage") {
-              const texts = userText.parse(item.content).filter(({ type }) => type === "text").map(({ text }) => text ?? "");
-              if (!texts.length) continue;
-              if (prompts.length) steerOffsets.push({ prompt: texts.join("\n"), answerOffset: answerLength });
-              prompts.push(...texts);
-            } else if (item.type === "agentMessage") {
-              const text = z.string().parse(item.text);
-              if (!text) continue;
-              answerLength += text.length + (messages.length ? agentMessageSeparator.length : 0);
-              messages.push(text);
-            }
-          }
-          const prompt = prompts.join("\n");
-          const answer = messages.join(agentMessageSeparator);
-          if (prompt.trim() && answer.trim()) turns.push({
-            key: native.id, prompt, answer,
-            ...(messages.length > 1 && { legacyJoinedAnswer: messages.join("") }),
-            ...(steerOffsets.length && { steerOffsets }),
-            createdAt: native.startedAt == null ? undefined : native.startedAt * 1_000,
-            completedAt: native.completedAt == null ? undefined : native.completedAt * 1_000,
-          });
-        }
-        cursor = page.nextCursor;
-        if (cursor && cursors.has(cursor)) throw new Error("Codex repeated a conversation history page.");
-        if (cursor) cursors.add(cursor);
-      } while (cursor);
-      return turns;
-    } catch (error) {
-      if (missingThread(error)) throw new NativeSessionUnavailableError(String(error));
-      throw error;
-    } finally {
-      await rpc.close();
-    }
   }
 
   async deleteNativeSession(cwd: string, nativeSessionId: string): Promise<void> {
