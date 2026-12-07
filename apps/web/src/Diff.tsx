@@ -1,19 +1,44 @@
 import { lazy, Suspense, useEffect, useState } from "react";
-import { CodeXml, Copy, FileCode2, GitCompareArrows, PanelRightClose } from "lucide-react";
-import { Button, IconButton, SegmentedControl, Select, Tooltip } from "./components/ui/Controls.tsx";
+import { isTauri } from "@tauri-apps/api/core";
+import { PanelResize } from "./PanelResize.tsx";
+import { CodeXml, ExternalLink, Maximize2, Minimize2, Copy, FileCode2, GitCompareArrows, PanelRightClose } from "lucide-react";
+import { Button, IconButton, Input, SegmentedControl, Select, Tooltip } from "./components/ui/Controls.tsx";
 import { useCopy } from "./components/ui/Feedback.tsx";
 import { api } from "./client.ts";
 import type { Change, TurnVariantSummary, VariantDiff } from "./types.ts";
 import { providerName } from "./types.ts";
 
-export function totals(changes: Change[]) {
-  return changes.reduce((result, file) => ({
-    additions: result.additions + file.additions, deletions: result.deletions + file.deletions,
-  }), { additions: 0, deletions: 0 });
-}
+import { Stat, totals } from "./diff-stats.tsx";
 
-export function Stat({ additions, deletions }: { additions: number; deletions: number }) {
-  return <span className="stat"><span className="added">+{additions}</span><span className="deleted">−{deletions}</span></span>;
+type CachedDiff = { value: Promise<Change[] | VariantDiff>; bytes: number };
+const diffCache = new Map<string, CachedDiff>();
+const changeBytes = (changes: Change[]) => changes.reduce((total, { path, patch }) => total + (path.length + patch.length) * 2 + 64, 0);
+function loadDiff(key: string, query: string) {
+  const cached = diffCache.get(key);
+  if (cached) {
+    diffCache.delete(key);
+    diffCache.set(key, cached);
+    return cached.value;
+  }
+  const entry: CachedDiff = {
+    bytes: 0,
+    value: api<Change[] | VariantDiff>(`/diff?${query}`).then((data) => {
+      entry.bytes = Array.isArray(data) ? changeBytes(data) : changeBytes(data.left) + changeBytes(data.right) + changeBytes(data.divergence);
+      let size = [...diffCache.values()].reduce((total, cached) => total + cached.bytes, 0);
+      for (const [oldest, cached] of diffCache) {
+        if (size <= 8 * 1024 * 1024) break;
+        size -= cached.bytes;
+        diffCache.delete(oldest);
+      }
+      return data;
+    }).catch((error) => {
+      if (diffCache.get(key) === entry) diffCache.delete(key);
+      throw error;
+    }),
+  };
+  diffCache.set(key, entry);
+  if (diffCache.size > 24) diffCache.delete(diffCache.keys().next().value!);
+  return entry.value;
 }
 
 const PatchPreview = lazy(() => import("./PatchPreview.tsx"));
@@ -21,7 +46,7 @@ const viewOptions = [
   { value: "divergence", label: "A vs B" }, { value: "left", label: "A vs Base" }, { value: "right", label: "B vs Base" },
 ] as const;
 
-export function Diff({ changes, turnId, threadId, leafId, checkpoint, initialScope, variants, initialLeft, apply, close, overlay }: {
+export function Diff({ changes, turnId, threadId, leafId, checkpoint, initialScope, variants, initialLeft, apply, close, overlay, width, resize, displaySplit, expanded, toggleExpanded }: {
   changes: Change[];
   turnId?: string;
   threadId: string;
@@ -33,6 +58,11 @@ export function Diff({ changes, turnId, threadId, leafId, checkpoint, initialSco
   apply?: (id: string) => void;
   close: () => void;
   overlay: boolean;
+  width: number;
+  resize: (width: number) => void;
+  displaySplit: (split: boolean) => void;
+  expanded: boolean;
+  toggleExpanded: () => void;
 }) {
   const candidates = variants?.filter(({ canCompare }) => canCompare) ?? [];
   const [left, setLeft] = useState(() => candidates.find(({ id }) => id === initialLeft)?.id ?? candidates[0]?.id);
@@ -41,24 +71,27 @@ export function Diff({ changes, turnId, threadId, leafId, checkpoint, initialSco
   const [comparison, setComparison] = useState<(typeof viewOptions)[number]["value"]>("divergence");
   const [style, setStyle] = useState<"unified" | "split">("unified");
   const [path, setPath] = useState<string>();
+  const [filter, setFilter] = useState("");
   const [result, setResult] = useState<{ key: string; data: Change[] | VariantDiff }>();
   const [full, setFull] = useState<{ key: string; patch: string }>();
   const [error, setError] = useState("");
-  const [loadingPatch, setLoadingPatch] = useState<string>();
+  const [patchError, setPatchError] = useState<{ key: string; text: string }>();
+  const [retryPatch, setRetryPatch] = useState(0);
   const copy = useCopy();
   const comparing = !!variants && !!left && !!right;
   const cumulative = !comparing && (scope === "thread" || !turnId);
   const threadQuery = `threadId=${threadId}` + (leafId ? `&leafId=${leafId}` : "");
   const query = comparing ? `left=${left}&right=${right}` : cumulative ? threadQuery : `turnId=${turnId}`;
-  const queryKey = cumulative && !leafId ? `${query}:${checkpoint ?? ""}` : query;
+  const queryKey = `${query}:${checkpoint ?? ""}`;
   const needsQuery = comparing || cumulative;
   const current = result?.key === queryKey ? result.data : undefined;
   const files = needsQuery
     ? Array.isArray(current) ? current : current?.[comparison] ?? []
     : changes;
-  const chosen = files.find((file) => file.path === path) ?? files[0];
+  const matching = filter.trim() ? files.filter(({ path }) => path.toLowerCase().includes(filter.trim().toLowerCase())) : files;
+  const chosen = matching.find((file) => file.path === path) ?? matching[0];
   const patchKey = `${queryKey}&file=${encodeURIComponent(chosen?.path ?? "")}#${comparison}`;
-  const patch = full?.key === patchKey ? full.patch : chosen?.patch;
+  const patch = full?.key === patchKey ? full.patch : undefined;
   const chosenName = chosen?.path.split("/").pop();
   const options = candidates.map(({ id, modelLabel, provider, applied }, index) => ({
     value: id, label: `${providerName[provider]} · ${modelLabel} · #${index + 1}${applied ? " ✓" : ""}`,
@@ -68,7 +101,7 @@ export function Diff({ changes, turnId, threadId, leafId, checkpoint, initialSco
     if (!needsQuery) return;
     let cancelled = false;
     setError("");
-    void api<Change[] | VariantDiff>(`/diff?${query}`).then((data) => {
+    void loadDiff(queryKey, `${query}&statsOnly=1`).then((data) => {
       if (!cancelled) setResult({ key: queryKey, data });
     }).catch((failure: unknown) => {
       if (!cancelled) setError(failure instanceof Error ? failure.message : String(failure));
@@ -76,19 +109,38 @@ export function Diff({ changes, turnId, threadId, leafId, checkpoint, initialSco
     return () => { cancelled = true; };
   }, [needsQuery, query, queryKey]);
 
-  async function loadPatch(file: string) {
-    setLoadingPatch(patchKey);
-    setError("");
-    try {
-      const data = await api<Change[] | VariantDiff>(`/diff?${query}&file=${encodeURIComponent(file)}`);
-      setFull({ key: patchKey, patch: (Array.isArray(data) ? data : data[comparison])[0]?.patch ?? "" });
-    } catch (failure) { setError(failure instanceof Error ? failure.message : String(failure)); }
-    finally { setLoadingPatch((active) => active === patchKey ? undefined : active); }
-  }
+  const file = chosen?.path;
+  const binary = chosen?.binary;
+  useEffect(() => {
+    if (!file || binary) return;
+    let cancelled = false;
+    setPatchError(undefined);
+    const mode = comparing ? `&comparison=${comparison}` : "";
+    const request = `${query}&file=${encodeURIComponent(file)}${mode}`;
+    void loadDiff(`${queryKey}&file=${encodeURIComponent(file)}${mode}`, request).then((data) => {
+      if (!cancelled) setFull({ key: patchKey, patch: (Array.isArray(data) ? data : data[comparison])[0]?.patch ?? "" });
+    }).catch((failure) => {
+      if (!cancelled) setPatchError({ key: patchKey, text: failure instanceof Error ? failure.message : String(failure) });
+    });
+    return () => { cancelled = true; };
+  }, [binary, comparing, comparison, file, patchKey, query, queryKey, retryPatch]);
 
-  return <aside className="diff-panel" aria-label="Git changes">
+  return <aside className="diff-panel" aria-label="Git changes" onKeyDown={(event) => {
+    if (event.defaultPrevented || event.metaKey || event.ctrlKey || event.altKey ||
+      (event.target instanceof Element && event.target.closest("input, textarea, select, [contenteditable]"))) return;
+    if (event.key !== "j" && event.key !== "k") return;
+    const index = matching.findIndex((file) => file === chosen);
+    const next = matching[index + (event.key === "j" ? 1 : -1)];
+    if (!next) return;
+    event.preventDefault();
+    setPath(next.path);
+  }}>
+    {!expanded && <PanelResize panel="diff" width={width} update={resize} />}
     <header className="diff-header" data-tauri-drag-region={overlay ? "deep" : undefined}>
       <div className="diff-title"><GitCompareArrows size={17} /><h2>Changes</h2><span className="count">{files.length}</span></div>
+      <IconButton onClick={toggleExpanded} label={expanded ? "Restore changes width" : "Expand changes"}>
+        {expanded ? <Minimize2 size={16} /> : <Maximize2 size={16} />}
+      </IconButton>
       <IconButton onClick={close} label="Close changes"><PanelRightClose size={17} /></IconButton>
     </header>
     <div className="diff-toolbar diff-modes">
@@ -100,37 +152,48 @@ export function Diff({ changes, turnId, threadId, leafId, checkpoint, initialSco
         options={[{ value: "turn", label: "Turn changes" }, { value: "thread", label: "All thread changes" }]} onChange={setScope} />}
     </div>
     {error && <p className="patch-empty" role="alert">{error}</p>}
+    {!!files.length && <div className="diff-filter"><Input aria-label="Filter changed files" placeholder="Filter files…"
+      value={filter} onChange={(event) => setFilter(event.target.value)} /></div>}
     {chosen ? <>
       <div className="files">
         <div className="files-top"><span>Changed files</span><Stat {...totals(files)} /></div>
-        {files.map((file) => {
+        {matching.map((file) => {
           const segments = file.path.split("/");
           const name = segments.pop();
           return <Tooltip key={file.path} text={file.path}><button type="button" className={file.path === chosen.path ? "file-row picked" : "file-row"}
             aria-pressed={file.path === chosen.path} onClick={() => setPath(file.path)}>
             <FileCode2 size={16} className="file-icon" />
             <span className="file-label"><strong>{name}</strong>{segments.length > 0 && <small>{segments.join("/")}</small>}</span>
+            {file.status && <span className="file-status" data-status={file.status}
+              title={{ A: "Added", M: "Modified", D: "Deleted" }[file.status]}>{file.status}</span>}
             <Stat {...file} />
           </button></Tooltip>;
         })}
       </div>
       {!!patch && <div className="diff-toolbar">
         {/^@@ /m.test(patch) && <SegmentedControl label="Diff layout" value={style}
-          options={[{ value: "unified", label: "Unified" }, { value: "split", label: "Split" }]} onChange={setStyle} />}
+          options={[{ value: "unified", label: "Unified" }, { value: "split", label: "Split" }]} onChange={(layout) => { setStyle(layout); displaySplit(layout === "split"); }} />}
         <IconButton label="Copy patch" onClick={() => void copy(patch, "Patch copied")}><Copy size={15} /></IconButton>
       </div>}
       <div className="patch">
-        <div className="patch-title"><CodeXml size={15} /><span>{chosenName}</span></div>
+        <div className="patch-title"><CodeXml size={15} /><span>{chosenName}</span>
+          {isTauri() && chosen.status !== "D" && !patch?.includes("\ndeleted file mode ") && <IconButton label="Open file in editor" onClick={() => {
+            const href = "./" + chosen.path.split("/").map(encodeURIComponent).join("/");
+            void api("/open-link", { href, threadId }).catch((failure) => setError(String(failure)));
+          }}><ExternalLink size={14} /></IconButton>}
+        </div>
         {!!patch && /^@@ /m.test(patch)
           ? <div className="patch-scroll" tabIndex={0} aria-label={`Patch for ${chosen.path}`}>
             <Suspense fallback={<p className="patch-empty">Loading diff…</p>}><PatchPreview patch={patch} style={style} /></Suspense>
           </div>
           : patch ? <pre className="patch-empty patch-scroll" tabIndex={0}>{patch.trimEnd()}</pre>
           : chosen.binary ? <p className="patch-empty">Binary file changed.</p>
-          : <div className="patch-empty"><Button loading={loadingPatch === patchKey} onClick={() => void loadPatch(chosen.path)}>Load full patch</Button></div>}
+          : patchError?.key === patchKey ? <div className="patch-empty" role="alert">
+            <p>{patchError.text}</p><Button onClick={() => setRetryPatch((retry) => retry + 1)}>Retry</Button>
+          </div> : <p className="patch-empty" role="status">{patch === "" ? "No text patch." : "Loading patch…"}</p>}
       </div>
     </> : !error && <div className="diff-empty"><GitCompareArrows size={27} />
-      <strong>{needsQuery && !current ? "Loading changes…" : "No file changes"}</strong>
+      <strong>{needsQuery && !current ? "Loading changes…" : files.length ? "No matching files" : "No file changes"}</strong>
     </div>}
     {comparing && <footer className="diff-actions">
       <span>{variants?.find(({ applied }) => applied)?.modelLabel ?? "Another branch"} applied</span>

@@ -1,19 +1,18 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { memo, useCallback, useEffect, useEffectEvent, lazy, Suspense, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import type { PermissionMode, Quota } from "@baton/harness";
 import { isTauri } from "@tauri-apps/api/core";
 import { open as pickFolder } from "@tauri-apps/plugin-dialog";
 import { getCurrentWindow } from "@tauri-apps/api/window";
-import { ChevronDown, ChevronRight, FolderGit2, FolderOpen, GitBranch, GitCompareArrows, History, LoaderCircle, MessageSquare, PanelLeftClose, PanelLeftOpen, Plus, Settings2, Trash2, X } from "lucide-react";
+import { ChevronDown, ChevronRight, ShieldAlert, Pencil, FolderGit2, FolderOpen, GitBranch, GitCompareArrows, History, LoaderCircle, MessageSquare, PanelLeftClose, PanelLeftOpen, Plus, Settings2, Trash2, X } from "lucide-react";
 import { api, ApiError, streamTurn } from "./client.ts";
 import { Composer, reasoningEffort, selectedModel, type ModelSelection } from "./Composer.tsx";
 import { BatonMark, Conversation, ProviderMark, type PendingTurn } from "./Conversation.tsx";
-import { Diff, Stat, totals } from "./Diff.tsx";
+import { Stat, totals } from "./diff-stats.tsx";
+import { CommandPalette, matchesSearch } from "./CommandPalette.tsx";
+import { PanelResize } from "./PanelResize.tsx";
 import { Button, IconButton, Input, Tooltip } from "./components/ui/Controls.tsx";
 import { Dialog, DialogClose } from "./components/ui/Overlays.tsx";
 import { useCopy, useNotify } from "./components/ui/Feedback.tsx";
-import { RerunDialog } from "./RerunDialog.tsx";
-import { NativeSessions } from "./NativeSessions.tsx";
-import { Settings } from "./Settings.tsx";
 import { encodeAttachment, maxAttachmentBytes, maxAttachments } from "./attachments.ts";
 import { fileImageType, maxImageBytes } from "./images.ts";
 import { routePrompt } from "./mentions.ts";
@@ -21,9 +20,60 @@ import { shellWord } from "./shell.ts";
 import type { Catalog, Change, ConversationWidth, Interaction, Opened, Project, ProjectDeletion, Provider, QueueMode, Thread, ThreadReadState, ThreadView, Turn, TurnVariantSummary, Workspace, WorkspaceChange } from "./types.ts";
 import { providerIds, updateCommand } from "./types.ts";
 
+const Diff = lazy(() => import("./Diff.tsx").then(({ Diff }) => ({ default: Diff })));
+const RerunDialog = lazy(() => import("./RerunDialog.tsx").then(({ RerunDialog }) => ({ default: RerunDialog })));
+const NativeSessions = lazy(() => import("./NativeSessions.tsx").then(({ NativeSessions }) => ({ default: NativeSessions })));
+const Settings = lazy(() => import("./Settings.tsx").then(({ Settings }) => ({ default: Settings })));
+
 const empty: Workspace = { projects: [], threads: [] };
 const lastThread = "baton.lastThread";
 const noTurns: Turn[] = [];
+const noFiles: File[] = [];
+const noJobs: OutgoingTurn[] = [];
+
+function storedWidth(key: string, fallback: number, min: number, max: number) {
+  const width = Number(localStorage.getItem(key));
+  return width >= min && width <= max ? width : fallback;
+}
+
+function storedSelection(key: string): ModelSelection | undefined {
+  try {
+    const value = JSON.parse(localStorage.getItem(key) ?? "null") as ModelSelection | null;
+    if (value && providerIds.includes(value.provider) && typeof value.model === "string" &&
+      (value.reasoning === undefined || typeof value.reasoning === "string")) return value;
+  } catch { /* Ignore a damaged preference. */ }
+}
+
+function useLatestCallback<Args extends unknown[], Result>(callback: (...args: Args) => Result) {
+  const latest = useRef(callback);
+  useLayoutEffect(() => { latest.current = callback; });
+  return useCallback((...args: Args) => latest.current(...args), []);
+}
+
+function createDrafts() {
+  const values = new Map<string, string>();
+  const listeners = new Set<() => void>();
+  return {
+    get: (id: string) => values.get(id) ?? "",
+    set(id: string, value: string) {
+      if ((values.get(id) ?? "") === value) return;
+      if (value) values.set(id, value);
+      else values.delete(id);
+      listeners.forEach((listener) => listener());
+    },
+    subscribe(listener: () => void) {
+      listeners.add(listener);
+      return () => { listeners.delete(listener); };
+    },
+  };
+}
+
+function ThreadComposer({ drafts, threadId, ...props }: Omit<React.ComponentProps<typeof Composer>, "draft" | "setDraft"> & {
+  drafts: ReturnType<typeof createDrafts>; threadId: string;
+}) {
+  const draft = useSyncExternalStore(drafts.subscribe, () => drafts.get(threadId));
+  return <Composer {...props} draft={draft} setDraft={(value) => drafts.set(threadId, value)} />;
+}
 const emptyThread: Thread = { id: "", projectId: null, title: "" };
 const message = (error: unknown) => error instanceof Error ? error.message : String(error);
 const mac = /Mac/.test(navigator.platform);
@@ -115,7 +165,7 @@ function UnreadBadge({ count }: { count: number }) {
   return count > 0 ? <span className="unread-badge" role="status" aria-label={unreadLabel(count)} title={unreadLabel(count)}>{count}</span> : null;
 }
 
-function Sidebar({ workspace, current, collapsed, overlay, toggle, pick, open, newThread, runs, unread, unreadTotal, deleting, deleteThread, confirmDeleteProject, openSettings }: {
+const Sidebar = memo(function Sidebar({ workspace, current, collapsed, overlay, toggle, pick, open, newThread, runs, unread, unreadTotal, deleting, deleteThread, confirmDeleteProject, openSettings, width, resize, rename, updateReady }: {
   workspace: Workspace;
   current: Thread;
   collapsed: boolean;
@@ -131,7 +181,12 @@ function Sidebar({ workspace, current, collapsed, overlay, toggle, pick, open, n
   deleteThread: (thread: Thread) => void;
   confirmDeleteProject: (project: Project) => void;
   openSettings: () => void;
+  rename: (thread: Thread) => void;
+  updateReady: boolean;
+  width: number;
+  resize: (width: number) => void;
 }) {
+  const [filter, setFilter] = useState("");
   const [closedGroups, setClosedGroups] = useState<Thread["projectId"][]>([]);
   useEffect(() => {
     setClosedGroups((groups) => groups.includes(current.projectId) ? groups.filter((id) => id !== current.projectId) : groups);
@@ -139,9 +194,13 @@ function Sidebar({ workspace, current, collapsed, overlay, toggle, pick, open, n
 
   function group(project?: Project) {
     const id = project?.id ?? null;
-    const threads = workspace.threads.filter((thread) => thread.projectId === id);
-    const expanded = !closedGroups.includes(id);
+    const allThreads = workspace.threads.filter((thread) => thread.projectId === id);
     const name = project?.name ?? "No project";
+    const searching = !!filter.trim();
+    const threads = allThreads.filter(({ title }) => matchesSearch(`${title} ${name}`, filter))
+      .sort((a, b) => (b.lastActivityAt ?? 0) - (a.lastActivityAt ?? 0));
+    if (searching && !threads.length) return null;
+    const expanded = searching || !closedGroups.includes(id);
     const groupUnread = expanded ? 0 : threads.reduce((total, thread) => total + (unread[thread.id] ?? 0), 0);
     const icon = project ? <FolderGit2 size={15} /> : <MessageSquare size={15} />;
     return <div className="project" key={id ?? "standalone"}>
@@ -155,22 +214,27 @@ function Sidebar({ workspace, current, collapsed, overlay, toggle, pick, open, n
         <IconButton className="project-new" label={project ? `New thread in ${name}` : "New thread without a project"}
           onClick={() => newThread(id)}><Plus size={15} /></IconButton>
         {project && <IconButton className="project-delete" label={`Delete project “${name}”`}
-          disabled={deleting !== null || threads.some((thread) => thread.id in runs)} onClick={() => confirmDeleteProject(project)}>
+          disabled={deleting !== null || allThreads.some((thread) => thread.id in runs)} onClick={() => confirmDeleteProject(project)}>
           <Trash2 size={15} aria-hidden="true" />
         </IconButton>}
       </div>
       {expanded && <div className="thread-list">
         {threads.map((thread) => {
           const count = unread[thread.id] ?? 0;
-          const label = count ? `${thread.title}, ${unreadLabel(count)}` : thread.title;
+          const run = runs[thread.id];
+          const waiting = !!(run && "requests" in run && run.requests.length);
+          const label = [thread.title, waiting ? "Waiting for approval or input" : run ? "Running" : "",
+            count ? unreadLabel(count) : ""].filter(Boolean).join(", ");
           return <div className="thread-row" key={thread.id}>
             <Tooltip text={label}><button type="button" className="thread-button" onClick={() => pick(thread)}
               data-unread={count > 0 || undefined} aria-label={label}
               aria-current={current.id === thread.id ? "page" : undefined}>
-              {thread.id in runs && <LoaderCircle className="spin" size={14} />}
+              {waiting ? <ShieldAlert className="waiting-state" size={14} /> : run && <LoaderCircle className="spin" size={14} />}
               <span>{thread.title}</span>
               {count > 0 && <span className="unread-dot" aria-hidden="true" />}
             </button></Tooltip>
+            <IconButton className="thread-rename" label={`Rename “${thread.title}”`}
+              disabled={deleting !== null} onClick={() => rename(thread)}><Pencil size={13} /></IconButton>
             {!(thread.id in runs) && <IconButton className="thread-delete"
               label={`Permanently delete “${thread.title}”`}
               tooltip="Delete this thread and linked Codex or Antigravity conversations"
@@ -194,6 +258,8 @@ function Sidebar({ workspace, current, collapsed, overlay, toggle, pick, open, n
       <button className="sidebar-action" onClick={() => newThread()}><Plus size={17} /><span>New thread</span><kbd>{modifier}N</kbd></button>
       <button className="sidebar-action" onClick={open}><FolderOpen size={17} /><span>Open project</span><kbd>{modifier}O</kbd></button>
     </div>
+    <div className="sidebar-filter"><Input aria-label="Search threads" placeholder="Search threads…" value={filter}
+      onChange={(event) => setFilter(event.target.value)} /></div>
     <div className="project-list">
       {workspace.threads.some((thread) => thread.projectId === null) && group()}
       {!!workspace.projects.length && <div className="sidebar-heading">Projects</div>}
@@ -201,32 +267,43 @@ function Sidebar({ workspace, current, collapsed, overlay, toggle, pick, open, n
     </div>
     <div className="sidebar-footer">
       <Tooltip text="Settings" shortcut={shortcut(",")}><button className="sidebar-action local-state" onClick={openSettings} aria-label="Open settings">
-        <span className="local-dot" aria-hidden="true"></span><span>Local workspace</span><Settings2 size={16} />
+        <span className="local-dot" aria-hidden="true"></span><span>Local workspace</span>{updateReady && <span className="unread-dot" aria-label="Update available" />}<Settings2 size={16} />
       </button></Tooltip>
     </div>
+    <PanelResize panel="sidebar" width={width} update={resize} />
   </nav>;
-}
+});
 
 export function App() {
   const [workspace, setWorkspace] = useState<Workspace>(empty);
   const [selected, setSelected] = useState("");
+  const recordVisits = useRef(new Map<string, true>());
   const [records, setRecords] = useState<Record<string, Turn[]>>({});
   const [threadNotifications, setThreadNotifications] = useState<Record<string, ThreadReadState>>({});
   const [foreground, setForeground] = useState(windowIsForeground);
   const foregroundRef = useRef(foreground);
   const [detachedRoots, setDetachedRoots] = useState<Record<string, TurnVariantSummary[]>>({});
-  const [drafts, setDrafts] = useState<Record<string, string>>({});
+  const [drafts] = useState(createDrafts);
   const [fileDrafts, setFileDrafts] = useState<Record<string, File[]>>({});
   const fileDraftsRef = useRef(fileDrafts);
-  const [model, setModel] = useState<ModelSelection>({ provider: "codex", model: "" });
+  const [model, setModel] = useState<ModelSelection>(() => storedSelection("baton.model") ?? { provider: "codex", model: "" });
+  const disclosures = useRef(new Map<string, boolean>());
+  const readingPositions = useRef(new Map<string, number>());
+  const [sidebarWidth, setSidebarWidth] = useState(() => storedWidth("baton.sidebarWidth", 260, 180, 440));
+  const [diffWidth, setDiffWidth] = useState(() => storedWidth("baton.diffWidth", 440, 320, 900));
+  const [wideDiff, setWideDiff] = useState(false);
+  const [manualDiff, setManualDiff] = useState(false);
+  const [expandedDiff, setExpandedDiff] = useState(false);
   const [permissionMode, setPermissionMode] = useState<PermissionMode | null>(null);
   const [queueMode, setQueueMode] = useState<QueueMode | null>(null);
   const [conversationWidth, setConversationWidth] = useState<ConversationWidth>();
-  const [catalog, setCatalog] = useState<{ id: Thread["projectId"]; value: Catalog }>();
+  const [models, setCatalog] = useState<Catalog>();
+  const [loadedProviders, setLoadedProviders] = useState<Partial<Record<Provider, boolean>>>({});
   const [modelRevision, setModelRevision] = useState(0);
   const [quotas, setQuotas] = useState<Partial<Record<Provider, Quota>>>({});
+  const quotaAt = useRef<Partial<Record<Provider, number>>>({});
   const quotaRequests = useRef<Partial<Record<Provider, symbol>>>({});
-  const [collapsed, setCollapsed] = useState(() => window.innerWidth < 720);
+  const [collapsed, setCollapsed] = useState(() => window.innerWidth < 720 || localStorage.getItem("baton.sidebarCollapsed") === "1");
   const [drawer, setDrawer] = useState<string | null>(null);
   const [threadStats, setThreadStats] = useState<{ key: string; totals: ReturnType<typeof totals> }>();
   const [comparison, setComparison] = useState<TurnVariantSummary[]>();
@@ -239,6 +316,13 @@ export function App() {
   const notify = useNotify();
   const copy = useCopy();
   const [dialog, setDialog] = useState(false);
+  const [paletteOpen, setPaletteOpen] = useState(false);
+  const [findOpen, setFindOpen] = useState(false);
+  const [renameTarget, setRenameTarget] = useState<Thread>();
+  const [renameValue, setRenameValue] = useState("");
+  const [renaming, setRenaming] = useState(false);
+  const [renameError, setRenameError] = useState("");
+  const [updateReady, setUpdateReady] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [nativeThread, setNativeThread] = useState<string | null>(null);
   const [error, setError] = useState("");
@@ -266,25 +350,25 @@ export function App() {
   const sending = !!sendState;
   const run = sendState && "turnId" in sendState ? sendState : undefined;
   const pending = sendState && "pending" in sendState ? sendState.pending : undefined;
-  const queued = queues[current.id] ?? [];
+  const queued = queues[current.id] ?? noJobs;
   const steeringId = steeringIds[current.id];
   const deletingCurrent = deleting === current.id || (projectId !== null && deleting === projectId);
   const branchLocked = sending || queued.length > 0 || deletingCurrent || moving === current.id || branchPending;
   const branchPreview = preview?.threadId === current.id ? preview : undefined;
   const composerLocked = deletingCurrent || moving === current.id || !records[current.id] || !!branchPreview || branchPending;
-  const draft = drafts[current.id] ?? "";
-  const routedDraft = routePrompt(draft.trim());
-  const quotaProvider = routedDraft.provider ?? model.provider;
-  const draftFiles = fileDrafts[current.id] ?? [];
-  const setDraft = (value: string) => setDrafts((state) => ({ ...state, [current.id]: value }));
+  const draftProvider = useSyncExternalStore(drafts.subscribe, () => routePrompt(drafts.get(current.id).trim()).provider);
+  const hasDraftPrompt = useSyncExternalStore(drafts.subscribe, () => !!routePrompt(drafts.get(current.id).trim()).prompt);
+  const quotaProvider = draftProvider ?? model.provider;
+  const draftFiles = fileDrafts[current.id] ?? noFiles;
   const setSendError = (value: string) => setSendErrors((state) => ({ ...state, [current.id]: value }));
   const visibleError = error || sendErrors[current.id];
-  const models = catalog?.id === projectId ? catalog.value : undefined;
-  const turns = records[current.id] ?? noTurns;
+  const record = records[current.id];
+  const hasRecord = !!record;
+  const turns = record ?? noTurns;
   const displayedTurns = branchPreview?.view.turns ?? turns;
-  const canSteerDraft = !!(run?.steerable && routedDraft.prompt && !draftFiles.length
-    && (!routedDraft.provider || routedDraft.provider === run.provider));
-  const steerByDefault = queueMode === "steer" && canSteerDraft && (routedDraft.provider ?? model.provider) === run?.provider
+  const canSteerDraft = !!(run?.steerable && hasDraftPrompt && !draftFiles.length
+    && (!draftProvider || draftProvider === run.provider));
+  const steerByDefault = queueMode === "steer" && canSteerDraft && (draftProvider ?? model.provider) === run?.provider
     && (model.provider !== run.provider || !model.model || model.model === turns.at(-1)?.model);
   const queueing = sending || queued.length > 0;
   const latest = turns.findLast((turn) => turn.changes.length) ?? turns.at(-1);
@@ -292,11 +376,30 @@ export function App() {
   const checkpoint = turns.findLast(({ afterCheckpoint }) => !!afterCheckpoint)?.afterCheckpoint;
   const statsKey = `${current.id}:${checkpoint ?? ""}`;
   const overlay = mac && isTauri();
+  const refreshBranch = useLatestCallback((id: string) => {
+    void api<{ branch: string }>(`/projects/${id}/branch`).then(({ branch }) => {
+      setWorkspace((state) => state.projects.some((item) => item.id === id && item.branch !== branch)
+        ? { ...state, projects: state.projects.map((item) => item.id === id ? { ...item, branch } : item) } : state);
+    }).catch(() => {});
+  });
+  useEffect(() => {
+    if (projectId && foreground) refreshBranch(projectId);
+  }, [projectId, foreground, current.lastActivityAt, refreshBranch]);
+
+  useEffect(() => {
+    if (!isTauri()) return;
+    let cancelled = false;
+    const timer = setTimeout(() => {
+      void import("./DesktopUpdates.tsx").then(({ checkUpdateAvailable }) => checkUpdateAvailable())
+        .then((available) => { if (!cancelled) setUpdateReady(available); }).catch(() => {});
+    }, 8_000);
+    return () => { cancelled = true; clearTimeout(timer); };
+  }, []);
   const viewingThread = foreground && records[current.id] ? current.id : "";
-  const unread = Object.fromEntries(workspace.threads.filter(({ id }) => id !== viewingThread).map(({ id }) => {
+  const unread = useMemo(() => Object.fromEntries(workspace.threads.filter(({ id }) => id !== viewingThread).map(({ id }) => {
     const state = threadNotifications[id];
     return [id, state ? state.completed - state.read : 0];
-  }));
+  })), [workspace.threads, viewingThread, threadNotifications]);
   const unreadTotal = Object.values(unread).reduce((total, count) => total + count, 0);
 
   const mergeNotifications = useCallback((updates: Record<string, ThreadReadState>) => {
@@ -323,13 +426,13 @@ export function App() {
     };
     const visibility = () => {
       const visible = active && document.visibilityState === "visible";
+      if (foregroundRef.current === visible) return;
       foregroundRef.current = visible;
       setForeground(visible);
       if (visible) refresh();
     };
     const focus = () => { active = true; visibility(); };
     const blur = () => { active = false; visibility(); };
-    refresh();
     window.addEventListener("focus", focus);
     window.addEventListener("blur", blur);
     window.addEventListener("baton:focus", focus);
@@ -361,36 +464,34 @@ export function App() {
   }, [overlay, unreadTotal]);
 
   const refreshModels = useCallback(() => {
-    setCatalog(undefined);
+    setLoadedProviders({});
     quotaRequests.current = {};
+    quotaAt.current = {};
     setQuotas({});
     setModelRevision((value) => value + 1);
   }, []);
 
   const refreshQuota = useCallback(async (provider: Provider) => {
+    if (quotaRequests.current[provider] || Date.now() - (quotaAt.current[provider] ?? 0) < 120_000) return;
+    quotaAt.current[provider] = Date.now();
     const request = Symbol(provider);
     quotaRequests.current[provider] = request;
     const quota = await api<Quota>(`/providers/${provider}/quota`).catch(() => ({}));
-    if (quotaRequests.current[provider] === request) setQuotas((previous) => ({ ...previous, [provider]: quota }));
+    if (quotaRequests.current[provider] === request) {
+      delete quotaRequests.current[provider];
+      setQuotas((previous) => ({ ...previous, [provider]: quota }));
+    }
   }, []);
 
   useEffect(() => {
-    if (noThread) return;
+    if (noThread || !foreground) return;
     function refresh() {
       if (document.visibilityState === "visible") void refreshQuota(quotaProvider);
     }
     refresh();
     const timer = window.setInterval(refresh, 60_000);
-    window.addEventListener("focus", refresh);
-    window.addEventListener("baton:focus", refresh);
-    document.addEventListener("visibilitychange", refresh);
-    return () => {
-      window.clearInterval(timer);
-      window.removeEventListener("focus", refresh);
-      window.removeEventListener("baton:focus", refresh);
-      document.removeEventListener("visibilitychange", refresh);
-    };
-  }, [noThread, quotaProvider, modelRevision, refreshQuota]);
+    return () => window.clearInterval(timer);
+  }, [noThread, foreground, quotaProvider, modelRevision, refreshQuota]);
 
   const refreshPermission = useCallback(async () => {
     const request = ++permissionRequest.current;
@@ -402,42 +503,51 @@ export function App() {
     }
   }, []);
 
+  const hadForeground = useRef(foreground);
   useEffect(() => {
-    void refreshPermission();
-    window.addEventListener("focus", refreshPermission);
-    window.addEventListener("baton:focus", refreshPermission);
-    return () => {
-      permissionRequest.current++;
-      window.removeEventListener("focus", refreshPermission);
-      window.removeEventListener("baton:focus", refreshPermission);
-    };
-  }, [refreshPermission]);
+    if (foreground && !hadForeground.current) void refreshPermission();
+    hadForeground.current = foreground;
+  }, [foreground, refreshPermission]);
 
+  useEffect(() => { localStorage.setItem("baton.sidebarWidth", String(sidebarWidth)); }, [sidebarWidth]);
+  useEffect(() => { localStorage.setItem("baton.diffWidth", String(diffWidth)); }, [diffWidth]);
   useEffect(() => {
-    let cancelled = false;
-    void api<{ queueMode: QueueMode }>("/queue-mode").then(({ queueMode }) => {
-      if (!cancelled) setQueueMode((previous) => previous ?? queueMode);
-    }).catch(() => {});
-    void api<{ conversationWidth: ConversationWidth }>("/conversation-width").then(({ conversationWidth }) => {
-      if (!cancelled) setConversationWidth((previous) => previous ?? conversationWidth);
-    }).catch(() => {});
-    return () => { cancelled = true; };
-  }, []);
+    if (window.innerWidth >= 720) localStorage.setItem("baton.sidebarCollapsed", collapsed ? "1" : "0");
+  }, [collapsed]);
+
+  function chooseModel(selection: ModelSelection) {
+    setModel(selection);
+    localStorage.setItem("baton.model", JSON.stringify(selection));
+    if (current.id) localStorage.setItem(`baton.model.${current.id}`, JSON.stringify(selection));
+  }
 
   function setThread(thread: Thread) {
+    const visits = recordVisits.current;
+    visits.delete(thread.id);
+    visits.set(thread.id, true);
     previewRequest.current++;
     setPreview(undefined);
     setComparison(undefined);
+    setFindOpen(false);
     selectedThread.current = thread.id;
     setSelected(thread.id);
+    setModel(storedSelection(`baton.model.${thread.id}`) ?? storedSelection("baton.model")
+      ?? { provider: "codex", model: "" });
     localStorage.setItem(lastThread, thread.id);
   }
 
   useEffect(() => {
     let cancelled = false;
-    void api<Workspace>("").then((data) => {
+    void api<{
+      workspace: Workspace; notifications: Record<string, ThreadReadState>; permissionMode: PermissionMode;
+      queueMode: QueueMode; conversationWidth: ConversationWidth;
+    }>("/bootstrap").then(({ workspace: data, notifications, permissionMode, queueMode, conversationWidth }) => {
       if (cancelled) return;
       setWorkspace(data);
+      mergeNotifications(notifications);
+      setPermissionMode((previous) => previous ?? permissionMode);
+      setQueueMode((previous) => previous ?? queueMode);
+      setConversationWidth((previous) => previous ?? conversationWidth);
       const id = localStorage.getItem(lastThread);
       const thread = data.threads.find((thread) => thread.id === id) ?? data.threads[0];
       if (thread) setThread(thread);
@@ -450,7 +560,7 @@ export function App() {
   }
 
   useEffect(() => {
-    if (noThread || records[current.id]) return;
+    if (noThread || hasRecord) return;
     let cancelled = false;
     void api<ThreadView>(`/threads/${current.id}`).then((data) => {
       if (!cancelled) {
@@ -461,41 +571,73 @@ export function App() {
       if (!cancelled) setError(message(failure));
     });
     return () => { cancelled = true; };
-  }, [current.id, noThread, records]);
+  }, [current.id, noThread, hasRecord]);
 
   useEffect(() => {
-    if (noThread) return;
+    if (noThread || !hasRecord) return;
     let cancelled = false;
     void api<Change[]>(`/diff?threadId=${current.id}&statsOnly=1`).then((changes) => {
       if (!cancelled) setThreadStats(changes.length ? { key: statsKey, totals: totals(changes) } : undefined);
     }).catch(() => { if (!cancelled) setThreadStats(undefined); });
     return () => { cancelled = true; };
-  }, [current.id, noThread, statsKey]);
+  }, [current.id, hasRecord, noThread, statsKey]);
 
   useEffect(() => {
-    if (noThread || sending || !records[current.id]?.some(({ status }) => status === "running")) return;
+    const keep = new Set([...Array.from(recordVisits.current.keys()).slice(-8), current.id, ...Object.keys(runs)]);
+    recordVisits.current.forEach((_, id, visits) => { if (!keep.has(id)) visits.delete(id); });
+    setRecords((previous) => {
+      const ids = Object.keys(previous);
+      return ids.every((id) => keep.has(id)) ? previous
+        : Object.fromEntries(ids.filter((id) => keep.has(id)).map((id) => [id, previous[id]]));
+    });
+    setDetachedRoots((previous) => Object.keys(previous).every((id) => keep.has(id)) ? previous
+      : Object.fromEntries(Object.entries(previous).filter(([id]) => keep.has(id))));
+  }, [current.id, runs]);
+
+  const needsRunRefresh = !sending && turns.some(({ status }) => status === "running");
+  useEffect(() => {
+    if (noThread || !needsRunRefresh) return;
     let cancelled = false;
-    const refresh = setTimeout(() => {
+    let refresh: ReturnType<typeof setTimeout>;
+    const poll = () => {
       void api<ThreadView>(`/threads/${current.id}`).then(({ turns: data }) => {
-        if (!cancelled) setRecords((state) => ({ ...state, [current.id]: data }));
+        if (cancelled) return;
+        setRecords((state) => ({ ...state, [current.id]: data }));
+        if (data.some(({ status }) => status === "running")) refresh = setTimeout(poll, 1_000);
       }).catch((failure) => { if (!cancelled) setError(message(failure)); });
-    }, 1_000);
+    };
+    refresh = setTimeout(poll, 1_000);
     return () => { cancelled = true; clearTimeout(refresh); };
-  }, [current.id, noThread, records, sending]);
+  }, [current.id, noThread, needsRunRefresh]);
 
   useEffect(() => {
     if (noThread) return;
     let cancelled = false;
-    void api<Catalog>(projectId ? `/models?project=${projectId}` : "/models").then((value) => {
-      if (cancelled) return;
-      setCatalog({ id: projectId, value });
-      setModel((selection) => {
-        const other = providerIds.find((provider) => value[provider].enabled);
-        return !value[selection.provider].enabled && other ? { provider: other, model: "" } : selection;
-      });
-    }).catch((failure) => { if (!cancelled) setError(message(failure)); });
+    for (const provider of providerIds) {
+      const endpoint = `/models/${provider}${projectId ? `?project=${projectId}` : ""}`;
+      const stale = endpoint + (projectId ? "&stale=1" : "?stale=1");
+      let fresh = false;
+      function apply(status: Catalog[Provider]) {
+        if (cancelled) return;
+        setCatalog((previous) => {
+          const fallback = { enabled: true, models: [], available: false, signedIn: false };
+          return { ...(previous ?? { codex: fallback, antigravity: fallback, deepseek: fallback, claude: fallback }), [provider]: status };
+        });
+        setLoadedProviders((previous) => ({ ...previous, [provider]: true }));
+      }
+      void api<Catalog[Provider]>(stale).then((status) => { if (!fresh) apply(status); }).catch(() => {});
+      void api<Catalog[Provider]>(endpoint).then((status) => { fresh = true; apply(status); })
+        .catch((failure) => { if (!cancelled) setError(message(failure)); });
+    }
     return () => { cancelled = true; };
   }, [noThread, projectId, modelRevision]);
+
+  useEffect(() => {
+    if (models && !models[model.provider].enabled && loadedProviders[model.provider]) {
+      const other = providerIds.find((provider) => loadedProviders[provider] && models[provider].enabled);
+      if (other) setModel({ provider: other, model: "" });
+    }
+  }, [loadedProviders, model.provider, models]);
 
   function pick(thread: Thread) {
     setError("");
@@ -510,7 +652,6 @@ export function App() {
       threads: [result.thread, ...state.threads.filter((entry) => entry.id !== result.thread.id)],
     }));
     setDrawer(null);
-    setModel((value) => ({ provider: value.provider, model: "" }));
     setThread(result.thread);
     if (window.innerWidth < 720) setCollapsed(true);
   }
@@ -544,23 +685,42 @@ export function App() {
     )?.focus());
   }
 
-  useEffect(() => {
-    function shortcut(event: KeyboardEvent) {
+  const onShortcut = useEffectEvent((event: KeyboardEvent) => {
       if (event.defaultPrevented || event.repeat || event.isComposing || event.altKey ||
         !(mac ? event.metaKey && !event.ctrlKey : event.ctrlKey && !event.metaKey) ||
-        dialog || settingsOpen || nativeThread || projectToDelete) return;
+        dialog || settingsOpen || nativeThread || projectToDelete || paletteOpen || renameTarget || queueEdit || rerunTurn || confirmBranch) return;
       switch (event.code) {
+        case "KeyK": if (event.shiftKey) return; setPaletteOpen(true); break;
+        case "KeyD": if (event.shiftKey || noThread) return; toggleDiff(); break;
+        case "KeyF": if (event.shiftKey || noThread) return; setFindOpen(true); break;
+        case "KeyL":
+          if (event.shiftKey || noThread) return;
+          document.querySelector<HTMLTextAreaElement>(".composer textarea")?.focus();
+          break;
+        case "KeyM": if (!event.shiftKey || noThread) return; openModels(); break;
+        case "BracketLeft":
+        case "BracketRight": {
+          if (event.shiftKey || noThread) return;
+          const list = workspace.threads.toSorted((a, b) => (b.lastActivityAt ?? 0) - (a.lastActivityAt ?? 0));
+          const position = list.findIndex(({ id }) => id === current.id);
+          const next = list[position + (event.code === "BracketLeft" ? -1 : 1)];
+          if (next) pick(next);
+          break;
+        }
         case "KeyN": if (event.shiftKey) return; void newThread(); break;
         case "KeyO": if (event.shiftKey) return; setDialog(true); break;
         case "KeyS": if (!event.shiftKey) return; toggleSidebar(); break;
+        case "Period": if (!run || event.shiftKey) return; stopTurn(); break;
         case "Comma": if (event.shiftKey) return; setSettingsOpen(true); break;
         default: return;
       }
       event.preventDefault();
-    }
+  });
+  useEffect(() => {
+    const shortcut = (event: KeyboardEvent) => onShortcut(event);
     window.addEventListener("keydown", shortcut);
     return () => window.removeEventListener("keydown", shortcut);
-  });
+  }, []);
 
   function forgetThreadState(ids: Set<string>) {
     function keep<T>(state: Record<string, T>): Record<string, T> {
@@ -569,7 +729,13 @@ export function App() {
     setRecords(keep);
     setThreadNotifications(keep);
     setDetachedRoots(keep);
-    setDrafts(keep);
+    for (const id of ids) {
+      drafts.set(id, "");
+      readingPositions.current.delete(id);
+      for (const key of disclosures.current.keys()) if (key.startsWith(id + ":")) disclosures.current.delete(key);
+      localStorage.removeItem(`baton.model.${id}`);
+      recordVisits.current.delete(id);
+    }
     updateFileDrafts(keep);
     setSendErrors(keep);
     queueRef.current = keep(queueRef.current);
@@ -630,8 +796,7 @@ export function App() {
       setWorkspace((state) => ({ ...state, threads: state.threads.map((entry) => entry.id === thread.id ? thread : entry) }));
       if (selectedThread.current === thread.id) {
         setThread(thread);
-        setModel((value) => ({ provider: value.provider, model: "" }));
-      }
+          }
     } catch (failure) { setError(message(failure)); }
     finally { setMoving(null); }
   }
@@ -668,7 +833,7 @@ export function App() {
   }
 
   function send(retry?: { turn: Turn; nativeSessionId: string }) {
-    const text = retry?.turn.prompt ?? draft.trim();
+    const text = retry?.turn.prompt ?? drafts.get(current.id).trim();
     const sentFiles = retry ? [] : fileDraftsRef.current[current.id] ?? [];
     const hasFiles = retry ? !!(retry.turn.images?.length || retry.turn.attachments?.length) : sentFiles.length > 0;
     if (composerLocked || branchBusy.current || noThread || steering.current.has(current.id) || (!text && !hasFiles)) return;
@@ -713,11 +878,11 @@ export function App() {
         resumeCodexThread: retry?.nativeSessionId, retryTurnId: retry?.turn.id,
       },
     };
-    setModel(selection);
+    chooseModel(selection);
     setError("");
     setSendError("");
     if (!retry) {
-      setDraft("");
+      drafts.set(current.id, "");
       if (sentFiles.length) updateFileDrafts(({ [current.id]: sent, ...state }) => state);
     }
     if (queueing) updateQueue(current.id, (items) => [...items, job]);
@@ -726,14 +891,15 @@ export function App() {
 
   function steer(job?: OutgoingTurn) {
     const threadId = current.id;
-    const { prompt, provider } = job?.input ?? routedDraft;
+    const draft = drafts.get(threadId);
+    const { prompt, provider } = job?.input ?? routePrompt(draft.trim());
     if (!run?.steerable || (provider && provider !== run.provider) || !prompt || (job?.files ?? fileDraftsRef.current[threadId])?.length
       || steering.current.has(threadId) || composerLocked) return;
     setSendError("");
     setSteeringIds((state) => ({ ...state, [threadId]: job?.id ?? "draft" }));
     const task = api(`/turns/${run.turnId}/steer`, { prompt }).then(() => {
       if (job) updateQueue(threadId, (items) => items.filter(({ id }) => id !== job.id));
-      else setDrafts((state) => state[threadId] === draft ? { ...state, [threadId]: "" } : state);
+      else if (drafts.get(threadId) === draft) drafts.set(threadId, "");
     }).catch((failure) => setSendError(message(failure))).finally(() => {
       steering.current.delete(threadId);
       setSteeringIds(({ [threadId]: sent, ...state }) => state);
@@ -792,15 +958,15 @@ export function App() {
     finally { branchBusy.current = false; setBranchPending(false); }
   }
 
-  function submitRerun(selection: ModelSelection, modelLabel: string, prompt: string) {
-    if (!rerunTurn || !permissionMode || branchLocked || branchBusy.current
+  function submitRerun(selection: ModelSelection, modelLabel: string, prompt: string, target = rerunTurn) {
+    if (!target || !permissionMode || branchLocked || branchBusy.current
       || inFlight.current.has(current.id) || queueRef.current[current.id]?.length) return;
     closePreview();
     setRerunTurn(undefined);
     void runMessage({
-      id: crypto.randomUUID(), text: prompt, files: [], originalAttachments: rerunTurn,
+      id: crypto.randomUUID(), text: prompt, files: [], originalAttachments: target,
       input: { threadId: current.id, projectId, provider: selection.provider, prompt,
-        model: selection.model, modelLabel, reasoning: selection.reasoning, permissionMode, rerunOfTurnId: rerunTurn.id },
+        model: selection.model, modelLabel, reasoning: selection.reasoning, permissionMode, rerunOfTurnId: target.id },
     });
   }
 
@@ -832,11 +998,30 @@ export function App() {
         const next = produce(active);
         return next === active ? state : { ...state, [threadId]: next };
       });
+    let frame: number | undefined;
+    let answerDelta = "";
+    let reasoningDelta = "";
+    function flushText() {
+      if (frame !== undefined) cancelAnimationFrame(frame);
+      frame = undefined;
+      const answer = answerDelta;
+      const reasoning = reasoningDelta;
+      answerDelta = reasoningDelta = "";
+      if (answer || reasoning) updateTurn((turn) => ({
+        ...turn,
+        answer: turn.answer + answer,
+        ...(reasoning && { reasoning: (turn.reasoning ?? "") + reasoning }),
+      }));
+    }
     try {
       await streamTurn({
         ...input, attachments: files.length ? await Promise.all(files.map(encodeAttachment)) : undefined,
       }, (event) => {
+        if (event.type !== "text" && event.type !== "reasoning") flushText();
         switch (event.type) {
+          case "preparing":
+            setRuns((state) => ({ ...state, [threadId]: { pending: { ...pending, preparing: true } } }));
+            break;
           case "history":
             update(() => event.turns);
             break;
@@ -846,10 +1031,12 @@ export function App() {
             update((value) => [...value, event.turn]);
             break;
           case "text":
-            updateTurn((turn) => ({ ...turn, answer: turn.answer + event.text }));
+            answerDelta += event.text;
+            frame ??= requestAnimationFrame(flushText);
             break;
           case "reasoning":
-            updateTurn((turn) => ({ ...turn, reasoning: (turn.reasoning ?? "") + event.text }));
+            reasoningDelta += event.text;
+            frame ??= requestAnimationFrame(flushText);
             break;
           case "command":
             updateTurn((turn) => ({ ...turn, activities: updateCommand(turn.activities, event.activity) }));
@@ -861,6 +1048,7 @@ export function App() {
             updateTurn((turn) => ({ ...turn, steers: [...(turn.steers ?? []), event.message] }));
             break;
           case "activity":
+            if (event.activity) updateTurn((turn) => ({ ...turn, activities: [...turn.activities, event.activity!] }));
             updateRun((active) => active.activity === event.label ? active : { ...active, activity: event.label });
             break;
           case "interaction":
@@ -869,6 +1057,9 @@ export function App() {
               ? [...active.requests, event.interaction] : active.requests.filter(({ requestId }) => requestId !== event.requestId) }));
             break;
           case "finished":
+            if (event.thread) setWorkspace((state) => ({
+              ...state, threads: state.threads.map((thread) => thread.id === threadId ? event.thread! : thread),
+            }));
             if (event.view) {
               update(() => event.view!.turns);
               rememberRoots(threadId, event.view);
@@ -892,13 +1083,8 @@ export function App() {
             break;
         }
       });
-      void api<Workspace>("").then(({ threads }) => {
-        const updated = threads.find(({ id }) => id === threadId);
-        if (updated) setWorkspace((state) => ({
-          ...state, threads: state.threads.map((thread) => thread.id === updated.id ? updated : thread),
-        }));
-      }).catch(() => {});
     } catch (failure) {
+      flushText();
       setSendErrors((state) => ({ ...state, [threadId]: message(failure) }));
       if (failure instanceof ApiError && failure.code === "permission_mode_changed") void refreshPermission();
       if (turnId) {
@@ -907,12 +1093,13 @@ export function App() {
       } else if (fromQueue) {
         updateQueue(threadId, (items) => [job, ...items]);
       } else if (!retryTurnId && !input.rerunOfTurnId) {
-        setDrafts((state) => ({ ...state, [threadId]: [job.text, state[threadId]].filter(Boolean).join("\n\n") }));
+        drafts.set(threadId, [job.text, drafts.get(threadId)].filter(Boolean).join("\n\n"));
         if (files.length) updateFileDrafts((state) => ({
           ...state, [threadId]: [...files, ...(state[threadId] ?? [])],
         }));
       }
     } finally {
+      flushText();
       await steering.current.get(threadId);
       const stopped = stopRequested.current.delete(threadId);
       inFlight.current.delete(threadId);
@@ -922,15 +1109,89 @@ export function App() {
     }
   }
 
-  return <div data-conversation-width={conversationWidth}
+  function toggleDiff() {
+    setComparison(undefined);
+    setDrawer((value) => value ? null : "thread");
+  }
+
+  function openModels() {
+    requestAnimationFrame(() => document.querySelector<HTMLButtonElement>(".model-trigger")?.click());
+  }
+
+  function startRename(thread: Thread) {
+    setRenameTarget(thread);
+    setRenameValue(thread.title);
+    setRenameError("");
+  }
+
+  async function renameThread() {
+    if (!renameTarget || !renameValue.trim() || renaming) return;
+    setRenaming(true);
+    try {
+      const updated = await api<Thread>(`/threads/${renameTarget.id}/rename`, { title: renameValue });
+      setWorkspace((state) => ({
+        ...state, threads: state.threads.map((thread) => thread.id === updated.id ? updated : thread),
+      }));
+      setRenameTarget(undefined);
+    } catch (error) { setRenameError(message(error)); }
+    finally { setRenaming(false); }
+  }
+
+  function stopTurn() {
+    if (!run) return;
+    stopRequested.current.add(current.id);
+    void api(`/turns/${run.turnId}/stop`, {}).catch((failure) => setSendError(message(failure)));
+  }
+  const [queueEdit, setQueueEdit] = useState<{ threadId: string; job: OutgoingTurn; prompt: string }>();
+  function saveQueueEdit() {
+    if (!queueEdit || steeringIds[queueEdit.threadId] === queueEdit.job.id) return;
+    const { threadId, job, prompt } = queueEdit;
+    if (!prompt.trim() && !job.files.length) return;
+    setQueueEdit(undefined);
+    updateQueue(threadId, (items) => items.map((entry) => entry.id === job.id
+      ? { ...entry, text: prompt, input: { ...entry.input, prompt: prompt.trim() } } : entry));
+  }
+
+  const retryTurn = useLatestCallback((turn: Turn) => submitRerun({ provider: turn.provider, model: turn.model },
+    turn.modelLabel, turn.prompt, turn));
+  const panelDiffWidth = !manualDiff && (wideDiff || comparison) ? Math.max(680, diffWidth) : diffWidth;
+  const actualDiffWidth = expandedDiff ? "calc(100% - var(--sidebar-width))"
+    : `min(${panelDiffWidth}px, 68vw)`;
+  useEffect(() => {
+    setWideDiff(false);
+    setManualDiff(false);
+    setExpandedDiff(false);
+  }, [drawer, current.id]);
+  const sidebarPick = useLatestCallback(pick);
+  const sidebarOpen = useCallback(() => setDialog(true), []);
+  const sidebarNewThread = useLatestCallback((id?: Thread["projectId"]) => void newThread(id));
+  const sidebarToggle = useLatestCallback(toggleSidebar);
+  const sidebarRename = useLatestCallback(startRename);
+  const sidebarDelete = useLatestCallback((thread: Thread) => void deleteThread(thread));
+  const sidebarDeleteProject = useCallback((project: Project) => {
+    setDeleteProjectError("");
+    setProjectToDelete(project);
+  }, []);
+  const sidebarSettings = useCallback(() => setSettingsOpen(true), []);
+
+  const closeFind = useCallback(() => setFindOpen(false), []);
+  const retryCodex = useLatestCallback((turn: Turn, nativeSessionId: string) => send({ turn, nativeSessionId }));
+  const openVariant = useLatestCallback((id: string, applied: boolean) => void previewVariant(id, applied));
+  const openComparison = useLatestCallback((turn: Turn) => { setDrawer(turn.id); setComparison(turn.variants); });
+  const confirmRollback = useLatestCallback((turn: Turn) => setConfirmBranch({ id: turn.id, action: "rollback" }));
+  const showDiff = useLatestCallback((id: string) => { setComparison(undefined); setDrawer(drawer === id ? null : id); });
+  const respond = useCallback(async (turnId: string, requestId: string, payload: object) => {
+    await api(`/turns/${turnId}/respond`, { requestId, ...payload });
+  }, []);
+
+  return <div data-conversation-width={conversationWidth} data-diff-expanded={expandedDiff || undefined}
+    style={{ "--sidebar-size": `${sidebarWidth}px`, "--diff-width": actualDiffWidth } as React.CSSProperties}
     className={`app ${collapsed ? "sidebar-collapsed" : ""} ${drawer ? "with-diff" : ""} ${overlay ? "mac-overlay" : ""}`}>
     {!collapsed && <button type="button" tabIndex={-1} className="sidebar-scrim" aria-label="Close sidebar" onClick={toggleSidebar} />}
-    <Sidebar workspace={workspace} current={current} collapsed={collapsed} overlay={overlay} runs={runs} pick={pick}
+    <Sidebar rename={sidebarRename} updateReady={updateReady} width={sidebarWidth} resize={setSidebarWidth} workspace={workspace} current={current} collapsed={collapsed} overlay={overlay} runs={runs} pick={sidebarPick}
       unread={unread} unreadTotal={unreadTotal}
-      deleting={deleting} deleteThread={(thread) => void deleteThread(thread)}
-      confirmDeleteProject={(project) => { setDeleteProjectError(""); setProjectToDelete(project); }}
-      open={() => setDialog(true)} newThread={(id) => void newThread(id)} toggle={toggleSidebar}
-      openSettings={() => setSettingsOpen(true)} />
+      deleting={deleting} deleteThread={sidebarDelete} confirmDeleteProject={sidebarDeleteProject}
+      open={sidebarOpen} newThread={sidebarNewThread} toggle={sidebarToggle} openSettings={sidebarSettings} />
     <main className="workspace" aria-label="Baton conversation">
       <header className="topbar" data-tauri-drag-region={overlay ? "deep" : undefined}>
         {collapsed && <div className="workspace-actions">
@@ -948,7 +1209,7 @@ export function App() {
           <IconButton label="Native sessions" disabled={sending || deletingCurrent}
             onClick={() => setNativeThread(current.id)}><History size={17} /></IconButton>
           <button type="button" className="changes-button" aria-label="Toggle changes" aria-expanded={!!drawer}
-            onClick={() => { setComparison(undefined); setDrawer(drawer ? null : "thread"); }}>
+            onClick={toggleDiff}>
             <GitCompareArrows size={16} /><span>Changes</span>{threadStats?.key === statsKey && <Stat {...threadStats.totals} />}
           </button>
         </div>}
@@ -957,15 +1218,15 @@ export function App() {
         <BatonMark />
         <h2>Start a conversation</h2>
         <Button onClick={() => void newThread()}>New thread</Button>
-      </div></div> : <Conversation key={`conversation:${current.id}`} threadId={current.id} turns={displayedTurns} pending={pending} opening={!records[current.id]}
+      </div></div> : <Conversation key={`conversation:${current.id}`} threadId={current.id} readingPositions={readingPositions.current} disclosures={disclosures.current} findOpen={findOpen} closeFind={closeFind} turns={displayedTurns} pending={pending} opening={!records[current.id]}
         selectedDiff={drawer === "thread" ? null : viewed?.id ?? null} interactions={run ?? null}
-        retryCodex={branchLocked || branchPreview ? undefined : (turn, nativeSessionId) => send({ turn, nativeSessionId })}
-        rerun={setRerunTurn} branchLocked={branchLocked}
-        previewVariant={(id, applied) => void previewVariant(id, applied)}
-        compareVariants={(turn) => { setDrawer(turn.id); setComparison(turn.variants); }}
-        rollback={branchPreview ? undefined : (turn) => setConfirmBranch({ id: turn.id, action: "rollback" })}
-        showDiff={(id) => { setComparison(undefined); setDrawer(viewed?.id === id ? null : id); }}
-        respond={async (turnId, requestId, payload) => { await api(`/turns/${turnId}/respond`, { requestId, ...payload }); }} />}
+        retryCodex={branchLocked || branchPreview ? undefined : retryCodex}
+        retryTurn={permissionMode && !branchPreview ? retryTurn : undefined} rerun={setRerunTurn} branchLocked={branchLocked}
+        previewVariant={openVariant}
+        compareVariants={openComparison}
+        rollback={branchPreview ? undefined : confirmRollback}
+        showDiff={showDiff}
+        respond={respond} />}
       {visibleError && <div role="alert" className="error-banner">{visibleError}<IconButton label="Dismiss error"
         onClick={() => error ? setError("") : setSendError("")}><X size={15} /></IconButton></div>}
       {!branchPreview && !!detachedRoots[current.id]?.length && <div className="variant-preview" aria-label="Saved branches">
@@ -980,18 +1241,18 @@ export function App() {
           onClick={() => void changeBranch(branchPreview.target.id, "apply")}>Apply to workspace</Button>
         <Button disabled={branchLocked} onClick={() => setConfirmBranch({ id: branchPreview.target.id, action: "delete-variant" })}>Delete variant</Button>
       </div>}
-      {!noThread && <Composer key={`composer:${current.id}`} projectId={projectId} draft={draft} setDraft={setDraft} selection={model} setSelection={setModel} catalog={models}
+      {!noThread && <ThreadComposer key={current.id} drafts={drafts} threadId={current.id} projectId={projectId} selection={model} setSelection={chooseModel} catalog={models}
         quota={quotas[quotaProvider]}
         files={draftFiles} addFiles={addFiles}
         removeFile={(index) => updateFileDrafts((state) => ({
           ...state, [current.id]: (state[current.id] ?? []).filter((_, position) => position !== index),
         }))}
-        permissionMode={permissionMode} routedProvider={routedDraft.provider}
+        permissionMode={permissionMode} openPermissions={() => setSettingsOpen(true)} routedProvider={draftProvider}
         projectPicker={records[current.id]?.length === 0 ? {
           projectId, projects: workspace.projects, disabled: !!moving || sending || deletingCurrent || queued.length > 0,
           onChange: (id) => void moveThread(id),
         } : undefined}
-        loadingModels={!models}
+        loadingModels={!loadedProviders[model.provider]}
         queueing={queueing} queueBlocked={queueing && (queueMode === "off" || !queueMode)}
         locked={composerLocked} steering={!!steeringId} steerByDefault={steerByDefault}
         steerTurn={canSteerDraft ? () => steer() : undefined}
@@ -1009,23 +1270,69 @@ export function App() {
               </div>
               {run?.steerable && run.provider === job.input.provider && !job.files.length &&
                 <Button variant="ghost" disabled={!!steeringId || composerLocked} onClick={() => steer(job)}>Steer now</Button>}
+              <IconButton label="Edit queued message" disabled={steeringId === job.id || composerLocked}
+                onClick={() => setQueueEdit({ threadId: current.id, job, prompt: job.input.prompt })}><Pencil size={14} /></IconButton>
               <IconButton label="Remove queued message" disabled={steeringId === job.id || composerLocked}
                 onClick={() => updateQueue(current.id, (items) => items.filter(({ id }) => id !== job.id))}><X size={15} /></IconButton>
             </li>)}
           </ol>
         </section>}
-        stopTurn={run ? () => {
-          stopRequested.current.add(current.id);
-          void api(`/turns/${run.turnId}/stop`, {}).catch((failure) => setSendError(message(failure)));
-        } : undefined} submit={() => send()} />}
+        stopTurn={run ? stopTurn : undefined} submit={() => send()} />}
     </main>
+    <Suspense fallback={null}>
     {drawer && <Diff key={`${current.id}:${drawer}:${comparison ? "compare" : "changes"}`}
       changes={viewed?.changes ?? []} turnId={viewed?.id} threadId={current.id} variants={comparison}
+      width={panelDiffWidth} resize={(width) => { setManualDiff(true); setDiffWidth(width); }}
+      displaySplit={(value) => { setWideDiff(value); setManualDiff(false); }}
+      expanded={expandedDiff} toggleExpanded={() => setExpandedDiff((value) => !value)}
       initialScope={drawer === "thread" ? "thread" : "turn"} checkpoint={checkpoint}
       leafId={drawer === "thread" ? undefined : branchPreview?.view.turns.at(-1)?.id}
       initialLeft={viewed?.id} apply={branchLocked ? undefined : (id) => void changeBranch(id, "apply")}
       close={() => { setDrawer(null); setComparison(undefined); }} overlay={overlay} />}
+    </Suspense>
+    <Suspense fallback={null}>
     {rerunTurn && <RerunDialog turn={rerunTurn} catalog={models} close={() => setRerunTurn(undefined)} submit={submitRerun} />}
+    </Suspense>
+    {paletteOpen && <CommandPalette close={() => setPaletteOpen(false)} actions={[
+      { id: "new", label: "New thread", run: () => void newThread() },
+      { id: "open", label: "Open project", run: () => setDialog(true) },
+      ...(!noThread ? [
+        { id: "model", label: "Choose model", run: openModels },
+        { id: "diff", label: drawer ? "Close changes" : "Show changes", run: toggleDiff },
+        { id: "rename", label: "Rename current thread", run: () => startRename(current) },
+      ] : []),
+      ...workspace.projects.map((entry) => ({ id: entry.id, label: entry.name, detail: entry.path, run: () => {
+        const thread = workspace.threads.find(({ projectId }) => projectId === entry.id);
+        if (thread) pick(thread);
+        else void newThread(entry.id);
+      } })),
+      ...workspace.threads.map((thread) => ({
+        id: thread.id, label: thread.title, detail: workspace.projects.find(({ id }) => id === thread.projectId)?.name ?? "No project",
+        run: () => pick(thread),
+      })),
+    ]} />}
+    {renameTarget && <Dialog className="open-dialog" title="Rename thread" pending={renaming} close={() => setRenameTarget(undefined)}>
+      <form onSubmit={(event) => { event.preventDefault(); void renameThread(); }}>
+        <label htmlFor="thread-title">Thread name</label>
+        <Input id="thread-title" value={renameValue} maxLength={120} autoFocus
+          onChange={(event) => setRenameValue(event.target.value)} disabled={renaming} />
+        {renameError && <p role="alert">{renameError}</p>}
+        <div className="dialog-actions">
+          <DialogClose disabled={renaming} render={<Button>Cancel</Button>} />
+          <Button variant="primary" type="submit" loading={renaming} disabled={!renameValue.trim()}>Rename</Button>
+        </div>
+      </form>
+    </Dialog>}
+    {queueEdit && <Dialog className="open-dialog" title="Edit queued message" close={() => setQueueEdit(undefined)}>
+      <form onSubmit={(event) => { event.preventDefault(); saveQueueEdit(); }}>
+        <label htmlFor="queue-message">Queued message</label>
+        <textarea id="queue-message" className="queued-edit" rows={5} maxLength={25_000} value={queueEdit.prompt}
+          onChange={(event) => setQueueEdit({ ...queueEdit, prompt: event.target.value })} />
+        <div className="dialog-actions"><DialogClose render={<Button>Cancel</Button>} />
+          <Button type="submit" variant="primary" disabled={!queueEdit.prompt.trim() && !queueEdit.job.files.length}>Save</Button>
+        </div>
+      </form>
+    </Dialog>}
     {confirmBranch && <Dialog className="open-dialog" title={confirmBranch.action === "rollback" ? "Roll back conversation" : "Delete variant"}
       close={() => setConfirmBranch(undefined)} pending={branchPending}>
       <h2>{confirmBranch.action === "rollback" ? "Roll back conversation" : "Delete variant"}</h2>
@@ -1052,8 +1359,9 @@ export function App() {
       </div>
     </Dialog>}
     {dialog && <OpenProject close={() => setDialog(false)} onOpen={openProject} />}
+    <Suspense fallback={null}>
     {nativeThread && <NativeSessions threadId={nativeThread} close={() => setNativeThread(null)} />}
-    {settingsOpen && <Settings close={() => { setSettingsOpen(false); refreshModels(); }} onChanged={refreshModels} modifier={modifier}
+    {settingsOpen && <Settings close={() => setSettingsOpen(false)} onChanged={refreshModels} modifier={modifier}
       projectId={projectId} onModelVisibilityChanged={(provider, hiddenModelIds) => {
         setModel((selection) => selection.provider === provider && hiddenModelIds.includes(selection.model)
           ? { provider, model: "" } : selection);
@@ -1063,5 +1371,6 @@ export function App() {
       queueMode={queueMode} onQueueModeChanged={setQueueMode}
       conversationWidth={conversationWidth ?? "standard"} onConversationWidthChanged={setConversationWidth}
       activeRuns={Object.keys(runs).length > 0} />}
+    </Suspense>
   </div>;
 }

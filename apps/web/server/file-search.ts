@@ -3,7 +3,7 @@ import { resolveWorkspaceFile } from "./links.ts";
 
 const resultsLimit = 12;
 const candidateLimit = resultsLimit * 4;
-const cacheDuration = 3_000;
+const cacheDuration = 30_000;
 const cachedProjects = 4;
 const normalize = (value: string) => value.normalize("NFC").toLowerCase();
 

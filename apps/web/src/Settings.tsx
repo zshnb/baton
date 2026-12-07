@@ -1,10 +1,10 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { lazy, Suspense, useCallback, useEffect, useRef, useState } from "react";
 import type { PermissionMode } from "@baton/harness";
 import { isTauri } from "@tauri-apps/api/core";
 import { ArrowUpRight, Check, Download, Keyboard, Monitor, Plug, RefreshCw, ShieldAlert, ShieldCheck, X } from "lucide-react";
 import { api } from "./client.ts";
 import { ProviderMark } from "./Conversation.tsx";
-import { DesktopUpdates } from "./DesktopUpdates.tsx";
+const DesktopUpdates = lazy(() => import("./DesktopUpdates.tsx").then(({ DesktopUpdates }) => ({ default: DesktopUpdates })));
 import { Button, IconButton, RadioChoices, Select, Switch } from "./components/ui/Controls.tsx";
 import { DesktopLink } from "./components/ui/DesktopLink.ts";
 import { Collapsible, Dialog, DialogClose } from "./components/ui/Overlays.tsx";
@@ -361,7 +361,7 @@ export function Settings({ close, onChanged, projectId, onModelVisibilityChanged
           </section>
         </>}
         {section === "shortcuts" && <Shortcuts modifier={modifier} />}
-        {section === "updates" && <DesktopUpdates activeRuns={activeRuns} onInstalling={setUpdatePending} />}
+        {section === "updates" && <Suspense fallback={null}><DesktopUpdates activeRuns={activeRuns} onInstalling={setUpdatePending} /></Suspense>}
         {provider && <section className="settings-card">
           <div className="settings-card-head">
             <h3 id="provider-heading">Provider</h3>

@@ -1,4 +1,4 @@
-import { useEffect, useId, useRef, useState, type ReactNode } from "react";
+import { useEffect, useLayoutEffect, useId, useRef, useState, type ReactNode } from "react";
 import type { Model, PermissionMode, Quota, QuotaWindow } from "@baton/harness";
 import { Toolbar } from "@base-ui/react/toolbar";
 import { ArrowUp, Check, ChevronDown, CornerUpRight, FileText, FolderGit2, ListPlus, LoaderCircle, Paperclip, ShieldAlert, ShieldCheck, Square, X } from "lucide-react";
@@ -58,7 +58,7 @@ function AttachmentPreview({ file, disabled, remove }: { file: File; disabled: b
   </li>;
 }
 
-export function Composer({ projectId, draft, setDraft, files, addFiles, removeFile, selection, setSelection, routedProvider, projectPicker, catalog, quota: providerQuota, loadingModels, queueing, queueBlocked, queue, locked, stopTurn, steerTurn, steerByDefault, steering, submit, permissionMode }: {
+export function Composer({ projectId, draft, setDraft, files, addFiles, removeFile, selection, setSelection, routedProvider, projectPicker, catalog, quota: providerQuota, loadingModels, queueing, queueBlocked, queue, locked, stopTurn, steerTurn, steerByDefault, steering, submit, permissionMode, openPermissions }: {
   projectId: Thread["projectId"];
   draft: string;
   setDraft: (value: string) => void;
@@ -82,6 +82,7 @@ export function Composer({ projectId, draft, setDraft, files, addFiles, removeFi
   steering: boolean;
   submit: () => void;
   permissionMode: PermissionMode | null;
+  openPermissions: () => void;
 }) {
   const [open, setOpen] = useState(false);
   const [dropping, setDropping] = useState(false);
@@ -95,9 +96,13 @@ export function Composer({ projectId, draft, setDraft, files, addFiles, removeFi
   const suggestionsCursor = locked || composing || (dismissed?.draft === draft && dismissed.cursor === cursor) ? null : cursor;
   const agent = routedProvider && suggestionsCursor !== null && isProviderMentionAtCursor(draft, suggestionsCursor)
     ? routedProvider : undefined;
-  const mention = projectId && !agent && suggestionsCursor !== null ? activeFileMention(draft, suggestionsCursor) : undefined;
+  const mention = !agent && suggestionsCursor !== null ? activeFileMention(draft, suggestionsCursor) : undefined;
   const suggestions = useFileSuggestions(projectId, mention?.query);
-  const paths = suggestions?.paths ?? [];
+  const routeOptions = mention && !draft.slice(0, mention.start).trim() && !draft.slice(mention.start).startsWith('@"')
+    ? ["codex", "agy", "claude", "deepseek"].filter((name) => name.startsWith(mention.query.toLowerCase()))
+    : [];
+  const paths = [...routeOptions.map((name) => "@" + name), ...(suggestions?.paths ?? [])];
+  const showSuggestions = !!mention && (!!projectId || routeOptions.length > 0);
   const selectionRequest = selectedModel(catalog, selection);
   const modelLabel = selectionRequest?.label ?? "Default model";
   const modelDescription = `${providerName[selection.provider]} · ${modelLabel}`;
@@ -123,6 +128,13 @@ export function Composer({ projectId, draft, setDraft, files, addFiles, removeFi
   const sendDraft = steerByDefault ? steerTurn : submit;
   const draftUnavailable = (!draft.trim() && !files.length) || locked || steering;
 
+  useLayoutEffect(() => {
+    if (CSS.supports("field-sizing", "content") || !editor.current) return;
+    const input = editor.current;
+    input.style.height = "auto";
+    input.style.height = `${input.scrollHeight}px`;
+  }, [draft]);
+
   function trackCursor(input: HTMLTextAreaElement) {
     const next = input.selectionStart === input.selectionEnd ? input.selectionStart : null;
     if (next !== cursor) setOption(undefined);
@@ -141,8 +153,14 @@ export function Composer({ projectId, draft, setDraft, files, addFiles, removeFi
     });
   }
 
-  function chooseFile(path: string) {
+  function chooseFile(path: string, index: number) {
     if (!mention) return;
+    if (index < routeOptions.length) {
+      const prefix = draft.slice(0, mention.start) + path + " ";
+      const next = prefix + draft.slice(mention.end).trimStart();
+      if (next.length <= 25_000) applySuggestion({ draft: next, cursor: prefix.length });
+      return;
+    }
     const next = insertFileMention(draft, mention, path);
     if (next.draft.length <= 25_000) applySuggestion(next);
   }
@@ -223,17 +241,17 @@ export function Composer({ projectId, draft, setDraft, files, addFiles, removeFi
               if (event.key === "Enter" || event.key === "Tab") {
                 event.preventDefault();
                 if (agent) chooseAgentModel(agentModels[activeOption]);
-                else chooseFile(paths[activeOption]);
+                else chooseFile(paths[activeOption], activeOption);
                 return;
               }
             }
             if (event.key === "Enter" && !event.shiftKey) {
               event.preventDefault();
-              if (mention && !suggestions) return;
+              if (showSuggestions && projectId && !suggestions && !routeOptions.length) return;
               sendDraft?.();
             }
           }} />
-        {mention && <FileSuggestions id={suggestionsId} paths={suggestions?.paths} failed={!!suggestions?.failed}
+        {showSuggestions && <FileSuggestions id={suggestionsId} paths={paths.length ? paths : suggestions?.paths} agentCount={routeOptions.length} failed={!!suggestions?.failed}
           selected={activeOption} onChoose={chooseFile} />}
         {agent && <div className="composer-suggestions agent-models ui-floating" onMouseDown={(event) => event.preventDefault()}>
           <div className="agent-models-heading"><ProviderMark provider={agent} small /><strong>{providerName[agent]} models</strong></div>
@@ -304,10 +322,10 @@ export function Composer({ projectId, draft, setDraft, files, addFiles, removeFi
               value: project.id, label: project.name, detail: project.path, icon: <FolderGit2 size={14} aria-hidden="true" />,
             }))]} />}
           <div className="send-controls">
-            <span className={`permission-mode ${fullAccess ? "full-access" : ""}`} title="Global permission mode · Settings → General">
+            <button type="button" onClick={openPermissions} className={`permission-mode ${fullAccess ? "full-access" : ""}`} aria-label="Open permission settings">
               {fullAccess ? <ShieldAlert size={15} aria-hidden="true" /> : <ShieldCheck size={15} aria-hidden="true" />}
               {permissionMode ? fullAccess ? "Full Access" : "Auto" : "Permissions unavailable"}
-            </span>
+            </button>
             {steerByDefault ? <Button variant="ghost" disabled={draftUnavailable || !permissionMode} onClick={submit}
               title="Queue this message for a new turn">Queue</Button>
               : steerTurn && <Button variant="ghost" disabled={draftUnavailable} onClick={steerTurn}

@@ -1,15 +1,16 @@
-import { Fragment, useEffect, useMemo, useRef, useState } from "react";
+import { Fragment, lazy, memo, Suspense, useEffect, useDeferredValue, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { Component, createContext, useContext, type ReactNode } from "react";
 import Markdown from "react-markdown";
 import type { Components } from "react-markdown";
-import { CircleHelp, Copy, Download, FileCode2, FileText, GitCompareArrows, ListChecks, LoaderCircle, ShieldAlert, Terminal, Wrench } from "lucide-react";
+import { ArrowDown, X, CircleHelp, Copy, Download, FileCode2, FileText, GitCompareArrows, ListChecks, LoaderCircle, ShieldAlert, Terminal, Wrench } from "lucide-react";
 import { Button, IconButton, Input, RadioChoices, Select } from "./components/ui/Controls.tsx";
 import { DesktopLink } from "./components/ui/DesktopLink.ts";
-import { Collapsible } from "./components/ui/Overlays.tsx";
+import { Collapsible, Dialog, DialogClose } from "./components/ui/Overlays.tsx";
 import { useCopy } from "./components/ui/Feedback.tsx";
 import { apiUrl, streamCommandOutput } from "./client.ts";
 import type { CommandOutput, Interaction, Provider, Turn } from "./types.ts";
 import { providerName } from "./types.ts";
-import { Stat, totals } from "./Diff.tsx";
+import { Stat, totals } from "./diff-stats.tsx";
 import { conversationMarkdown } from "./markdown.ts";
 import { turnReplySections } from "./turn-reply.ts";
 
@@ -42,7 +43,16 @@ function RequestCard({ request, respond }: {
   }
 
   return (
-    <div className="request-card">
+    <div className="request-card" onKeyDown={(event) => {
+      if (request.kind !== "approval" || busy || event.repeat || event.defaultPrevented) return;
+      if (event.key === "Escape") {
+        event.preventDefault();
+        void send({ decision: "deny" });
+      } else if (event.key === "Enter" && (event.metaKey || event.ctrlKey) && request.canAllow) {
+        event.preventDefault();
+        void send({ decision: "allow" });
+      }
+    }}>
       <div className="request-title">{request.kind === "approval" ? <ShieldAlert size={16} /> : <CircleHelp size={16} />}
         {request.kind === "approval" ? request.title : "Input requested"}</div>
       {request.kind === "approval" ? <>
@@ -52,8 +62,8 @@ function RequestCard({ request, respond }: {
           </Collapsible>
           : <pre>{request.detail}</pre>)}
         <div className="request-actions">
-          <Button disabled={busy} onClick={() => void send({ decision: "deny" })}>Deny</Button>
-          {request.canAllow && <Button variant="primary" disabled={busy} onClick={() => void send({ decision: "allow" })}>Allow once</Button>}
+          <Button disabled={busy} aria-keyshortcuts="Escape" onClick={() => void send({ decision: "deny" })}>Deny</Button>
+          {request.canAllow && <Button variant="primary" disabled={busy} aria-keyshortcuts="Meta+Enter Control+Enter" onClick={() => void send({ decision: "allow" })}>Allow once</Button>}
         </div>
       </> : <form onSubmit={(event) => {
         event.preventDefault();
@@ -87,12 +97,99 @@ function RequestCard({ request, respond }: {
 const activityIcon = { tool: Wrench, command: Terminal, file_change: FileCode2, plan: ListChecks };
 const clock = new Intl.DateTimeFormat(undefined, { hour: "numeric", minute: "2-digit" });
 
+const StreamingMarkdown = createContext(false);
+
+const ParsedMarkdown = memo(function ParsedMarkdown({ text, components, prefix }: { text: string; components: Components; prefix: string }) {
+  return <Markdown {...conversationMarkdown} components={components} remarkRehypeOptions={{ clobberPrefix: prefix }}>{text}</Markdown>;
+});
+
+const ReplyMarkdown = memo(function ReplyMarkdown({ text, components, prefix, streaming }: {
+  text: string; components: Components; prefix: string; streaming: boolean;
+}) {
+  const deferred = useDeferredValue(text);
+  return <StreamingMarkdown.Provider value={streaming}>
+    <ParsedMarkdown components={components} prefix={prefix} text={streaming ? deferred : text} />
+  </StreamingMarkdown.Provider>;
+});
+
 function CopyButton({ text, label, showLabel = false }: { text: string; label: string; showLabel?: boolean }) {
   const copy = useCopy();
-  const onClick = () => void copy(text, "Copied to clipboard");
+  const [copied, setCopied] = useState(false);
+  useEffect(() => {
+    if (!copied) return;
+    const timer = setTimeout(() => setCopied(false), 1_500);
+    return () => clearTimeout(timer);
+  }, [copied]);
+  const onClick = () => {
+    void copy(text, "Copied to clipboard").then((success) => {
+      if (showLabel && success) setCopied(true);
+    });
+  };
   return showLabel
-    ? <Button variant="ghost" className="copy-code" aria-label={label} onClick={onClick}><Copy size={14} /> Copy</Button>
+    ? <Button variant="ghost" className="copy-code" aria-label={label} onClick={onClick}><Copy size={14} /> {copied ? "Copied" : "Copy"}</Button>
     : <IconButton label={label} onClick={onClick}><Copy size={14} /></IconButton>;
+}
+
+const CodePreview = lazy(() => import("./PatchPreview.tsx").then(({ CodePreview }) => ({ default: CodePreview })));
+class HighlightCode extends Component<{ fallback: ReactNode; children: ReactNode }, { failed: boolean }> {
+  state = { failed: false };
+  static getDerivedStateFromError() { return { failed: true }; }
+  render() { return this.state.failed ? this.props.fallback : this.props.children; }
+}
+
+function CodeCard({ source, language, children }: { source: string; language: string; children: React.ReactNode }) {
+  const [expanded, setExpanded] = useState(false);
+  const [visible, setVisible] = useState(false);
+  const streaming = useContext(StreamingMarkdown);
+  const element = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    if (!element.current || streaming || language === "Code" || source.length > 80_000) return;
+    const observer = new IntersectionObserver(([entry]) => {
+      if (!entry.isIntersecting) return;
+      setVisible(true);
+      observer.disconnect();
+    }, { rootMargin: "200px" });
+    observer.observe(element.current);
+    return () => observer.disconnect();
+  }, [language, streaming, source.length > 80_000]);
+  const long = source.split("\n").length > 24;
+  const fallback = <pre tabIndex={0} aria-label={`${language} code`}>{children}</pre>;
+  return <div className="code-card" ref={element}>
+    <div className="code-heading"><span>{language}</span>
+      {long && <Button variant="ghost" aria-expanded={expanded} onClick={() => setExpanded(!expanded)}>
+        {expanded ? "Collapse" : "Expand"}
+      </Button>}
+      <CopyButton text={source} label="Copy code" showLabel />
+    </div>
+    <div className={long && !expanded ? "code-viewport clipped" : "code-viewport"}>
+      {visible && !streaming && language !== "Code" && source.length <= 80_000
+        ? <HighlightCode key={language} fallback={fallback}><Suspense fallback={fallback}>
+          <CodePreview source={source} language={language.toLowerCase()} />
+        </Suspense></HighlightCode> : fallback}
+    </div>
+  </div>;
+}
+
+function ImageAttachment({ src, name, loading }: { src: string; name: string; loading?: "lazy" }) {
+  const [open, setOpen] = useState(false);
+  return <>
+    <button type="button" className="attachment-preview" onClick={() => setOpen(true)} aria-label={`Preview ${name}`}>
+      <img src={src} alt={name} loading={loading} />
+    </button>
+    {open && <Dialog className="image-dialog" title={name} close={() => setOpen(false)}>
+      <DialogClose render={<IconButton label="Close image preview"><X size={18} /></IconButton>} />
+      <img src={src} alt={name} />
+    </Dialog>}
+  </>;
+}
+
+function ThinkingTime({ start }: { start: number }) {
+  const [now, setNow] = useState(Date.now);
+  useEffect(() => {
+    const timer = setInterval(() => setNow(Date.now()), 1_000);
+    return () => clearInterval(timer);
+  }, []);
+  return <>Thinking · {Math.max(0, Math.floor((now - start) / 1_000))}s</>;
 }
 
 const markdownComponents: Components = {
@@ -102,14 +199,11 @@ const markdownComponents: Components = {
     if (code?.type !== "element" || code.tagName !== "code") return <pre>{children}</pre>;
     const language = String(code.properties.className ?? "").match(/language-([^\s,]+)/)?.[1] ?? "Code";
     const source = code.children.map((child) => child.type === "text" ? child.value : "").join("");
-    return <div className="code-card">
-      <div className="code-heading"><span>{language}</span><CopyButton text={source} label="Copy code" showLabel /></div>
-      <pre tabIndex={0} aria-label={`${language} code`}>{children}</pre>
-    </div>;
+    return <CodeCard language={language} source={source}>{children}</CodeCard>;
   },
 };
 
-export type PendingTurn = Turn & { filePreviews: { name: string; src?: string }[] };
+export type PendingTurn = Turn & { preparing?: boolean; filePreviews: { name: string; src?: string }[] };
 
 function CommandLog({ turnId, commandId }: { turnId: string; commandId: string }) {
   const [output, setOutput] = useState<CommandOutput>();
@@ -144,8 +238,7 @@ function CommandLog({ turnId, commandId }: { turnId: string; commandId: string }
   </>;
 }
 
-export function Conversation({ threadId, turns, pending, selectedDiff, interactions, respond, showDiff, opening, retryCodex,
-  rerun, previewVariant, compareVariants, rollback, branchLocked }: {
+type ConversationProps = {
   threadId: string;
   turns: Turn[];
   pending?: PendingTurn;
@@ -154,15 +247,25 @@ export function Conversation({ threadId, turns, pending, selectedDiff, interacti
   respond: (turnId: string, requestId: string, payload: ResponsePayload) => Promise<void>;
   showDiff: (turnId: string) => void;
   opening: boolean;
+  readingPositions: Map<string, number>;
+  findOpen: boolean;
+  closeFind: () => void;
+  disclosures: Map<string, boolean>;
+  retryTurn?: (turn: Turn) => void;
   retryCodex?: (turn: Turn, nativeSessionId: string) => void;
   rerun: (turn: Turn) => void;
   previewVariant: (id: string, applied: boolean) => void;
   compareVariants: (turn: Turn) => void;
   rollback?: (turn: Turn) => void;
   branchLocked: boolean;
-}) {
+};
+
+export const Conversation = memo(function Conversation({ threadId, turns, pending, selectedDiff, interactions, opening, readingPositions, findOpen, closeFind, ...actions }: ConversationProps) {
   const scroll = useRef<HTMLDivElement>(null);
-  const stick = useRef(true);
+  const stick = useRef(!readingPositions.has(threadId));
+  const restored = useRef(false);
+  const timeline = useRef<HTMLDivElement>(null);
+  const [away, setAway] = useState(false);
   const replyComponents = useMemo<Components>(() => ({
     ...markdownComponents,
     a: ({ node: _node, ...props }) => <DesktopLink {...props} threadId={threadId} />,
@@ -173,16 +276,65 @@ export function Conversation({ threadId, turns, pending, selectedDiff, interacti
     ? /^thread\/resume: (?:thread|session) ([0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}) (?:is archived|is still unavailable for retry\. thread\/resume: (?:thread|session) \1 is archived)\b/i
       .exec(latestLocalTurn.error ?? "")?.[1]
     : undefined;
-  useEffect(() => {
+  useLayoutEffect(() => {
+    if (opening || !scroll.current) return;
+    if (!restored.current) {
+      restored.current = true;
+      scroll.current.scrollTop = readingPositions.get(threadId) ?? scroll.current.scrollHeight;
+      setAway(!stick.current);
+    }
     if (pending) stick.current = true;
-  }, [pending]);
+    if (stick.current) scroll.current.scrollTop = scroll.current.scrollHeight;
+  }, [opening, turns, pending, interactions, threadId, readingPositions]);
+  const hasTurns = visibleTurns.length > 0;
   useEffect(() => {
-    if (scroll.current && stick.current) scroll.current.scrollTop = scroll.current.scrollHeight;
-  }, [turns, pending, interactions]);
+    if (!timeline.current) return;
+    const observer = new ResizeObserver(() => {
+      if (scroll.current && stick.current) scroll.current.scrollTop = scroll.current.scrollHeight;
+    });
+    observer.observe(timeline.current);
+    return () => observer.disconnect();
+  }, [hasTurns]);
+
+  const [query, setQuery] = useState("");
+  const [findIndex, setFindIndex] = useState(0);
+  const findInput = useRef<HTMLInputElement>(null);
+  const matches = useMemo(() => {
+    const search = findOpen ? query.trim().toLowerCase() : "";
+    return search ? visibleTurns.filter((turn) => [turn.prompt, turn.answer, ...(turn.steers ?? []).map(({ prompt }) => prompt)]
+      .some((text) => text.toLowerCase().includes(search))) : [];
+  }, [findOpen, query, visibleTurns]);
+  const match = matches[findIndex % (matches.length || 1)];
+  useEffect(() => {
+    if (findOpen) findInput.current?.focus();
+    else { setQuery(""); setFindIndex(0); }
+  }, [findOpen]);
+  useEffect(() => {
+    if (!match) return;
+    stick.current = false;
+    scroll.current?.querySelector(`[data-turn-id="${CSS.escape(match.id)}"]`)?.scrollIntoView({ block: "nearest" });
+  }, [match?.id]);
 
   return (
-    <div className="conversation" ref={scroll} onScroll={() => {
-      if (scroll.current) stick.current = scroll.current.scrollHeight - scroll.current.scrollTop - scroll.current.clientHeight < 110;
+    <div className="conversation-area">
+    {findOpen && <div className="conversation-find">
+      <Input ref={findInput} aria-label="Find in conversation" placeholder="Find in conversation…" value={query}
+        onChange={(event) => { setQuery(event.target.value); setFindIndex(0); }} onKeyDown={(event) => {
+          if (event.nativeEvent.isComposing || event.nativeEvent.keyCode === 229) return;
+          if (event.key === "Escape") closeFind();
+          if (event.key === "Enter" && matches.length) {
+            setFindIndex((findIndex + (event.shiftKey ? matches.length - 1 : 1)) % matches.length);
+          }
+        }} />
+      <small role="status">{query ? `${matches.length} matching turns` : ""}</small>
+      <IconButton label="Close conversation search" onClick={closeFind}><X size={16} /></IconButton>
+    </div>}
+    <div className="conversation" ref={scroll} onScroll={(event) => {
+      const element = event.currentTarget;
+      stick.current = element.scrollHeight - element.scrollTop - element.clientHeight < 110;
+      setAway(!stick.current);
+      if (stick.current) readingPositions.delete(threadId);
+      else readingPositions.set(threadId, element.scrollTop);
     }}>
       {!visibleTurns.length ? (
         <div className="empty-thread">
@@ -190,111 +342,132 @@ export function Conversation({ threadId, turns, pending, selectedDiff, interacti
           <h2>{opening ? "Opening thread…" : "What are we working on?"}</h2>
           {!opening && <p className="route-hints">Route a message with <code>@codex</code>, <code>@agy</code>, <code>@claude</code>, or <code>@deepseek</code></p>}
         </div>
-      ) : <div className="timeline">
+      ) : <div className="timeline" ref={timeline}>
         {visibleTurns.map((turn) => (
-          <article className="turn" key={turn.id} aria-label={`${providerName[turn.provider]} turn`}>
-            <div className="message-user">
-              {(!!turn.images?.length || !!turn.attachments?.length || (turn === pending && !!pending.filePreviews.length)) &&
-                <div className="message-attachments" role="group" aria-label="Attachments">
-                  {turn.images?.map(({ id, name }) => <img key={id} src={apiUrl(`/images/${id}`)} alt={name} loading="lazy" />)}
-                  {turn.attachments?.map(({ id, name }) => <a key={id} className="file-attachment"
-                    href={apiUrl(`/attachments/${id}`)} download={name} title={name} aria-label={"Download " + name}>
-                    <FileText size={16} aria-hidden="true" /><span>{name}</span><Download size={14} aria-hidden="true" />
-                  </a>)}
-                  {turn === pending && pending.filePreviews.map(({ name, src }, index) => src
-                    ? <img key={src} src={src} alt={name} />
-                    : <div key={index} className="file-attachment" title={name}><FileText size={16} aria-hidden="true" /><span>{name}</span></div>)}
-                </div>}
-              {turn.prompt && <div className="bubble">{turn.prompt}</div>}
-              <div className="user-meta"><time dateTime={new Date(turn.createdAt).toISOString()}>{clock.format(turn.createdAt)}</time>
-                {turn.prompt && <CopyButton text={turn.prompt} label="Copy message" />}</div>
-            </div>
-            <div className="message-assistant">
-              <div className="assistant-content">
-                {turn.variants && <div className="variant-strip" role="group" aria-label="Turn variants">
-                  {turn.variants.map((variant) => <Button key={variant.id} variant={variant.id === turn.id ? "secondary" : "ghost"}
-                    aria-pressed={variant.id === turn.id} disabled={branchLocked}
-                    onClick={() => previewVariant(variant.id, variant.applied)}>
-                    <ProviderMark provider={variant.provider} small labelled />{variant.modelLabel}
-                    <Stat {...variant} />{variant.applied ? " ✓" : ""}{variant.status === "completed" ? "" : ` · ${variant.status}`}
-                  </Button>)}
-                  {turn.variants.filter(({ canCompare }) => canCompare).length > 1 &&
-                    <Button variant="ghost" onClick={() => compareVariants(turn)}>Compare</Button>}
-                </div>}
-                <div className="assistant-header">
-                  <div className="identity"><ProviderMark provider={turn.provider} labelled />
-                    <span className="identity-model">{turn.modelLabel}</span>
-                    {turn.external && <span className="synced">Synced from native client</span>}</div>
-                  {!!turn.changes.length && <button className="inline-diff" onClick={() => showDiff(turn.id)}
-                    aria-label={`View changes from ${providerName[turn.provider]}`} aria-pressed={selectedDiff === turn.id}>
-                    <GitCompareArrows size={14} /><Stat {...totals(turn.changes)} />
-                  </button>}
-                </div>
-                {!!turn.reasoning && <Collapsible className="activity activity-group" label="Thinking">
-                  <div className="thinking markdown"><Markdown {...conversationMarkdown} components={replyComponents}
-                    remarkRehypeOptions={{ clobberPrefix: `thinking-${turn.id}-` }}>{turn.reasoning}</Markdown></div>
-                </Collapsible>}
-                {turn.activities.length > 0 && (
-                  <Collapsible className="activity activity-group"
-                    label={<><Wrench size={14} /><span>{turn.activities.length} {turn.activities.length === 1 ? "step" : "steps"}</span></>}>
-                    <div className="activities">{turn.activities.map((activity, index) => {
-                      const Icon = activityIcon[activity.kind];
-                      if (activity.commandId) return (
-                        <Collapsible className="activity" key={activity.commandId}
-                          label={<><Icon size={14} /><span>{activity.label}</span></>}>
-                          <CommandLog turnId={turn.id} commandId={activity.commandId} />
-                        </Collapsible>
-                      );
-                      return activity.detail ? (
-                        <Collapsible className="activity" key={index} label={<><Icon size={14} /><span>{activity.label}</span></>}>
-                          <pre>{activity.detail}</pre>
-                        </Collapsible>
-                      ) : <div className="activity" key={index}><Icon size={14} /><span>{activity.label}</span></div>;
-                    })}</div>
-                  </Collapsible>
-                )}
-                {turnReplySections(turn).map(({ answer, steer }, index) => <Fragment key={index}>
-                  {answer.trim() && <div className="markdown"><Markdown {...conversationMarkdown} components={replyComponents}
-                    remarkRehypeOptions={{ clobberPrefix: `answer-${turn.id}-${index}-` }}>{answer}</Markdown></div>}
-                  {steer && <div className="steered-message">
-                    <div className="bubble">{steer.prompt}</div>
-                    <div className="user-meta"><span>Steered</span>
-                      <time dateTime={new Date(steer.createdAt).toISOString()}>{clock.format(steer.createdAt)}</time>
-                      <CopyButton text={steer.prompt} label="Copy steered message" />
-                    </div>
-                  </div>}
-                </Fragment>)}
-                {turn.status === "running" && <div className="turn-state" role="status">
-                  <span className="working-dot" aria-hidden="true" />
-                  <span className="turn-state-label">
-                    {turn === pending ? "Sending…" : (interactions?.turnId === turn.id && interactions.activity) || "Working…"}
-                  </span>
-                </div>}
-                {interactions?.turnId === turn.id && interactions.requests.map((request) => (
-                  <RequestCard key={request.requestId} request={request} respond={(payload) => respond(turn.id, request.requestId, payload)} />
-                ))}
-                {turn === latestLocalTurn && retryId ? <div className="request-card">
-                  <div className="request-title">Codex couldn't resume this conversation</div>
-                  <p className="handoff-note">Baton can restore the archived Codex chat and retry your message.</p>
-                  <div className="request-actions">
-                    <Button disabled={!retryCodex} onClick={() => retryCodex?.(turn, retryId)}>Restore and retry in Baton</Button>
-                  </div>
-                </div> : turn.status !== "running" && turn.error && <div className="turn-error">{turn.error}</div>}
-                {turn.status !== "running" && <div className="turn-actions">
-                  {turn.answer && <CopyButton text={turn.answer} label="Copy reply" />}
-                  {!!turn.changes.length && <IconButton label="Toggle changes for this turn" tooltip="View changes" onClick={() => showDiff(turn.id)}
-                    aria-pressed={selectedDiff === turn.id}><GitCompareArrows size={15} /></IconButton>}
-                  {turn.completedAt && !turn.error && !turn.external && <span>
-                    {Math.max(1, Math.round((turn.completedAt - turn.createdAt) / 1_000))}s
-                  </span>}
-                  {turn.canRerun && <Button variant="ghost" disabled={branchLocked} onClick={() => rerun(turn)}>Rerun</Button>}
-                  {turn.canRerun && rollback && <Button variant="ghost" disabled={branchLocked} onClick={() => rollback(turn)}>Roll back</Button>}
-                </div>}
-              </div>
-            </div>
-          </article>
+          <TurnItem key={turn.id} turn={turn} pending={turn === pending ? pending : undefined}
+            diffSelected={selectedDiff === turn.id} matched={match?.id === turn.id} interactions={interactions?.turnId === turn.id ? interactions : null}
+            retryId={turn === latestLocalTurn ? retryId : undefined} replyComponents={replyComponents} {...actions} />
         ))}
       </div>}
     </div>
+    {away && hasTurns && <Button className="jump-to-bottom" variant="secondary" onClick={() => {
+      if (scroll.current) scroll.current.scrollTop = scroll.current.scrollHeight;
+    }}><ArrowDown size={15} /> Latest reply</Button>}
+    </div>
   );
-}
+});
+
+
+const TurnItem = memo(function TurnItem({ turn, pending, diffSelected, matched, disclosures, interactions, respond, showDiff, retryId,
+  retryCodex, retryTurn, rerun, previewVariant, compareVariants, rollback, branchLocked, replyComponents }: Omit<
+  ConversationProps, "threadId" | "turns" | "selectedDiff" | "opening" | "readingPositions" | "findOpen" | "closeFind"
+> & { turn: Turn; diffSelected: boolean; matched: boolean; retryId?: string; replyComponents: Components }) {
+  function disclosure(key: string) {
+    const id = `${turn.threadId}:${turn.id}:${key}`;
+    return { defaultOpen: disclosures.get(id), onOpenChange: (open: boolean) => disclosures.set(id, open) };
+  }
+
+  return (
+    <article className="turn" data-turn-id={turn.id} data-search-match={matched || undefined} aria-label={`${providerName[turn.provider]} turn`}>
+      <div className="message-user">
+        {(!!turn.images?.length || !!turn.attachments?.length || (!!pending?.filePreviews.length)) &&
+          <div className="message-attachments" role="group" aria-label="Attachments">
+            {turn.images?.map(({ id, name }) => <ImageAttachment key={id} src={apiUrl(`/images/${id}`)} name={name} loading="lazy" />)}
+            {turn.attachments?.map(({ id, name }) => <a key={id} className="file-attachment"
+              href={apiUrl(`/attachments/${id}`)} download={name} title={name} aria-label={"Download " + name}>
+              <FileText size={16} aria-hidden="true" /><span>{name}</span><Download size={14} aria-hidden="true" />
+            </a>)}
+            {pending?.filePreviews.map(({ name, src }, index) => src
+              ? <ImageAttachment key={src} src={src} name={name} />
+              : <div key={index} className="file-attachment" title={name}><FileText size={16} aria-hidden="true" /><span>{name}</span></div>)}
+          </div>}
+        {turn.prompt && <div className="bubble">{turn.prompt}</div>}
+        <div className="user-meta"><time dateTime={new Date(turn.createdAt).toISOString()}>{clock.format(turn.createdAt)}</time>
+          {turn.prompt && <CopyButton text={turn.prompt} label="Copy message" />}</div>
+      </div>
+      <div className="message-assistant">
+        <div className="assistant-content">
+          {turn.variants && <div className="variant-strip" role="group" aria-label="Turn variants">
+            {turn.variants.map((variant) => <Button key={variant.id} variant={variant.id === turn.id ? "secondary" : "ghost"}
+              aria-pressed={variant.id === turn.id} disabled={branchLocked}
+              onClick={() => previewVariant(variant.id, variant.applied)}>
+              <ProviderMark provider={variant.provider} small labelled />{variant.modelLabel}
+              <Stat {...variant} />{variant.applied ? " ✓" : ""}{variant.status === "completed" ? "" : ` · ${variant.status}`}
+            </Button>)}
+            {turn.variants.filter(({ canCompare }) => canCompare).length > 1 &&
+              <Button variant="ghost" onClick={() => compareVariants(turn)}>Compare</Button>}
+          </div>}
+          <div className="assistant-header">
+            <div className="identity"><ProviderMark provider={turn.provider} labelled />
+              <span className="identity-model">{turn.modelLabel}</span>
+              {turn.external && <span className="synced">Synced from native client</span>}</div>
+            {!!turn.changes.length && <button className="inline-diff" onClick={() => showDiff(turn.id)}
+              aria-label={`View changes from ${providerName[turn.provider]}`} aria-pressed={diffSelected}>
+              <GitCompareArrows size={14} /><Stat {...totals(turn.changes)} />
+            </button>}
+          </div>
+          {!!turn.reasoning && <Collapsible {...disclosure("thinking")} className="activity activity-group" label={turn.status === "running" ? <ThinkingTime start={turn.createdAt} /> : "Thinking"}>
+            <div className="thinking markdown"><ReplyMarkdown streaming={turn.status === "running"} components={replyComponents} prefix={`thinking-${turn.id}-`} text={turn.reasoning} /></div>
+          </Collapsible>}
+          {turn.activities.length > 0 && (
+            <Collapsible {...disclosure("steps")} className="activity activity-group"
+              label={<><Wrench size={14} /><span>{turn.status === "running" ? turn.activities.at(-1)?.label + " · " : ""}{turn.activities.length} {turn.activities.length === 1 ? "step" : "steps"}</span></>}>
+              <div className="activities">{turn.activities.map((activity, index) => {
+                const Icon = activityIcon[activity.kind];
+                if (activity.commandId) return (
+                  <Collapsible {...disclosure(activity.commandId)} className="activity" key={activity.commandId}
+                    label={<><Icon size={14} /><span>{activity.label}</span></>}>
+                    <CommandLog turnId={turn.id} commandId={activity.commandId} />
+                  </Collapsible>
+                );
+                return activity.detail ? (
+                  <Collapsible {...disclosure(String(index))} className="activity" key={index} label={<><Icon size={14} /><span>{activity.label}</span></>}>
+                    <pre>{activity.detail}</pre>
+                  </Collapsible>
+                ) : <div className="activity" key={index}><Icon size={14} /><span>{activity.label}</span></div>;
+              })}</div>
+            </Collapsible>
+          )}
+          {turnReplySections(turn).map(({ answer, steer }, index) => <Fragment key={index}>
+            {answer.trim() && <div className="markdown"><ReplyMarkdown streaming={turn.status === "running"} components={replyComponents} prefix={`answer-${turn.id}-${index}-`} text={answer} /></div>}
+            {steer && <div className="steered-message">
+              <div className="bubble">{steer.prompt}</div>
+              <div className="user-meta"><span>Steered</span>
+                <time dateTime={new Date(steer.createdAt).toISOString()}>{clock.format(steer.createdAt)}</time>
+                <CopyButton text={steer.prompt} label="Copy steered message" />
+              </div>
+            </div>}
+          </Fragment>)}
+          {turn.status === "running" && <div className="turn-state" role="status">
+            <span className="working-dot" aria-hidden="true" />
+            <span className="turn-state-label">
+              {pending ? (pending.preparing ? "Preparing checkpoint…" : "Sending…") : (interactions?.turnId === turn.id && interactions.activity) || "Working…"}
+            </span>
+          </div>}
+          {interactions?.turnId === turn.id && interactions.requests.map((request) => (
+            <RequestCard key={request.requestId} request={request} respond={(payload) => respond(turn.id, request.requestId, payload)} />
+          ))}
+          {retryId ? <div className="request-card">
+            <div className="request-title">Codex couldn't resume this conversation</div>
+            <p className="handoff-note">Baton can restore the archived Codex chat and retry your message.</p>
+            <div className="request-actions">
+              <Button disabled={!retryCodex} onClick={() => retryCodex?.(turn, retryId)}>Restore and retry in Baton</Button>
+            </div>
+          </div> : turn.status !== "running" && turn.error && <div className="turn-error">{turn.error}</div>}
+          {turn.status !== "running" && <div className="turn-actions">
+            {turn.answer && <CopyButton text={turn.answer} label="Copy reply" />}
+            {!!turn.changes.length && <IconButton label="Toggle changes for this turn" tooltip="View changes" onClick={() => showDiff(turn.id)}
+              aria-pressed={diffSelected}><GitCompareArrows size={15} /></IconButton>}
+            {turn.completedAt && !turn.error && !turn.external && <span>
+              {Math.max(1, Math.round((turn.completedAt - turn.createdAt) / 1_000))}s
+            </span>}
+            {turn.canRerun && <Button variant="ghost" disabled={branchLocked} onClick={() => rerun(turn)}>Edit and rerun</Button>}
+            {turn.canRerun && retryTurn && (turn.status === "failed" || turn.status === "interrupted") &&
+              <Button variant="ghost" disabled={branchLocked} onClick={() => retryTurn(turn)}>Retry</Button>}
+            {turn.canRerun && rollback && <Button variant="ghost" disabled={branchLocked} onClick={() => rollback(turn)}>Roll back</Button>}
+          </div>}
+        </div>
+      </div>
+    </article>
+  );
+});

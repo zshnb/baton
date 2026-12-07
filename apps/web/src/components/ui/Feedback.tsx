@@ -37,8 +37,10 @@ export function useCopy() {
     try {
       await navigator.clipboard.writeText(text);
       notify({ title: success });
+      return true;
     } catch {
       notify({ title: "Could not copy", description: "Select the text to copy it manually.", type: "error" });
+      return false;
     }
   };
 }

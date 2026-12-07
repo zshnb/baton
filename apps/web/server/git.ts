@@ -1,6 +1,7 @@
 import { execFile } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { cp, mkdir, mkdtemp, realpath, rm } from "node:fs/promises";
+import { constants } from "node:fs";
+import { copyFile, mkdir, mkdtemp, realpath, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { basename, join, resolve } from "node:path";
 import { promisify } from "node:util";
@@ -25,8 +26,12 @@ export async function locateProject(input: string) {
   } catch {
     throw new Error("Enter a folder inside a local Git repository.");
   }
-  const branch = (await git(path, ["branch", "--show-current"])).trim() || "detached HEAD";
+  const branch = await currentBranch(path);
   return { path, name: basename(path), branch };
+}
+
+export async function currentBranch(cwd: string): Promise<string> {
+  return (await git(cwd, ["branch", "--show-current"])).trim() || "detached HEAD";
 }
 
 export async function listProjectFiles(cwd: string): Promise<string[]> {
@@ -62,7 +67,7 @@ export async function snapshot(cwd: string): Promise<string> {
   try {
     const source = (await git(cwd, ["rev-parse", "--path-format=absolute", "--git-path", "index"])).replace(/\n$/, "");
     try {
-      await cp(source, index);
+      await copyFile(source, index, constants.COPYFILE_FICLONE);
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
       await git(cwd, ["read-tree", "--empty"], env);
@@ -127,28 +132,69 @@ export async function restoreCheckpoint(cwd: string, from: string, target: strin
 export async function changesBetween(cwd: string, before: string, after: string, file?: string, includePatches = true): Promise<Change[]> {
   if (before === after) return [];
   const base = ["--literal-pathspecs", "diff", "--no-ext-diff", "--no-textconv", "--no-renames"];
-  const stats = (await git(cwd, [...base, "--numstat", "-z", before, after, "--", ...(file ? [file] : [])], gitEnv, 4 * 1024 * 1024)).split("\0").filter(Boolean);
-  const changes: Change[] = [];
-  let remaining = 400_000;
-  for (const entry of stats) {
+  const records = (await git(cwd, [...base, "--raw", "--numstat", "-z", before, after, "--", ...(file ? [file] : [])],
+    gitEnv, 8 * 1024 * 1024)).split("\0");
+  const statuses = new Map<string, Change["status"]>();
+  let cursor = 0;
+  while (records[cursor]?.startsWith(":")) {
+    const status = records[cursor].at(-1);
+    if (status === "A" || status === "D" || status === "M" || status === "T") {
+      statuses.set(records[cursor + 1], status === "T" ? "M" : status);
+    }
+    cursor += 2;
+  }
+  const changes: Change[] = records.slice(cursor).filter(Boolean).map((entry) => {
     const match = /^(\d+|-)\t(\d+|-)\t([\s\S]+)$/.exec(entry);
     if (!match) throw new Error("Git returned an invalid numstat record.");
     const [, added, removed, path] = match;
-    const binary = added === "-";
-    let patch = "";
-    if (includePatches && !binary && (file === path || (remaining > 0 && Number(added) + Number(removed) <= 5_000))) {
-      try {
-        const text = await git(cwd, [...base, "--unified=3", before, after, "--", path], gitEnv, file ? 8 * 1024 * 1024 : 400_000);
-        if (file || text.length <= remaining) {
-          patch = text;
-          remaining -= text.length;
-        }
-      } catch (error) {
-        if ((error as NodeJS.ErrnoException).code !== "ERR_CHILD_PROCESS_STDIO_MAXBUFFER") throw error;
-        if (file) throw new Error("The file patch exceeds the 8 MB preview limit.");
+    const status = statuses.get(path);
+    return { path, additions: Number(added) || 0, deletions: Number(removed) || 0, binary: added === "-", patch: "", status };
+  });
+  if (!includePatches) return changes;
+  const candidates = changes.filter((change) => !change.binary &&
+    (file === change.path || change.additions + change.deletions <= 5_000));
+  let remaining = 400_000;
+  async function loadPatches(batch: Change[]): Promise<void> {
+    if (!batch.length || (!file && remaining <= 0)) return;
+    let text: string;
+    try {
+      text = await git(cwd, [...base, "--no-color", "--submodule=short", "--unified=3", before, after, "--",
+        ...batch.map(({ path }) => path)], gitEnv, file ? 8 * 1024 * 1024 : 400_000);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "ERR_CHILD_PROCESS_STDIO_MAXBUFFER") throw error;
+      if (file) throw new Error("The file patch exceeds the 8 MB preview limit.");
+      if (batch.length < 2) return;
+      const half = Math.ceil(batch.length / 2);
+      await loadPatches(batch.slice(0, half));
+      await loadPatches(batch.slice(half));
+      return;
+    }
+    // With renames disabled both Git outputs use tree order and emit one section per path.
+    const sections = text.split(/(?=^diff --git )/m);
+    if (sections.length !== batch.length && batch.length > 1) {
+      for (const change of batch) await loadPatches([change]);
+      return;
+    }
+    for (const [index, change] of batch.entries()) {
+      const patch = sections[index];
+      if (patch && (file || patch.length <= remaining)) {
+        change.patch = patch;
+        remaining -= patch.length;
       }
     }
-    changes.push({ path, additions: Number(added) || 0, deletions: Number(removed) || 0, binary, patch });
   }
+  let batch: Change[] = [];
+  let argumentBytes = 0;
+  for (const change of candidates) {
+    const bytes = Buffer.byteLength(change.path) + 8;
+    if (argumentBytes + bytes > 64_000) {
+      await loadPatches(batch);
+      batch = [];
+      argumentBytes = 0;
+    }
+    batch.push(change);
+    argumentBytes += bytes;
+  }
+  await loadPatches(batch);
   return changes;
 }

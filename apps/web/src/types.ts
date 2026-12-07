@@ -16,7 +16,7 @@ export type PublicRelease = {
   downloadUrl?: string;
 };
 export type Project = { id: string; name: string; path: string; branch: string };
-export type Thread = { id: string; projectId: string | null; title: string; activeLeafTurnId?: string | null; initialCheckpoint?: string | null; workspacePath?: string };
+export type Thread = { id: string; projectId: string | null; title: string; lastActivityAt?: number; activeLeafTurnId?: string | null; initialCheckpoint?: string | null; workspacePath?: string };
 export type NativeSessionRecord = {
   threadId: string;
   provider: Provider;
@@ -31,7 +31,7 @@ export type NativeSessionLink = {
   resumeCommand: string;
   profileNote?: string;
 };
-export type Change = { path: string; additions: number; deletions: number; patch: string; binary: boolean };
+export type Change = { path: string; additions: number; deletions: number; patch: string; binary: boolean; status?: "A" | "M" | "D" };
 export type Activity = { label: string; kind: "command" | "file_change" | "tool" | "plan"; detail?: string; commandId?: string };
 export type CommandOutput = { text: string; truncated: boolean; finished: boolean };
 export type CommandOutputFrame = CommandOutput & { mode: "append" | "replace" };
@@ -99,13 +99,15 @@ export type StreamMessage =
   | { type: "turn"; turn: Turn }
   | { type: "text"; text: string }
   | { type: "reasoning"; text: string }
+  | { type: "preparing" }
+  | { type: "error"; error: string; code?: string }
   | { type: "command"; activity: Activity }
   | { type: "steerable"; enabled: boolean }
   | { type: "steer"; message: SteeredMessage }
-  | { type: "activity"; label: string }
+  | { type: "activity"; label: string; activity?: Activity }
   | { type: "interaction"; interaction: Interaction }
   | { type: "resolved"; requestId: string }
-  | { type: "finished"; turn: Turn; view?: ThreadView; notification?: ThreadReadState & { title: string } };
+  | { type: "finished"; turn: Turn; thread?: Thread; view?: ThreadView; notification?: ThreadReadState & { title: string } };
 
 export function updateCommand(activities: Activity[], activity: Activity): Activity[] {
   const index = activities.findIndex(({ commandId }) => commandId === activity.commandId);

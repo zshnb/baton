@@ -214,7 +214,7 @@ test("streams edits and resumes provider sessions after restarting Baton without
         await reader.cancel();
       }
       assert.ok(finished);
-      assert.deepEqual(events, ["history", "turn", "activity", ...(provider === "antigravity" ? ["interaction", "resolved"] : []), "text", "activity", "text", "finished"]);
+      assert.deepEqual(events, ["preparing", "history", "turn", "activity", ...(provider === "antigravity" ? ["interaction", "resolved"] : []), "text", "activity", "text", "finished"]);
       assert.deepEqual(liveSteps, ["Check workspace", "Saved edit"]);
       assert.deepEqual(finished.activities, [
         { kind: "command", label: "Check workspace", detail: '{"output":"Workspace ready"}' },
@@ -237,14 +237,28 @@ test("streams edits and resumes provider sessions after restarting Baton without
     assert.deepEqual(await (await markRead(0)).json(), { completed: 4, read: 1 });
     assert.deepEqual(await (await markRead(2)).json(), { completed: 4, read: 2 });
     assert.deepEqual(await (await markRead(2)).json(), { completed: 4, read: 2 });
+    const renamed = await request(`/api/threads/${thread.id}/rename`, { title: "  My coding session  " });
+    assert.equal(renamed.status, 200);
+    assert.equal((await renamed.json()).title, "My coding session");
+    const bootstrap = await (await fetch(url + "/api/bootstrap")).json();
+    assert.equal(bootstrap.workspace.threads.find(({ id }: { id: string }) => id === thread.id).title, "My coding session");
+    assert.equal(bootstrap.queueMode, "steer");
+    assert.equal(bootstrap.conversationWidth, "wide");
     assert.equal(first.status, "completed");
     assert.equal(second.status, "completed");
     assert.equal(second.parentId, first.id);
     assert.equal(third.parentId, second.id);
     assert.equal(first.changes[0].additions, 1);
-    assert.match(first.changes[0].patch, /^\+antigravity$/m);
-    assert.match(second.changes[0].patch, /^\+codex$/m);
-    assert.doesNotMatch(first.changes[0].patch, /^\+unstaged user work$/m);
+    assert.equal(first.changes[0].patch, "");
+    assert.equal(second.changes[0].patch, "");
+    const patch = async (id: string) => {
+      const response = await fetch(url + `/api/diff?turnId=${id}&file=example.txt`);
+      assert.equal(response.status, 200);
+      return (await response.json() as Turn["changes"])[0].patch;
+    };
+    assert.match(await patch(first.id), /^\+antigravity$/m);
+    assert.match(await patch(second.id), /^\+codex$/m);
+    assert.doesNotMatch(await patch(first.id), /^\+unstaged user work$/m);
     assert.equal(await git("ls-files", "--stage"), staged);
     assert.equal(seen.length, 2);
     for (const batch of seen) {

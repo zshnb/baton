@@ -15,6 +15,16 @@ type Phase = "idle" | "checking" | "current" | "available" | "downloading" | "in
 type Release = Omit<PublicRelease, "url"> & { url?: string };
 const signedUpdates = import.meta.env.VITE_BATON_UPDATER_ENABLED === "true";
 
+export async function checkUpdateAvailable(): Promise<boolean> {
+  if (signedUpdates) {
+    const update = await check({ timeout: 15_000 });
+    await update?.close();
+    return !!update;
+  }
+  const version = await getVersion();
+  return !!(await api<PublicRelease | null>(`/desktop-release?version=${encodeURIComponent(version)}`));
+}
+
 export function DesktopUpdates({ activeRuns, onInstalling }: {
   activeRuns: boolean;
   onInstalling: (installing: boolean) => void;

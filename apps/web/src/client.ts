@@ -60,6 +60,7 @@ export async function streamTurn(payload: unknown, onMessage: (message: StreamMe
   const result = await request("/turns", requestOptions(payload));
   let finished = false;
   for await (const message of readMessages<StreamMessage>(result)) {
+    if (message.type === "error") throw new ApiError(message.error, message.code);
     onMessage(message);
     if (message.type === "finished") finished = true;
   }

@@ -1,18 +1,18 @@
 import { randomUUID } from "node:crypto";
 import { chmodSync, mkdirSync } from "node:fs";
 import { join } from "node:path";
-import { DatabaseSync } from "node:sqlite";
+import { DatabaseSync, type StatementSync } from "node:sqlite";
 import type { PermissionMode } from "@baton/harness";
 import type { Activity, Change, ConversationWidth, FileAttachment, ImageAttachment, NativeSessionRecord, Opened, Project, Provider, ProviderSettings, QueueMode, SteeredMessage, Thread, ThreadReadState, ThreadView, Turn, Workspace } from "../src/types.ts";
 
 export type StoredImage = ImageAttachment & { data: Uint8Array };
 export type StoredAttachment = FileAttachment & { data: Uint8Array };
 type ProjectFields = Omit<Project, "id">;
-type ThreadRow = Omit<Thread, "projectId"> & { projectId: string; standalone: number; path: string };
+type ThreadRow = Omit<Thread, "projectId"> & { projectId: string; standalone: number; path: string; customTitle: number };
 // Standalone threads use their own Git workspace for checkpoints.
 const selectThreads = "SELECT threads.*, projects.standalone, projects.path FROM threads JOIN projects ON projects.id = threads.projectId";
 
-function publicThread({ standalone, path, ...thread }: ThreadRow): Thread {
+function publicThread({ standalone, path, customTitle: _customTitle, ...thread }: ThreadRow): Thread {
   return standalone ? { ...thread, projectId: null, workspacePath: path } : thread;
 }
 type TurnRow = Omit<Turn, "activities" | "changes" | "external" | "images" | "attachments" | "steers" | "variants" | "canRerun"> & {
@@ -23,9 +23,12 @@ type TurnRow = Omit<Turn, "activities" | "changes" | "external" | "images" | "at
   attachments: string;
   steers: string;
   preferred: number;
+  additions: number;
+  deletions: number;
 };
 export class Store {
   #db: DatabaseSync;
+  #turnReaders = new Map<string, StatementSync>();
 
   constructor(directory: string) {
     mkdirSync(directory, { recursive: true, mode: 0o700 });
@@ -97,6 +100,26 @@ export class Store {
     if (!this.#db.prepare("PRAGMA table_info(projects)").all().some(({ name }) => name === "standalone")) {
       this.#db.exec("ALTER TABLE projects ADD COLUMN standalone INTEGER NOT NULL DEFAULT 0");
     }
+    if (!this.#db.prepare("PRAGMA table_info(threads)").all().some(({ name }) => name === "customTitle")) {
+      this.#db.exec(`
+        BEGIN IMMEDIATE;
+        ALTER TABLE threads ADD COLUMN customTitle INTEGER NOT NULL DEFAULT 0;
+        ALTER TABLE threads ADD COLUMN lastActivityAt INTEGER NOT NULL DEFAULT 0;
+        UPDATE threads SET lastActivityAt = coalesce((SELECT max(coalesce(completedAt, createdAt)) FROM turns WHERE threadId = threads.id), 0);
+        COMMIT;
+      `);
+    }
+    if (!this.#db.prepare("PRAGMA table_info(turns)").all().some(({ name }) => name === "additions")) {
+      this.#db.exec(`
+        BEGIN IMMEDIATE;
+        ALTER TABLE turns ADD COLUMN additions INTEGER NOT NULL DEFAULT 0;
+        ALTER TABLE turns ADD COLUMN deletions INTEGER NOT NULL DEFAULT 0;
+        UPDATE turns SET
+          additions = coalesce((SELECT sum(json_extract(value, '$.additions')) FROM json_each(changes)), 0),
+          deletions = coalesce((SELECT sum(json_extract(value, '$.deletions')) FROM json_each(changes)), 0);
+        COMMIT;
+      `);
+    }
   }
 
   theme(): "light" | "dark" | null {
@@ -151,7 +174,7 @@ export class Store {
   workspace(): Workspace {
     return {
       projects: this.#db.prepare("SELECT id, name, path, branch FROM projects WHERE standalone = 0 ORDER BY rowid").all() as Project[],
-      threads: (this.#db.prepare(`${selectThreads} ORDER BY threads.rowid DESC`).all() as ThreadRow[]).map(publicThread),
+      threads: (this.#db.prepare(`${selectThreads} ORDER BY threads.lastActivityAt DESC, threads.rowid DESC`).all() as ThreadRow[]).map(publicThread),
     };
   }
 
@@ -165,6 +188,15 @@ export class Store {
       SELECT projects.id, projects.name, projects.path, projects.branch
       FROM projects JOIN threads ON threads.projectId = projects.id WHERE threads.id = ?
     `).get(id) as Project | undefined;
+  }
+
+  renameThread(id: string, title: string): Thread | undefined {
+    this.#db.prepare("UPDATE threads SET title = ?, customTitle = 1 WHERE id = ?").run(title, id);
+    return this.thread(id);
+  }
+
+  saveBranch(projectId: string, branch: string): void {
+    this.#db.prepare("UPDATE projects SET branch = ? WHERE id = ? AND branch <> ?").run(branch, projectId, branch);
   }
 
   thread(id: string): Thread | undefined {
@@ -187,7 +219,7 @@ export class Store {
   }
 
   #readTurns(selection: string, id: string): Turn[] {
-    const rows = this.#db.prepare(`
+    const reader = this.#turnReaders.get(selection) ?? this.#db.prepare(`
       SELECT turns.*, native_turn_origins.external, (
         SELECT json_group_array(json_object('id', id, 'name', name, 'mimeType', mimeType))
         FROM (SELECT id, name, mimeType FROM turn_images WHERE turnId = turns.id ORDER BY rowid)
@@ -197,11 +229,12 @@ export class Store {
       ) AS attachments FROM turns
       LEFT JOIN native_turn_origins ON native_turn_origins.turnId = turns.id
       WHERE ${selection} ORDER BY turns.rowid
-    `).all(id) as TurnRow[];
-    return rows.map(({ external, images, attachments, steers, reasoning, preferred: _, ...row }) => ({
+    `);
+    this.#turnReaders.set(selection, reader);
+    return (reader.all(id) as TurnRow[]).map(({ external, images, attachments, steers, reasoning, preferred: _, additions: _added, deletions: _removed, ...row }) => ({
       ...row,
       activities: JSON.parse(row.activities) as Activity[],
-      changes: JSON.parse(row.changes) as Change[],
+      changes: (JSON.parse(row.changes) as Change[]).map(({ patch: _, ...change }) => ({ ...change, patch: "" })),
       ...(external ? { external: true as const } : {}),
       ...(images !== "[]" ? { images: JSON.parse(images) as ImageAttachment[] } : {}),
       ...(attachments !== "[]" ? { attachments: JSON.parse(attachments) as FileAttachment[] } : {}),
@@ -224,6 +257,22 @@ export class Store {
     )`, leaf);
   }
 
+  latestCheckpoint(threadId: string, leaf?: string): string | null | undefined {
+    const thread = this.thread(threadId);
+    const start = leaf ?? thread?.activeLeafTurnId;
+    if (!start) return thread?.initialCheckpoint;
+    const row = this.#db.prepare(`
+      WITH RECURSIVE ancestry(parentId, afterCheckpoint) AS (
+        SELECT parentId, afterCheckpoint FROM turns WHERE id = ?
+        UNION ALL
+        SELECT t.parentId, t.afterCheckpoint FROM turns t JOIN ancestry a ON t.id = a.parentId
+        WHERE a.afterCheckpoint IS NULL
+      )
+      SELECT afterCheckpoint FROM ancestry WHERE afterCheckpoint IS NOT NULL LIMIT 1
+    `).get(start);
+    return row?.afterCheckpoint as string | undefined ?? thread?.initialCheckpoint;
+  }
+
   branchTip(id: string): string {
     const select = this.#db.prepare("SELECT id FROM turns WHERE parentId = ? ORDER BY preferred DESC, rowid DESC LIMIT 1");
     let next: string | undefined;
@@ -233,25 +282,30 @@ export class Store {
 
   view(threadId: string, leaf?: string): ThreadView {
     const thread = this.thread(threadId);
-    const active = new Set(this.turns(threadId).map(({ id }) => id));
-    const turns = this.turns(threadId, leaf);
-    const summaries = (condition: string, value: string) => (this.#db.prepare(`
-      SELECT id, provider, modelLabel, status, afterCheckpoint,
-        coalesce((SELECT sum(json_extract(value, '$.additions')) FROM json_each(changes)), 0) AS additions,
-        coalesce((SELECT sum(json_extract(value, '$.deletions')) FROM json_each(changes)), 0) AS deletions
-      FROM turns WHERE ${condition} ORDER BY rowid
-    `).all(value) as Array<Pick<Turn, "id" | "provider" | "modelLabel" | "status"> & { afterCheckpoint: string | null; additions: number; deletions: number }>)
-      .map(({ afterCheckpoint, ...row }) => ({
+    const turns = this.turns(threadId, leaf ?? thread?.activeLeafTurnId);
+    const active = new Set((leaf && leaf !== thread?.activeLeafTurnId ? this.turns(threadId, thread?.activeLeafTurnId) : turns)
+      .map(({ id }) => id));
+    const rows = this.#db.prepare(`
+      SELECT id, parentId, variantGroupId, provider, modelLabel, status, afterCheckpoint, additions, deletions
+      FROM turns WHERE threadId = ? ORDER BY rowid
+    `).all(threadId) as Pick<TurnRow, "id" | "parentId" | "variantGroupId" | "provider" | "modelLabel" | "status"
+      | "afterCheckpoint" | "additions" | "deletions">[];
+    const groups = new Map<string, NonNullable<Turn["variants"]>>();
+    const detachedRoots: NonNullable<Turn["variants"]> = [];
+    for (const { afterCheckpoint, parentId, variantGroupId, ...row } of rows) {
+      const summary = {
         ...row, applied: active.has(row.id), canApply: row.status === "completed" && !!afterCheckpoint, canCompare: !!afterCheckpoint,
-      }));
-    const root = turns[0];
-    const visibleRoots = root ? new Set(summaries("variantGroupId = ?", root.variantGroupId!).map(({ id }) => id)) : new Set<string>();
-    const detachedRoots = summaries("threadId = ? AND parentId IS NULL", threadId).filter(({ id }) => !visibleRoots.has(id));
+      };
+      const group = groups.get(variantGroupId!) ?? [];
+      group.push(summary);
+      groups.set(variantGroupId!, group);
+      if (!parentId && variantGroupId !== turns[0]?.variantGroupId) detachedRoots.push(summary);
+    }
     return {
       activeLeafTurnId: thread?.activeLeafTurnId ?? null, initialCheckpoint: thread?.initialCheckpoint ?? null,
       ...(detachedRoots.length ? { detachedRoots } : {}),
       turns: turns.map((turn) => {
-        const group = summaries("variantGroupId = ?", turn.variantGroupId!);
+        const group = groups.get(turn.variantGroupId!) ?? [];
         return {
           ...turn, canRerun: !turn.external && turn.status !== "running" && !!turn.baseCheckpoint,
           ...(group.length > 1 ? { variants: group } : {}),
@@ -415,9 +469,9 @@ export class Store {
         RETURNING id, name, path, branch
       `).get(randomUUID(), fields.name, fields.path, fields.branch) as Project;
       if (!project) throw new Error("This folder is the workspace of a standalone thread.");
-      const latest = this.#db.prepare("SELECT * FROM threads WHERE projectId = ? ORDER BY rowid DESC LIMIT 1")
-        .get(project.id) as Thread | undefined;
-      const thread = latest ?? this.createThread(project.id);
+      const latest = this.#db.prepare(`${selectThreads} WHERE threads.projectId = ?
+        ORDER BY threads.lastActivityAt DESC, threads.rowid DESC LIMIT 1`).get(project.id) as ThreadRow | undefined;
+      const thread = latest ? publicThread(latest) : this.createThread(project.id);
       this.#db.exec("COMMIT");
       return { project, thread };
     } catch (error) {
@@ -452,7 +506,7 @@ export class Store {
 
   #insertThread(projectId: string): Thread {
     const id = randomUUID();
-    this.#db.prepare("INSERT INTO threads (id, projectId, title) VALUES (?, ?, ?)").run(id, projectId, "New thread");
+    this.#db.prepare("INSERT INTO threads (id, projectId, title, lastActivityAt) VALUES (?, ?, ?, ?)").run(id, projectId, "New thread", Date.now());
     return this.thread(id)!;
   }
 
@@ -536,7 +590,7 @@ export class Store {
       turn.afterCheckpoint ??= null;
       if (!rerun && !turn.parentId) {
         const title = turn.prompt.replace(/\s+/g, " ").trim() || images[0]?.name || attachments[0]?.name || "New thread";
-        this.#db.prepare("UPDATE threads SET title = ? WHERE id = ?")
+        this.#db.prepare("UPDATE threads SET title = ? WHERE id = ? AND customTitle = 0")
           .run(title.length > 38 ? title.slice(0, 37) + "…" : title, turn.threadId);
       }
       this.#db.prepare(`
@@ -545,6 +599,7 @@ export class Store {
           VALUES (?, ?, ?, ?, ?, ?, ?, '', '[]', '[]', ?, NULL, ?, NULL, ?, ?, ?, ?)
       `).run(turn.id, turn.parentId, turn.threadId, turn.provider, turn.model, turn.modelLabel,
         turn.prompt, turn.status, turn.createdAt, turn.variantGroupId, turn.branchAnchorId, turn.baseCheckpoint, rerun ? 0 : 1);
+      this.#db.prepare("UPDATE threads SET lastActivityAt = ? WHERE id = ?").run(turn.createdAt, turn.threadId);
       if (!rerun) this.#activate(turn.threadId, turn.id);
       if (turn.baseCheckpoint) this.#db.prepare("UPDATE threads SET initialCheckpoint = coalesce(initialCheckpoint, ?) WHERE id = ?")
         .run(turn.baseCheckpoint, turn.threadId);
@@ -574,9 +629,12 @@ export class Store {
       const newlyCompleted = turn.status === "completed"
         && this.#db.prepare("SELECT status FROM turns WHERE id = ?").get(turn.id)?.status === "running";
       this.#db.prepare(`
-        UPDATE turns SET answer = ?, reasoning = ?, steers = ?, activities = ?, changes = ?, status = ?, error = ?, completedAt = ?, afterCheckpoint = ? WHERE id = ?
-      `).run(turn.answer, turn.reasoning ?? "", JSON.stringify(turn.steers ?? []), JSON.stringify(turn.activities), JSON.stringify(turn.changes), turn.status,
+        UPDATE turns SET answer = ?, reasoning = ?, steers = ?, activities = ?, changes = ?, additions = ?, deletions = ?, status = ?, error = ?, completedAt = ?, afterCheckpoint = ? WHERE id = ?
+      `).run(turn.answer, turn.reasoning ?? "", JSON.stringify(turn.steers ?? []), JSON.stringify(turn.activities), JSON.stringify(turn.changes),
+        turn.changes.reduce((sum, change) => sum + change.additions, 0),
+        turn.changes.reduce((sum, change) => sum + change.deletions, 0), turn.status,
         turn.error, turn.completedAt, turn.afterCheckpoint ?? null, turn.id);
+      this.#db.prepare("UPDATE threads SET lastActivityAt = ? WHERE id = ?").run(turn.completedAt ?? Date.now(), turn.threadId);
       if (rerunProjectId) {
         if (turn.status === "completed") this.#activate(turn.threadId, turn.id);
         this.clearRecovery(rerunProjectId);

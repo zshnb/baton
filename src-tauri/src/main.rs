@@ -3,13 +3,15 @@ use std::{
     fs::{self, File},
     io::{BufRead, BufReader, Read},
     net::IpAddr,
+    path::PathBuf,
     process::{Child, Command, Stdio},
-    sync::{mpsc, Mutex},
+    sync::{atomic::{AtomicBool, Ordering}, mpsc, Arc, Mutex},
     thread,
     time::{Duration, Instant},
 };
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
+use tauri_plugin_dialog::{DialogExt, MessageDialogButtons};
 use tauri::{
     ipc::CapabilityBuilder, path::BaseDirectory, webview::{DownloadEvent, NewWindowResponse}, Manager, RunEvent, Url, WebviewUrl,
     WebviewWindowBuilder, WindowEvent,
@@ -22,11 +24,47 @@ struct Endpoint {
     theme: Option<tauri::Theme>,
 }
 
-struct Service(Mutex<Child>);
+struct Service {
+    child: Mutex<Child>,
+    active: Arc<AtomicBool>,
+    confirming_close: AtomicBool,
+    window_state: PathBuf,
+}
+
+#[derive(Deserialize, Serialize)]
+struct WindowGeometry {
+    x: i32,
+    y: i32,
+    width: u32,
+    height: u32,
+    maximized: bool,
+}
+
+fn save_window(app: &tauri::AppHandle) {
+    let Some(service) = app.try_state::<Service>() else { return };
+    let Some(window) = app.get_webview_window("main") else { return };
+    let (Ok(position), Ok(size), Ok(maximized)) = (window.outer_position(), window.inner_size(), window.is_maximized())
+        else { return };
+    if window.is_minimized().unwrap_or(false) || window.is_fullscreen().unwrap_or(false) { return }
+    if maximized {
+        if let Some(mut geometry) = fs::read(&service.window_state).ok()
+            .and_then(|data| serde_json::from_slice::<WindowGeometry>(&data).ok()) {
+            geometry.maximized = true;
+            if let Ok(data) = serde_json::to_vec(&geometry) { let _ = fs::write(&service.window_state, data); }
+            return;
+        }
+    }
+    let geometry = WindowGeometry { x: position.x, y: position.y, width: size.width, height: size.height, maximized };
+    if let Some(parent) = service.window_state.parent() {
+        if fs::create_dir_all(parent).is_err() { return }
+    }
+    if let Ok(data) = serde_json::to_vec(&geometry) { let _ = fs::write(&service.window_state, data); }
+}
+
 
 impl Service {
     fn stop(&self) {
-        let mut child = self.0.lock().unwrap_or_else(|error| error.into_inner());
+        let mut child = self.child.lock().unwrap_or_else(|error| error.into_inner());
         drop(child.stdin.take());
         let deadline = Instant::now() + Duration::from_secs(3);
         while Instant::now() < deadline {
@@ -132,12 +170,29 @@ fn setup(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
         .stderr(Stdio::from(log))
         .spawn()?;
     let stdout = child.stdout.take().ok_or("The service did not provide stdout.")?;
-    let service = Service(Mutex::new(child));
+    let active = Arc::new(AtomicBool::new(false));
+    let activity = active.clone();
+    let service = Service {
+        child: Mutex::new(child),
+        active,
+        confirming_close: AtomicBool::new(false),
+        window_state: app.path().app_config_dir()?.join("window.json"),
+    };
     let (sender, ready) = mpsc::sync_channel(1);
     thread::spawn(move || {
+        let mut stdout = BufReader::new(stdout);
         let mut line = String::new();
-        let result = BufReader::new(stdout).take(4096).read_line(&mut line);
-        let _ = sender.send(result.map(|_| line));
+        let result = stdout.by_ref().take(4096).read_line(&mut line);
+        let _ = sender.send(result.map(|_| std::mem::take(&mut line)));
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct ActiveTurns { active_turns: usize }
+        for line in stdout.lines().map_while(Result::ok) {
+            if let Ok(status) = serde_json::from_str::<ActiveTurns>(&line) {
+                activity.store(status.active_turns > 0, Ordering::Release);
+            }
+        }
+        activity.store(false, Ordering::Release);
     });
     let line = ready.recv_timeout(Duration::from_secs(12))??;
     let endpoint: Endpoint = serde_json::from_str(&line)?;
@@ -177,7 +232,7 @@ fn setup(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
         .center();
     #[cfg(target_os = "macos")]
     let window = window.title_bar_style(tauri::TitleBarStyle::Overlay).hidden_title(true);
-    window
+    let window = window
         .on_navigation(move |url| {
             let local = url.scheme() == "http"
                 && url.host_str() == Some("127.0.0.1")
@@ -204,6 +259,28 @@ fn setup(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
             _ => true,
         })
         .build()?;
+    if let Some(geometry) = fs::read(&service.window_state).ok()
+        .and_then(|data| serde_json::from_slice::<WindowGeometry>(&data).ok()) {
+        if let Ok(monitors) = window.available_monitors() {
+            let monitor = monitors.iter().find(|monitor| {
+                let area = monitor.work_area();
+                let x = i64::from(geometry.x) + 40;
+                let y = i64::from(geometry.y) + 20;
+                x >= i64::from(area.position.x) && x < i64::from(area.position.x) + i64::from(area.size.width) &&
+                    y >= i64::from(area.position.y) && y < i64::from(area.position.y) + i64::from(area.size.height)
+            });
+            if let Some(monitor) = monitor {
+                let area = monitor.work_area();
+                let width = geometry.width.clamp(1, area.size.width.max(1));
+                let height = geometry.height.clamp(1, area.size.height.max(1));
+                let x = geometry.x.min(area.position.x.saturating_add((area.size.width.saturating_sub(width)) as i32));
+                let y = geometry.y.min(area.position.y.saturating_add((area.size.height.saturating_sub(height)) as i32));
+                let _ = window.set_size(tauri::PhysicalSize::new(width, height));
+                let _ = window.set_position(tauri::PhysicalPosition::new(x, y));
+                if geometry.maximized { let _ = window.maximize(); }
+            }
+        }
+    }
     app.manage(service);
     Ok(())
 }
@@ -220,7 +297,28 @@ fn main() {
                 return;
             }
             match event {
-                WindowEvent::CloseRequested { .. } => window.app_handle().exit(0),
+                WindowEvent::CloseRequested { api, .. } => {
+                    api.prevent_close();
+                    let app = window.app_handle();
+                    let service = app.state::<Service>();
+                    if !service.active.load(Ordering::Acquire) {
+                        save_window(app);
+                        app.exit(0);
+                        return;
+                    }
+                    if service.confirming_close.swap(true, Ordering::AcqRel) { return }
+                    let handle = app.clone();
+                    window.dialog().message("A turn is still running. Quit Baton and stop the turn?")
+                        .title("Quit Baton?")
+                        .buttons(MessageDialogButtons::OkCancelCustom("Quit Baton".into(), "Keep running".into()))
+                        .show(move |quit| {
+                            handle.state::<Service>().confirming_close.store(false, Ordering::Release);
+                            if quit {
+                                save_window(&handle);
+                                handle.exit(0);
+                            }
+                        });
+                }
                 WindowEvent::Focused(focused) => {
                     if let Some(view) = window.get_webview_window("main") {
                         let event = if *focused { "baton:focus" } else { "baton:blur" };
@@ -233,6 +331,9 @@ fn main() {
         .build(tauri::generate_context!())
         .expect("Could not start Baton")
         .run(|app, event| {
+            if let RunEvent::ExitRequested { .. } = event {
+                save_window(app);
+            }
             if let RunEvent::Exit = event {
                 if let Some(service) = app.try_state::<Service>() {
                     service.stop();

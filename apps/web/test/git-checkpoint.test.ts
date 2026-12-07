@@ -46,3 +46,27 @@ test("checkpoint restore refuses an ignored path that would be overwritten", asy
   await assert.rejects(restoreCheckpoint(path, await snapshot(path), ref));
   assert.equal(await readFile(join(path, "collision"), "utf8"), "do not overwrite\n");
 });
+
+
+test("batched diffs keep patch text and status associated with each path", async (t) => {
+  const { path } = await scratchProject();
+  t.after(() => rm(path, { recursive: true, force: true }));
+  const unusual = "a\tfile\nwith newline.txt";
+  await writeFile(join(path, unusual), "original text\n");
+  await writeFile(join(path, "deleted.txt"), "removed text\n");
+  const before = await snapshot(path);
+
+  await writeFile(join(path, unusual), "updated text\n");
+  await writeFile(join(path, "binary.bin"), Buffer.from([0, 1, 2]));
+  await writeFile(join(path, "new.txt"), "added text\n");
+  await rm(join(path, "deleted.txt"));
+  const changes = await changesBetween(path, before, await snapshot(path));
+  assert.deepEqual(changes.map(({ path, status }) => [path, status]), [
+    [unusual, "M"], ["binary.bin", "A"], ["deleted.txt", "D"], ["new.txt", "A"],
+  ]);
+  assert.match(changes[0].patch, /^\+updated text$/m);
+  assert.equal(changes[1].binary, true);
+  assert.equal(changes[1].patch, "");
+  assert.match(changes[2].patch, /^-removed text$/m);
+  assert.match(changes[3].patch, /^\+added text$/m);
+});

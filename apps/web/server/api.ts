@@ -15,7 +15,7 @@ import { conversationWidths, queueModes, updateCommand } from "../src/types.ts";
 import { CommandOutputHub } from "./command-output.ts";
 import { attachmentName, stageAttachments } from "./attachments.ts";
 import { ProjectFileSearch } from "./file-search.ts";
-import { changesBetween, checkpointTree, deleteCheckpoints, deleteThreadCheckpoints, locateProject, restoreCheckpoint, saveCheckpoint, saveSafetyCheckpoint, scratchProject, snapshot } from "./git.ts";
+import { currentBranch, changesBetween, checkpointTree, deleteCheckpoints, deleteThreadCheckpoints, locateProject, restoreCheckpoint, saveCheckpoint, saveSafetyCheckpoint, scratchProject, snapshot } from "./git.ts";
 import { externalLink, openProjectFile, resolveProjectFile } from "./links.ts";
 import { configuredDriver, defaultProviderSettings, modelVisibility, nativeLink, providerConfig, providerConnection, providerDirectory, providerId, providerProfile } from "./providers.ts";
 import { Store, type StoredAttachment, type StoredImage } from "./store.ts";
@@ -234,6 +234,7 @@ export function createApi(options: {
   directory?: string;
   drivers?: Record<Provider, HarnessDriver>;
   desktop?: boolean;
+  onActiveTurnsChanged?: (count: number) => void;
   openUrl?: (url: string) => void | Promise<void>;
 } = {}) {
   const directory = options.directory ?? process.env.BATON_DATA_DIR ?? join(homedir(), ".baton");
@@ -246,7 +247,7 @@ export function createApi(options: {
   const deleting = new Map<string, Promise<WorkspaceChange>>();
   const deletingProjects = new Map<string, { path: string; result: Promise<ProjectDeletion> }>();
   const logins = new Map<Provider, LoginJob>();
-  const catalogCache = new Map<string, { expires: number; value: Promise<Catalog> }>();
+  const catalogCache = new Map<string, { expires: number; value?: ProviderStatus; pending?: Promise<ProviderStatus> }>();
   const quotaReads = new Map<Provider, { expires: number; value: Promise<Quota> }>();
   const observedQuotas = new Map<Provider, Quota>();
   let closing: Promise<void> | undefined;
@@ -283,14 +284,25 @@ export function createApi(options: {
     }
   }
 
-  function discoveredModels(project?: Project): Promise<Catalog> {
-    const key = project?.id ?? "";
-    const cached = catalogCache.get(key);
-    if (cached && cached.expires > Date.now()) return cached.value;
-    const value = Promise.all(providerId.options.map(async (provider) => [provider, await probe(provider, project?.path ?? tmpdir())] as const))
-      .then((entries) => Object.fromEntries(entries) as Catalog);
-    catalogCache.set(key, { expires: Date.now() + 90_000, value });
-    return value;
+  function invalidateCatalog(provider: Provider) {
+    for (const key of catalogCache.keys()) if (key.startsWith(`${provider}:`)) catalogCache.delete(key);
+  }
+
+  async function discoveredModel(provider: Provider, project?: Project, stale = false): Promise<Catalog[Provider]> {
+    const scopedProject = provider === "deepseek" ? undefined : project;
+    const key = `${provider}:${scopedProject?.id ?? ""}`;
+    const previous = catalogCache.get(key);
+    if (previous?.value && previous.expires > Date.now()) return previous.value;
+    if (previous?.pending) return stale && previous.value ? previous.value : previous.pending;
+    const entry: NonNullable<typeof previous> = { expires: 0, value: previous?.value };
+    entry.pending = probe(provider, scopedProject?.path ?? tmpdir()).then((value) => {
+      entry.value = value;
+      entry.expires = Date.now() + 90_000;
+      entry.pending = undefined;
+      return value;
+    });
+    catalogCache.set(key, entry);
+    return stale && entry.value ? entry.value : entry.pending;
   }
 
   function catalogProject(id: string | null): Project | undefined {
@@ -300,17 +312,17 @@ export function createApi(options: {
     return project;
   }
 
+  async function visibleModels(provider: Provider, project?: Project, stale = false): Promise<Catalog[Provider]> {
+    const status = await discoveredModel(provider, project, stale);
+    const { hiddenModelIds } = settings(provider);
+    return hiddenModelIds?.length
+      ? { ...status, hiddenModelIds, models: status.models.filter(({ id }) => !hiddenModelIds.includes(id)) }
+      : status;
+  }
+
   async function models(project?: Project): Promise<Catalog> {
-    const catalog = { ...await discoveredModels(project) };
-    for (const provider of providerId.options) {
-      const { hiddenModelIds } = settings(provider);
-      if (!hiddenModelIds?.length) continue;
-      const status = catalog[provider];
-      catalog[provider] = {
-        ...status, hiddenModelIds, models: status.models.filter(({ id }) => !hiddenModelIds.includes(id)),
-      };
-    }
-    return catalog;
+    const entries = await Promise.all(providerId.options.map(async (provider) => [provider, await visibleModels(provider, project)] as const));
+    return Object.fromEntries(entries) as Catalog;
   }
 
   async function providerQuota(provider: Provider): Promise<Quota> {
@@ -345,7 +357,7 @@ export function createApi(options: {
   }
 
   async function resetProvider(provider: Provider): Promise<void> {
-    catalogCache.clear();
+    invalidateCatalog(provider);
     quotaReads.delete(provider);
     observedQuotas.delete(provider);
     const sessions: Promise<void>[] = [];
@@ -393,7 +405,7 @@ export function createApi(options: {
             : "Sign-in did not complete. Check the CLI configuration and try again.",
         };
       } finally {
-        catalogCache.clear();
+        invalidateCatalog(provider);
         job.settled.resolve();
       }
     })();
@@ -438,7 +450,7 @@ export function createApi(options: {
       await Promise.all(threadIds.flatMap(closeThreadSessions));
       const backupRef = store.recovery(id);
       const removed = store.deleteProject(id);
-      catalogCache.delete(id);
+      for (const provider of providerId.options) catalogCache.delete(`${provider}:${id}`);
       fileSearch.invalidate(project.path);
       return { threadIds: removed, backupRef };
     })().finally(() => deletingProjects.delete(id));
@@ -516,11 +528,6 @@ export function createApi(options: {
     return result;
   }
 
-  function latestCheckpoint(threadId: string, leaf?: string): string | null | undefined {
-    return store.turns(threadId, leaf).findLast(({ afterCheckpoint }) => !!afterCheckpoint)?.afterCheckpoint
-      ?? store.thread(threadId)?.initialCheckpoint;
-  }
-
   async function recoverWorkspace(project: Project): Promise<string | undefined> {
     const recovery = store.recovery(project.id);
     if (!recovery) return;
@@ -578,7 +585,7 @@ export function createApi(options: {
           throw new HttpError(409, "Only completed checkpointed variants can be applied.");
         }
         const actual = await snapshot(project.path);
-        const { backupRef } = await prepareSwitch(project, actual, latestCheckpoint(thread.id));
+        const { backupRef } = await prepareSwitch(project, actual, store.latestCheckpoint(thread.id));
         await restoreCheckpoint(project.path, actual, target);
         store.apply(thread.id, tip, project.id);
         return { ...view(thread.id), backupRef };
@@ -603,7 +610,7 @@ export function createApi(options: {
       let backupRef: string | undefined;
       if (onMain) {
         const actual = await snapshot(project.path);
-        ({ backupRef } = await prepareSwitch(project, actual, latestCheckpoint(thread.id)));
+        ({ backupRef } = await prepareSwitch(project, actual, store.latestCheckpoint(thread.id)));
         await restoreCheckpoint(project.path, actual, turn.baseCheckpoint);
       }
       const retained = await deleteNativeSessions(project, sessions);
@@ -687,6 +694,13 @@ export function createApi(options: {
       },
     };
     active.set(turn.id, run);
+    options.onActiveTurnsChanged?.(active.size);
+    res.writeHead(200, {
+      "Content-Type": "application/x-ndjson; charset=utf-8",
+      "Cache-Control": "no-store, no-transform",
+    });
+    res.on("close", () => { if (active.has(turn.id) && !res.writableEnded) stop(run); });
+    run.send({ type: "preparing" });
     let before: string | undefined;
     let backupRef: string | undefined;
     let switched = false;
@@ -695,8 +709,9 @@ export function createApi(options: {
       if (rerun) await Promise.all(closeThreadSessions(thread.id));
       backupRef = await recoverWorkspace(project);
       const actual = await snapshot(project.path);
+      run.signal.signal.throwIfAborted();
       if (rerun) {
-        const backup = await prepareSwitch(project, actual, latestCheckpoint(thread.id));
+        const backup = await prepareSwitch(project, actual, store.latestCheckpoint(thread.id));
         switched = true;
         backupRef = backup.backupRef ?? backupRef;
         await restoreCheckpoint(project.path, actual, rerun.baseCheckpoint!);
@@ -712,19 +727,20 @@ export function createApi(options: {
       }
       started = true;
     } catch (error) {
-      if (switched) await recoverWorkspace(project);
-      throw error;
+      try {
+        if (switched) await recoverWorkspace(project);
+        run.send({ type: "error", error: errorMessage(error), ...(error instanceof HttpError && { code: error.code }) });
+      } finally {
+        res.end();
+      }
+      return;
     } finally {
       if (!started) {
         active.delete(turn.id);
+        options.onActiveTurnsChanged?.(active.size);
         run.done.resolve();
       }
     }
-    res.writeHead(200, {
-      "Content-Type": "application/x-ndjson; charset=utf-8",
-      "Cache-Control": "no-store, no-transform",
-    });
-    res.on("close", () => { if (active.has(turn.id) && !res.writableEnded) stop(run); });
     run.send({ type: "history", turns: chain });
     run.send({ type: "turn", turn });
 
@@ -858,17 +874,22 @@ export function createApi(options: {
           origin.nativeKey = event.nativeTurnId;
         } else if ("label" in event) {
           const label = event.label.slice(0, 160);
-          if (label !== "Tool update") run.send({ type: "activity", label });
           if (!(event.kind === "command" && event.commandId)
-            && turn.activities.filter(({ commandId }) => !commandId).length >= 40) continue;
+            && turn.activities.filter(({ commandId }) => !commandId).length >= 40) {
+            if (label !== "Tool update") run.send({ type: "activity", label });
+            continue;
+          }
           const detail = JSON.stringify(event.data)?.slice(0, 2_000);
           if (event.kind === "command" && event.commandId) {
+            if (label !== "Tool update") run.send({ type: "activity", label });
             commandOutput.track(turn.id, event.commandId, !!event.commandFinished);
             const activity = { kind: event.kind, label, detail, commandId: event.commandId } as const;
             turn.activities = updateCommand(turn.activities, activity);
             run.send({ type: "command", activity });
           } else {
-            turn.activities.push({ kind: event.kind, label, detail });
+            const activity = { kind: event.kind, label, detail };
+            turn.activities.push(activity);
+            run.send({ type: "activity", label, activity });
           }
         }
       }
@@ -892,7 +913,7 @@ export function createApi(options: {
           try {
             const after = await snapshot(project.path);
             turn.afterCheckpoint = await saveCheckpoint(project.path, checkpointRef(turn, "after"), after);
-            turn.changes = await changesBetween(project.path, before, after);
+            turn.changes = await changesBetween(project.path, before, after, undefined, false);
           } catch (error) {
             if (rerun && !turn.afterCheckpoint) turn.status = "failed";
             turn.error = [turn.error, `Could not capture Git changes. ${errorMessage(error)}`].filter(Boolean).join(" ");
@@ -921,8 +942,9 @@ export function createApi(options: {
           }, 15 * 60_000).unref();
         }
         fileSearch.invalidate(project.path);
-        run.send({ type: "finished", turn, view: { ...view(thread.id), backupRef },
-          notification: notification && { ...notification, title: store.thread(thread.id)?.title ?? thread.title } });
+        const updatedThread = store.thread(thread.id);
+        run.send({ type: "finished", turn, thread: updatedThread, view: { ...view(thread.id), backupRef },
+          notification: notification && { ...notification, title: updatedThread?.title ?? thread.title } });
       } catch (error) {
         warm.delete(key);
         await entry?.session.close();
@@ -930,6 +952,7 @@ export function createApi(options: {
         throw error;
       } finally {
         active.delete(turn.id);
+        options.onActiveTurnsChanged?.(active.size);
         res.end();
         run.done.resolve();
       }
@@ -944,6 +967,13 @@ export function createApi(options: {
     const path = url.pathname.split("/").filter(Boolean);
     const localRequest = req.headers["x-baton"] === "1" && (!req.headers.origin || req.headers.origin === `http://${host}`);
     if (req.method === "GET") {
+      if (path[1] === "projects" && path.length === 4 && path[3] === "branch") {
+        const project = store.project(z.uuid().parse(path[2]));
+        if (!project) throw new HttpError(404, "Project not found.");
+        const branch = await currentBranch(project.path);
+        store.saveBranch(project.id, branch);
+        return json(res, { branch });
+      }
       if (path[1] === "projects" && path.length === 4 && path[3] === "files") {
         if (!localRequest) throw new HttpError(403, "This request must come from the local Baton app.");
         const project = store.project(z.uuid().parse(path[2]));
@@ -965,12 +995,13 @@ export function createApi(options: {
       if (url.pathname === "/api/diff") {
         const file = z.string().min(1).max(4096).refine((path) => !path.includes("\0")).optional()
           .parse(url.searchParams.get("file") ?? undefined);
-        const { turnId, threadId, left, right, leafId, statsOnly } = z.object({
+        const { turnId, threadId, left, right, leafId, statsOnly, comparison } = z.object({
           turnId: z.uuid().optional(), threadId: z.uuid().optional(), left: z.uuid().optional(), right: z.uuid().optional(),
           leafId: z.uuid().optional(), statsOnly: z.literal("1").optional(),
+          comparison: z.enum(["left", "right", "divergence"]).optional(),
         }).parse(Object.fromEntries(url.searchParams));
-        if (((leafId || statsOnly) && !threadId) || (statsOnly && file)) {
-          throw new HttpError(400, "Branch and stats filters require a thread diff.");
+        if ((leafId && !threadId) || (statsOnly && file)) {
+          throw new HttpError(400, "Select a thread for a branch diff, or remove the file filter to request stats.");
         }
         const load = (id: string) => {
           const turn = store.turn(id);
@@ -984,19 +1015,21 @@ export function createApi(options: {
             throw new HttpError(409, "Select two checkpointed variants from the same turn.");
           }
           const { project } = projectsThread(a.threadId);
-          const diff = (from: string, to: string) => changesBetween(project.path, from, to, file);
+          const diff = (from: string, to: string) => changesBetween(project.path, from, to, file, !statsOnly);
           const [leftChanges, rightChanges, divergence] = await Promise.all([
-            diff(a.baseCheckpoint, a.afterCheckpoint), diff(a.baseCheckpoint, b.afterCheckpoint), diff(a.afterCheckpoint, b.afterCheckpoint),
+            !comparison || comparison === "left" ? diff(a.baseCheckpoint, a.afterCheckpoint) : [],
+            !comparison || comparison === "right" ? diff(a.baseCheckpoint, b.afterCheckpoint) : [],
+            !comparison || comparison === "divergence" ? diff(a.afterCheckpoint, b.afterCheckpoint) : [],
           ]);
           const applied = store.turns(a.threadId).find(({ id }) => id === left || id === right)?.id;
           return json(res, { left: leftChanges, right: rightChanges, divergence, applied: applied === left ? "left" : applied === right ? "right" : null });
         }
-        if (left || right || !!turnId === !!threadId) throw new HttpError(400, "Select a turn, thread, or two variants.");
+        if (left || right || comparison || !!turnId === !!threadId) throw new HttpError(400, "Select a turn, thread, or two variants.");
         const turn = turnId ? load(turnId) : undefined;
         const { project, thread } = projectsThread(turn?.threadId ?? threadId!);
         if (leafId && load(leafId).threadId !== thread.id) throw new HttpError(404, "Turn not found in this thread.");
         const base = turn ? turn.baseCheckpoint : thread.initialCheckpoint;
-        const after = turn ? turn.afterCheckpoint : latestCheckpoint(thread.id, leafId);
+        const after = turn ? turn.afterCheckpoint : store.latestCheckpoint(thread.id, leafId);
         return json(res, base && after ? await changesBetween(project.path, base, after, file, !statsOnly) : []);
       }
       if (path[1] === "turns" && path.length === 4 && path[3] === "branch") {
@@ -1011,7 +1044,7 @@ export function createApi(options: {
         const image = store.image(z.uuid().parse(path[2]));
         if (!image) throw new HttpError(404, "Image not found.");
         res.writeHead(200, {
-          "Content-Type": image.mimeType, "Content-Length": image.data.length, "Cache-Control": "no-store",
+          "Content-Type": image.mimeType, "Content-Length": image.data.length, "Cache-Control": "private, max-age=31536000, immutable",
           "X-Content-Type-Options": "nosniff", "Cross-Origin-Resource-Policy": "same-origin",
         });
         res.end(image.data);
@@ -1030,6 +1063,10 @@ export function createApi(options: {
         res.end(file.data);
         return;
       }
+      if (url.pathname === "/api/bootstrap") return json(res, {
+        workspace: store.workspace(), notifications: store.threadNotifications(), permissionMode: store.permissionMode(),
+        queueMode: store.queueMode(), conversationWidth: store.conversationWidth(),
+      });
       if (path.length === 1) return json(res, store.workspace());
       if (path.length === 2 && path[1] === "thread-notifications") return json(res, store.threadNotifications());
       if (path[1] === "providers") {
@@ -1049,7 +1086,8 @@ export function createApi(options: {
         return json(res, view(thread.id));
       }
       if (path[1] === "models") {
-        return json(res, await models(catalogProject(url.searchParams.get("project"))));
+        const project = catalogProject(url.searchParams.get("project"));
+        return json(res, path[2] ? await visibleModels(providerId.parse(path[2]), project, url.searchParams.has("stale")) : await models(project));
       }
     }
     if (req.method === "POST") {
@@ -1075,6 +1113,13 @@ export function createApi(options: {
           throw new HttpError(400, "This link cannot be opened in Baton.");
         }
         return json(res, {});
+      }
+      if (path[1] === "threads" && path.length === 4 && path[3] === "rename") {
+        const id = z.uuid().parse(path[2]);
+        const { title } = z.object({ title: z.string().trim().min(1).max(120) }).parse(data);
+        const thread = store.renameThread(id, title);
+        if (!thread) throw new HttpError(404, "Thread not found.");
+        return json(res, thread);
       }
       if (url.pathname === "/api/permissions") {
         const config = z.object({ permissionMode: permissionModes }).parse(data);

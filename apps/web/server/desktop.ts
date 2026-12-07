@@ -32,7 +32,11 @@ process.env.PATH = [...new Set([
 
 const secret = randomBytes(24).toString("hex");
 const prefix = `/${secret}/`;
-const api = createApi({ desktop: true, openUrl: openExternalUrl });
+const api = createApi({
+  desktop: true,
+  openUrl: openExternalUrl,
+  onActiveTurnsChanged: (activeTurns) => { process.stdout.write(JSON.stringify({ activeTurns }) + "\n"); },
+});
 const mime: Record<string, string> = {
   html: "text/html; charset=utf-8", js: "text/javascript; charset=utf-8",
   css: "text/css; charset=utf-8", woff2: "font/woff2", png: "image/png", svg: "image/svg+xml", wasm: "application/wasm",
@@ -75,6 +79,9 @@ const server = createServer((request, response) => {
           '<meta name="color-scheme" content="light dark" />',
           `<meta name="color-scheme" content="${api.theme() ?? "light dark"}" data-desktop />`,
         )) : content;
+        if (asset && /-[A-Za-z0-9_-]{8,}\.[a-z0-9]+$/.test(asset[1])) {
+          response.setHeader("Cache-Control", "private, max-age=31536000, immutable");
+        }
         response.writeHead(200, { "Content-Type": mime[route.type], "Content-Length": file.length });
         response.end(request.method === "HEAD" ? undefined : file);
       },
