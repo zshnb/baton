@@ -5,6 +5,8 @@ export type Provider = HarnessDriver["kind"];
 export const providerIds = ["codex", "antigravity", "claude", "deepseek"] as const satisfies readonly Provider[];
 export const providerName: Record<Provider, string> = { codex: "Codex", antigravity: "Antigravity", claude: "Claude Code", deepseek: "DeepSeek" };
 export const providerExecutable: Record<Provider, string> = { codex: "codex", antigravity: "agy", claude: "claude", deepseek: "dsh" };
+export type SkillScope = "project" | "provider" | "native" | "user" | "system";
+export type Skill = { name: string; description: string; scope: SkillScope; path: string };
 export const queueModes = ["queue", "steer", "off"] as const;
 export type QueueMode = typeof queueModes[number];
 export const conversationWidths = ["standard", "wide", "full"] as const;
@@ -32,7 +34,7 @@ export type NativeSessionLink = {
   profileNote?: string;
 };
 export type Change = { path: string; additions: number; deletions: number; patch: string; binary: boolean; status?: "A" | "M" | "D" };
-export type Activity = { label: string; kind: "command" | "file_change" | "tool" | "plan"; detail?: string; commandId?: string };
+export type Activity = { label: string; kind: "command" | "file_change" | "tool" | "plan"; detail?: string; files?: string[]; activityId?: string; commandId?: string };
 export type CommandOutput = { text: string; truncated: boolean; finished: boolean };
 export type CommandOutputFrame = CommandOutput & { mode: "append" | "replace" };
 export const maxCommandTail = 16_384;
@@ -57,6 +59,8 @@ export type Turn = {
   branchAnchorId?: string;
   baseCheckpoint?: string | null;
   afterCheckpoint?: string | null;
+  changesBaseCheckpoint?: string;
+  gitBranch?: string;
   variants?: TurnVariantSummary[];
   canRerun?: boolean;
   provider: Provider;
@@ -99,7 +103,7 @@ export type StreamMessage =
   | { type: "turn"; turn: Turn }
   | { type: "text"; text: string }
   | { type: "reasoning"; text: string }
-  | { type: "preparing" }
+  | { type: "preparing"; startedAt: number }
   | { type: "error"; error: string; code?: string }
   | { type: "command"; activity: Activity }
   | { type: "steerable"; enabled: boolean }
@@ -109,9 +113,13 @@ export type StreamMessage =
   | { type: "resolved"; requestId: string }
   | { type: "finished"; turn: Turn; thread?: Thread; view?: ThreadView; notification?: ThreadReadState & { title: string } };
 
-export function updateCommand(activities: Activity[], activity: Activity): Activity[] {
-  const index = activities.findIndex(({ commandId }) => commandId === activity.commandId);
-  if (index >= 0) return activities.map((previous, position) => position === index ? activity : previous);
-  const commands = activities.filter(({ commandId }) => commandId);
-  return [...(commands.length >= 64 ? activities.filter((entry) => entry !== commands[0]) : activities), activity];
+export function updateActivity(activities: Activity[], activity: Activity): Activity[] {
+  const index = activities.findIndex(({ commandId, activityId }) => activity.commandId
+    ? commandId === activity.commandId : !!activity.activityId && activityId === activity.activityId);
+  if (index >= 0) return activities.map((previous, position) => position === index
+    ? { ...(previous.files && { files: previous.files }), ...activity } : previous);
+  const sameGroup = activities.filter(({ commandId }) => !!commandId === !!activity.commandId);
+  const limit = activity.commandId ? 64 : 40;
+  if (sameGroup.length < limit) return [...activities, activity];
+  return activity.commandId ? [...activities.filter((entry) => entry !== sameGroup[0]), activity] : activities;
 }

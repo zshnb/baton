@@ -6,12 +6,17 @@ import { Button, IconButton, Select, Tooltip } from "./components/ui/Controls.ts
 import { Popover } from "./components/ui/Overlays.tsx";
 import { ProviderMark } from "./Conversation.tsx";
 import { FileSuggestions, useFileSuggestions } from "./FileSuggestions.tsx";
+import { SkillSuggestions, useSkillSuggestions } from "./SkillSuggestions.tsx";
 import { fileImageType, maxImageBytes } from "./images.ts";
-import { activeFileMention, insertFileMention, isProviderMentionAtCursor } from "./mentions.ts";
+import { activeFileMention, activeSkillMention, insertFileMention, insertSkillMention, isProviderMentionAtCursor, providerMention, replaceProviderMention, routePrompt } from "./mentions.ts";
 import type { Catalog, Project, Provider, Thread } from "./types.ts";
 import { providerIds, providerName } from "./types.ts";
 
 export type ModelSelection = { provider: Provider; model: string; reasoning?: string };
+
+export function routedSelection(selection: ModelSelection, provider?: Provider): ModelSelection {
+  return provider && provider !== selection.provider ? { provider, model: "" } : selection;
+}
 
 export function selectedModel(catalog: Catalog | undefined, selection: ModelSelection) {
   const models = catalog?.[selection.provider].models ?? [];
@@ -96,25 +101,26 @@ export function Composer({ projectId, draft, setDraft, files, addFiles, removeFi
   const suggestionsCursor = locked || composing || (dismissed?.draft === draft && dismissed.cursor === cursor) ? null : cursor;
   const agent = routedProvider && suggestionsCursor !== null && isProviderMentionAtCursor(draft, suggestionsCursor)
     ? routedProvider : undefined;
-  const mention = !agent && suggestionsCursor !== null ? activeFileMention(draft, suggestionsCursor) : undefined;
+  const skillMention = !agent && suggestionsCursor !== null ? activeSkillMention(draft, suggestionsCursor) : undefined;
+  const mention = !agent && !skillMention && suggestionsCursor !== null ? activeFileMention(draft, suggestionsCursor) : undefined;
   const suggestions = useFileSuggestions(projectId, mention?.query);
   const routeOptions = mention && !draft.slice(0, mention.start).trim() && !draft.slice(mention.start).startsWith('@"')
-    ? ["codex", "agy", "claude", "deepseek"].filter((name) => name.startsWith(mention.query.toLowerCase()))
+    ? Object.values(providerMention).filter((name) => name.startsWith(mention.query.toLowerCase()))
     : [];
   const paths = [...routeOptions.map((name) => "@" + name), ...(suggestions?.paths ?? [])];
   const showSuggestions = !!mention && (!!projectId || routeOptions.length > 0);
-  const selectionRequest = selectedModel(catalog, selection);
-  const modelLabel = selectionRequest?.label ?? "Default model";
-  const modelDescription = `${providerName[selection.provider]} · ${modelLabel}`;
-  const status = catalog?.[selection.provider];
-  const routed = routedProvider && routedProvider !== selection.provider ? routedProvider : undefined;
-  const reasoningLabel = routed ? `${providerName[routed]} reasoning level` : "Reasoning level";
-  const effectiveSelection = routed ? { provider: routed, model: "" } : selection;
+  const effectiveSelection = routedSelection(selection, routedProvider);
+  const { provider } = effectiveSelection;
+  const skillSuggestions = useSkillSuggestions(provider, projectId, skillMention?.query);
+  const skills = skillSuggestions?.skills ?? [];
   const effectiveModel = selectedModel(catalog, effectiveSelection);
+  const modelLabel = effectiveModel?.label ?? "Default model";
+  const modelDescription = `${providerName[provider]} · ${modelLabel}`;
+  const status = catalog?.[provider];
   const agyGroup = /claude|gpt|codex|opus|sonnet/i.test(effectiveModel?.label ?? "") ? "3p" : "gemini";
   const quota = effectiveSelection.provider === "antigravity" ? providerQuota?.groups?.[agyGroup] : providerQuota;
   const agentModels = agent ? catalog?.[agent].models ?? [] : [];
-  const optionCount = agent ? agentModels.length : paths.length;
+  const optionCount = agent ? agentModels.length : skillMention ? skills.length : paths.length;
   const initialOption = Math.max(0, agentModels.findIndex(({ id }) => id === effectiveModel?.id));
   const activeOption = Math.min(option ?? initialOption, optionCount - 1);
   const efforts = effectiveModel?.reasoning ?? [];
@@ -126,7 +132,7 @@ export function Composer({ projectId, draft, setDraft, files, addFiles, removeFi
   useEffect(() => { if (locked) setOpen(false); }, [locked]);
   const sendLabel = steerByDefault ? "Steer message" : queueing ? "Queue message" : "Send message";
   const sendDraft = steerByDefault ? steerTurn : submit;
-  const draftUnavailable = (!draft.trim() && !files.length) || locked || steering;
+  const draftUnavailable = (!routePrompt(draft.trim()).prompt && !files.length) || locked || steering;
 
   useLayoutEffect(() => {
     if (CSS.supports("field-sizing", "content") || !editor.current) return;
@@ -143,8 +149,7 @@ export function Composer({ projectId, draft, setDraft, files, addFiles, removeFi
 
   function applySuggestion(next: { draft: string; cursor: number }) {
     setDismissed(next);
-    if (next.draft === draft) return;
-    setDraft(next.draft);
+    if (next.draft !== draft) setDraft(next.draft);
     const input = editor.current;
     requestAnimationFrame(() => {
       if (!input?.isConnected || document.activeElement !== input || input.value !== next.draft) return;
@@ -165,11 +170,21 @@ export function Composer({ projectId, draft, setDraft, files, addFiles, removeFi
     if (next.draft.length <= 25_000) applySuggestion(next);
   }
 
+  function chooseSkill(name: string) {
+    if (!skillMention) return;
+    const next = insertSkillMention(draft, skillMention, name);
+    if (next.draft.length <= 25_000) applySuggestion(next);
+  }
+
   function chooseAgentModel(model: Model) {
     if (!agent || cursor === null) return;
-    setSelection(effectiveSelection.model === model.id ? effectiveSelection : { provider: agent, model: model.id });
+    chooseModel(model);
     const space = cursor === draft.length && !/\s$/.test(draft) && draft.length < 25_000 ? " " : "";
     applySuggestion({ draft: draft + space, cursor: cursor + space.length });
+  }
+
+  function chooseModel(model: Model) {
+    setSelection(effectiveModel?.id === model.id ? { ...effectiveSelection, model: model.id } : { provider, model: model.id });
   }
 
   return (
@@ -225,7 +240,7 @@ export function Composer({ projectId, draft, setDraft, files, addFiles, removeFi
             const { isComposing, keyCode } = event.nativeEvent;
             // WebKit can report the IME confirmation key (229) after compositionend.
             if (isComposing || keyCode === 229) return;
-            if ((mention || agent) && event.key === "Escape") {
+            if ((skillMention || mention || agent) && event.key === "Escape") {
               event.preventDefault();
               setDismissed({ draft, cursor });
               return;
@@ -241,16 +256,19 @@ export function Composer({ projectId, draft, setDraft, files, addFiles, removeFi
               if (event.key === "Enter" || event.key === "Tab") {
                 event.preventDefault();
                 if (agent) chooseAgentModel(agentModels[activeOption]);
+                else if (skillMention) chooseSkill(skills[activeOption].name);
                 else chooseFile(paths[activeOption], activeOption);
                 return;
               }
             }
             if (event.key === "Enter" && !event.shiftKey) {
               event.preventDefault();
-              if (showSuggestions && projectId && !suggestions && !routeOptions.length) return;
+              if ((skillMention && !skillSuggestions) || (showSuggestions && projectId && !suggestions && !routeOptions.length)) return;
               sendDraft?.();
             }
           }} />
+        {skillMention && <SkillSuggestions id={suggestionsId} provider={provider} skills={skillSuggestions?.skills}
+          failed={!!skillSuggestions?.failed} selected={activeOption} onChoose={chooseSkill} />}
         {showSuggestions && <FileSuggestions id={suggestionsId} paths={paths.length ? paths : suggestions?.paths} agentCount={routeOptions.length} failed={!!suggestions?.failed}
           selected={activeOption} onChoose={chooseFile} />}
         {agent && <div className="composer-suggestions agent-models ui-floating" onMouseDown={(event) => event.preventDefault()}>
@@ -278,34 +296,42 @@ export function Composer({ projectId, draft, setDraft, files, addFiles, removeFi
             <Popover open={open} onOpenChange={setOpen} label="Model picker" trigger={
               <button className="model-trigger" type="button" aria-label={`Choose a model (${modelDescription})`}
                 title={modelDescription} disabled={locked}>
-                <ProviderMark provider={selection.provider} small />
+                <ProviderMark provider={provider} small />
                 <span className="model-name">{modelLabel}</span>
                 <ChevronDown size={13} aria-hidden="true" />
               </button>
             }>
               <Toolbar.Root className="provider-switch" aria-label="Provider">
-                {providerIds.map((provider) => (
-                  <Toolbar.Button key={provider} type="button" data-provider={provider} aria-pressed={selection.provider === provider}
-                    disabled={catalog?.[provider].enabled === false}
-                    onClick={() => setSelection({ provider, model: "" })}>
-                    <ProviderMark provider={provider} small />{providerName[provider]}
+                {providerIds.map((nextProvider) => (
+                  <Toolbar.Button key={nextProvider} type="button" data-provider={nextProvider} aria-pressed={provider === nextProvider}
+                    disabled={catalog?.[nextProvider].enabled === false}
+                    onClick={() => {
+                      if (provider === nextProvider) return;
+                      const nextDraft = routedProvider ? replaceProviderMention(draft, nextProvider) : draft;
+                      if (nextDraft.length > 25_000) return;
+                      setDraft(nextDraft);
+                      setSelection({ provider: nextProvider, model: "" });
+                    }}>
+                    <ProviderMark provider={nextProvider} small />{providerName[nextProvider]}
                   </Toolbar.Button>
                 ))}
               </Toolbar.Root>
               <div className="model-list">
-                <ModelStatus provider={selection.provider} catalog={catalog} loading={loadingModels} />
+                <ModelStatus provider={provider} catalog={catalog} loading={loadingModels} />
                 {!!status?.models.length && <Toolbar.Root orientation="vertical" aria-label="Models">
-                  {status.models.map((model) => <Toolbar.Button key={model.id} type="button" aria-pressed={selectionRequest?.id === model.id}
-                    onClick={() => { setSelection({ provider: selection.provider, model: model.id }); setOpen(false); }}>
-                    <span>{model.label}</span>{selectionRequest?.id === model.id && <Check size={14} />}
+                  {status.models.map((model) => <Toolbar.Button key={model.id} type="button" aria-pressed={effectiveModel?.id === model.id}
+                    onClick={() => {
+                      chooseModel(model);
+                      setOpen(false);
+                    }}>
+                    <span>{model.label}</span>{effectiveModel?.id === model.id && <Check size={14} />}
                   </Toolbar.Button>)}
                 </Toolbar.Root>}
               </div>
             </Popover>
             <div className="composer-effort">
-              {routed && <span className="routed-provider" title={providerName[routed]}><ProviderMark provider={routed} small /></span>}
               {effectiveModel && efforts.length > 0
-                ? <Select className="effort-select" label={reasoningLabel} side="top" disabled={locked}
+                ? <Select className="effort-select" label="Reasoning level" side="top" disabled={locked}
                   value={efforts.includes(selectedEffort) ? selectedEffort : ""} options={effortOptions}
                   onChange={(effort) => setSelection({ ...effectiveSelection, model: effectiveModel.id, reasoning: effort || undefined })} />
                 : <strong title={effortOptions[0].label}>{effortOptions[0].label}</strong>}

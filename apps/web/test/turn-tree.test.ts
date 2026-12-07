@@ -1,15 +1,17 @@
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { once } from "node:events";
 import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import { test } from "node:test";
 import { NativeSessionActiveWriterError, NativeSessionReferencedError } from "@baton/harness";
 import type { HarnessDriver, HarnessSession } from "@baton/harness";
 import { createApi } from "../server/api.ts";
-import { checkpointTree, changesBetween, snapshot } from "../server/git.ts";
+import { checkpointTree, changesBetween, gitCheckouts, snapshot } from "../server/git.ts";
 import { providerProfile } from "../server/providers.ts";
 import { Store } from "../server/store.ts";
 import type { Change, Opened, Provider, StreamMessage, ThreadView, VariantDiff, WorkspaceChange } from "../src/types.ts";
@@ -241,4 +243,105 @@ test("M3 reruns at the original base, previews without writing, and applies the 
   assert.deepEqual(await removedWhileOpen.json(), { retainedCodexHistory: true });
   assert.equal((await fetch(`${url}/threads/${openThread.id}`)).status, 404);
   assert.ok(!deleted.includes(busyId));
+});
+
+test("Changes uses the thread's Git branch and retains edits committed after checkout", async (t) => {
+  const directory = await mkdtemp(join(tmpdir(), "baton-changes-branch-"));
+  const git = (cwd: string, ...args: string[]) => execFileSync("git", ["-C", cwd,
+    "-c", "user.name=Test", "-c", "user.email=test@example.com", "-c", "commit.gpgsign=false", ...args],
+    { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] });
+  const driver = (kind: Provider): HarnessDriver => ({
+    kind, async probe() { return { available: true, signedIn: true, models: [] }; },
+    async openSession(cwd) {
+      return {
+        nativeSessionId: randomUUID(),
+        async setModel() {},
+        async *startTurn({ prompt }) {
+          if (prompt === "Switch and edit") git(cwd, "switch", "-c", "feature", "main");
+          const path = prompt === "Old branch edit" ? "old-thread-work.txt"
+            : prompt === "External switch edit" ? "external-thread-work.txt" : "feature-work.txt";
+          const full = join(cwd, path);
+          await writeFile(full, await readFile(full, "utf8").catch(() => "") + prompt + "\n");
+          git(cwd, "add", "--", path);
+          git(cwd, "commit", "-m", prompt);
+          yield { kind: "done", status: "completed" };
+        },
+        respondApproval() {}, respondUserInput() {}, async interrupt() {}, async close() {},
+      };
+    },
+  });
+  const service = createApi({ directory, drivers: {
+    codex: driver("codex"), antigravity: driver("antigravity"), claude: driver("claude"), deepseek: driver("deepseek"),
+  } });
+  const server = createServer((req, res) => service.handle(req, res, () => res.writeHead(404).end()));
+  server.listen(0, "127.0.0.1");
+  await once(server, "listening");
+  t.after(async () => {
+    await service.close();
+    server.closeAllConnections();
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+    await rm(directory, { recursive: true, force: true });
+  });
+  const address = server.address();
+  assert.ok(address && typeof address !== "string");
+  const url = `http://127.0.0.1:${address.port}/api`;
+  const post = (path: string, body: unknown) => fetch(url + path, {
+    method: "POST", headers: { "Content-Type": "application/json", "X-Baton": "1" }, body: JSON.stringify(body),
+  });
+  const opened = await post("/threads", { projectId: null });
+  assert.equal(opened.status, 200);
+  const thread = await opened.json() as Opened["thread"];
+  assert.ok(thread.workspacePath);
+  const cwd = thread.workspacePath;
+  await writeFile(join(cwd, "existing.txt"), "main\n");
+  git(cwd, "add", ".");
+  git(cwd, "commit", "-m", "Initial");
+  git(cwd, "switch", "-c", "old");
+  await writeFile(join(cwd, "existing.txt"), "unrelated old branch change\n");
+  git(cwd, "add", ".");
+  git(cwd, "commit", "-m", "Old branch change");
+
+  async function turn(prompt: string) {
+    const response = await post("/turns", { threadId: thread.id, provider: "codex", modelLabel: "Test", prompt });
+    const body = await response.text();
+    assert.equal(response.status, 200, body);
+    const final = JSON.parse(body.trimEnd().split("\n").at(-1)!) as StreamMessage;
+    assert.ok(final.type === "finished", body);
+    assert.equal(final.turn.status, "completed", final.turn.error ?? undefined);
+    return final.turn;
+  }
+  async function diff(query: string) {
+    const response = await fetch(`${url}/diff?${query}&statsOnly=1`);
+    assert.equal(response.status, 200);
+    return (await response.json() as Change[]).map(({ path, additions, deletions }) => [path, additions, deletions]);
+  }
+  const threadQuery = `threadId=${thread.id}`;
+  await turn("Old branch edit");
+  const switched = await turn("Switch and edit");
+  assert.equal(switched.gitBranch, "feature");
+  assert.deepEqual(switched.changes.map(({ path }) => path), ["feature-work.txt"]);
+  assert.equal(await checkpointTree(cwd, switched.changesBaseCheckpoint!), git(cwd, "rev-parse", "main^{tree}").trim());
+  assert.deepEqual((await changesBetween(cwd, switched.baseCheckpoint!, switched.afterCheckpoint!)).map(({ path }) => path),
+    ["existing.txt", "feature-work.txt", "old-thread-work.txt"]);
+  assert.deepEqual(await diff(`turnId=${switched.id}`), [["feature-work.txt", 1, 0]]);
+  const followup = await turn("Feature follow-up");
+  assert.deepEqual(await diff(threadQuery), [["feature-work.txt", 2, 0]]);
+
+  // Load a row as originally saved before branch-specific stats were available.
+  const checkout = (await gitCheckouts(cwd)).find(({ branch }) => branch === "feature");
+  assert.ok(checkout);
+  const database = new DatabaseSync(join(directory, "baton-m3.sqlite"));
+  try {
+    const changes = await changesBetween(cwd, switched.baseCheckpoint!, switched.afterCheckpoint!, undefined, false);
+    database.prepare("UPDATE turns SET gitBranch = NULL, changesBaseCheckpoint = NULL, createdAt = ?, changes = ? WHERE id = ?")
+      .run(checkout.time - 1, JSON.stringify(changes), switched.id);
+  } finally { database.close(); }
+  const reopened = await (await fetch(`${url}/threads/${thread.id}`)).json() as ThreadView;
+  assert.deepEqual(reopened.turns.find(({ id }) => id === switched.id)?.changes.map(({ path }) => path), ["feature-work.txt"]);
+  assert.deepEqual(await diff(threadQuery), [["feature-work.txt", 2, 0]]);
+
+  git(cwd, "switch", "-c", "external", "main");
+  await turn("External switch edit");
+  assert.deepEqual(await diff(threadQuery), [["external-thread-work.txt", 1, 0]]);
+  assert.deepEqual(await diff(`${threadQuery}&leafId=${followup.id}`), [["feature-work.txt", 2, 0]]);
 });

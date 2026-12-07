@@ -268,7 +268,7 @@ class DeepSeekSession extends Session {
       this.#tools.set(update.toolCallId, { title, rawInput: update.rawInput });
       const kind = update.kind === "execute" || /^(bash|pwsh|powershell)$/i.test(title ?? "") ? "command"
         : update.kind === "edit" || /^(write|edit|apply_patch)$/i.test(title ?? "") ? "file_change" : "tool";
-      this.emit({ kind, label: title || "DeepSeek tool", data: update.rawInput });
+      this.emit({ kind, label: title || "DeepSeek tool", data: update.rawInput, activityId: update.toolCallId });
     } else if (update.sessionUpdate === "tool_call_update" && typeof update.toolCallId === "string" &&
       (update.status === "completed" || update.status === "failed")) {
       this.#tools.delete(update.toolCallId);

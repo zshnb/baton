@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import { indexFiles, matchFiles, ProjectFileSearch } from "../server/file-search.ts";
-import { activeFileMention, insertFileMention, isProviderMentionAtCursor, routePrompt } from "../src/mentions.ts";
+import { activeFileMention, insertFileMention, isProviderMentionAtCursor, replaceProviderMention, routePrompt } from "../src/mentions.ts";
 
 test("ranks file and path matches and limits results deterministically", () => {
   const files = indexFiles([
@@ -69,4 +69,6 @@ test("replaces only the mention at the caret and keeps provider routing distinct
   assert.equal(isProviderMentionAtCursor("@agy check this", 6), false);
   assert.equal(isProviderMentionAtCursor("@codex.md", 6), false);
   assert.equal(isProviderMentionAtCursor("Ask @codex", 10), false);
+  assert.equal(replaceProviderMention("  @Codex\nReview @notes.md", "antigravity"), "  @agy\nReview @notes.md");
+  assert.equal(replaceProviderMention("@codex.md", "antigravity"), "@codex.md");
 });

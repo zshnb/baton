@@ -56,3 +56,7 @@ export async function openProjectFile(file: string): Promise<void> {
   const args = mediaExtensions.has(extname(file).toLowerCase()) ? [file] : ["-t", file];
   await exec("/usr/bin/open", args);
 }
+
+export async function revealProjectFile(file: string): Promise<void> {
+  await exec("/usr/bin/open", ["-R", file]);
+}

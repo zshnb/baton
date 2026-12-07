@@ -26,6 +26,39 @@ type TurnRow = Omit<Turn, "activities" | "changes" | "external" | "images" | "at
   additions: number;
   deletions: number;
 };
+
+function readActivities(json: string, provider: Provider): Activity[] {
+  const activities = JSON.parse(json) as Activity[];
+  if (provider !== "codex" && provider !== "antigravity") return activities;
+  const result: Activity[] = [];
+  const positions = new Map<string, number>();
+  for (const activity of activities) {
+    let id = activity.activityId;
+    let update = false;
+    if (!id && activity.detail && !activity.commandId) {
+      try {
+        const data = JSON.parse(activity.detail);
+        if (provider === "antigravity" && ["tool_call", "tool_call_update"].includes(data?.sessionUpdate)) {
+          id = typeof data.toolCallId === "string" ? data.toolCallId : undefined;
+          update = data.sessionUpdate === "tool_call_update" && activity.label === "Tool update";
+        } else if (provider === "codex" && ["started", "completed"].includes(data?.phase)) {
+          id = typeof data.id === "string" ? data.id : undefined;
+        } else if (provider === "codex" && activity.label === "Patch updated") {
+          id = typeof data?.itemId === "string" ? data.itemId : undefined;
+        }
+      } catch { /* Older tool details may have been truncated before saving. */ }
+    }
+    const index = id ? positions.get(id) : undefined;
+    if (index === undefined) {
+      if (id) positions.set(id, result.length);
+      result.push(activity);
+    } else if (!update) {
+      result[index] = activity;
+    }
+  }
+  return result;
+}
+
 export class Store {
   #db: DatabaseSync;
   #turnReaders = new Map<string, StatementSync>();
@@ -117,6 +150,14 @@ export class Store {
         UPDATE turns SET
           additions = coalesce((SELECT sum(json_extract(value, '$.additions')) FROM json_each(changes)), 0),
           deletions = coalesce((SELECT sum(json_extract(value, '$.deletions')) FROM json_each(changes)), 0);
+        COMMIT;
+      `);
+    }
+    if (!this.#db.prepare("PRAGMA table_info(turns)").all().some(({ name }) => name === "gitBranch")) {
+      this.#db.exec(`
+        BEGIN IMMEDIATE;
+        ALTER TABLE turns ADD COLUMN gitBranch TEXT;
+        ALTER TABLE turns ADD COLUMN changesBaseCheckpoint TEXT;
         COMMIT;
       `);
     }
@@ -231,9 +272,11 @@ export class Store {
       WHERE ${selection} ORDER BY turns.rowid
     `);
     this.#turnReaders.set(selection, reader);
-    return (reader.all(id) as TurnRow[]).map(({ external, images, attachments, steers, reasoning, preferred: _, additions: _added, deletions: _removed, ...row }) => ({
+    return (reader.all(id) as TurnRow[]).map(({ external, images, attachments, steers, reasoning, gitBranch, changesBaseCheckpoint, preferred: _, additions: _added, deletions: _removed, ...row }) => ({
       ...row,
-      activities: JSON.parse(row.activities) as Activity[],
+      ...(gitBranch ? { gitBranch } : {}),
+      ...(changesBaseCheckpoint ? { changesBaseCheckpoint } : {}),
+      activities: readActivities(row.activities, row.provider),
       changes: (JSON.parse(row.changes) as Change[]).map(({ patch: _, ...change }) => ({ ...change, patch: "" })),
       ...(external ? { external: true as const } : {}),
       ...(images !== "[]" ? { images: JSON.parse(images) as ImageAttachment[] } : {}),
@@ -271,6 +314,28 @@ export class Store {
       SELECT afterCheckpoint FROM ancestry WHERE afterCheckpoint IS NOT NULL LIMIT 1
     `).get(start);
     return row?.afterCheckpoint as string | undefined ?? thread?.initialCheckpoint;
+  }
+
+  legacyChangeBaselines(threadId: string) {
+    return this.#db.prepare(`
+      SELECT id, createdAt, completedAt, afterCheckpoint FROM turns
+      WHERE threadId = ? AND gitBranch IS NULL AND completedAt IS NOT NULL
+        AND baseCheckpoint IS NOT NULL AND afterCheckpoint IS NOT NULL
+      ORDER BY createdAt
+    `).all(threadId) as { id: string; createdAt: number; completedAt: number; afterCheckpoint: string }[];
+  }
+
+  saveChangeBaseline(id: string, branch: string, base?: string, changes?: Change[]): boolean {
+    if (!changes) {
+      return this.#db.prepare("UPDATE turns SET gitBranch = ? WHERE id = ? AND gitBranch IS NULL")
+        .run(branch, id).changes !== 0;
+    }
+    return this.#db.prepare(`
+      UPDATE turns SET gitBranch = ?, changesBaseCheckpoint = ?, changes = ?, additions = ?, deletions = ?
+      WHERE id = ? AND gitBranch IS NULL
+    `).run(branch, base ?? null, JSON.stringify(changes),
+      changes.reduce((sum, change) => sum + change.additions, 0),
+      changes.reduce((sum, change) => sum + change.deletions, 0), id).changes !== 0;
   }
 
   branchTip(id: string): string {
@@ -370,8 +435,9 @@ export class Store {
     const rows = this.#db.prepare(`
       SELECT baseCheckpoint AS checkpoint FROM turns WHERE threadId = ?
       UNION SELECT afterCheckpoint FROM turns WHERE threadId = ?
+      UNION SELECT changesBaseCheckpoint FROM turns WHERE threadId = ?
       UNION SELECT initialCheckpoint FROM threads WHERE id = ?
-    `).all(threadId, threadId, threadId);
+    `).all(threadId, threadId, threadId, threadId);
     return rows.flatMap(({ checkpoint }) => typeof checkpoint === "string" ? [checkpoint] : []);
   }
 
@@ -629,11 +695,12 @@ export class Store {
       const newlyCompleted = turn.status === "completed"
         && this.#db.prepare("SELECT status FROM turns WHERE id = ?").get(turn.id)?.status === "running";
       this.#db.prepare(`
-        UPDATE turns SET answer = ?, reasoning = ?, steers = ?, activities = ?, changes = ?, additions = ?, deletions = ?, status = ?, error = ?, completedAt = ?, afterCheckpoint = ? WHERE id = ?
+        UPDATE turns SET answer = ?, reasoning = ?, steers = ?, activities = ?, changes = ?, additions = ?, deletions = ?,
+          status = ?, error = ?, completedAt = ?, afterCheckpoint = ?, gitBranch = ?, changesBaseCheckpoint = ? WHERE id = ?
       `).run(turn.answer, turn.reasoning ?? "", JSON.stringify(turn.steers ?? []), JSON.stringify(turn.activities), JSON.stringify(turn.changes),
         turn.changes.reduce((sum, change) => sum + change.additions, 0),
         turn.changes.reduce((sum, change) => sum + change.deletions, 0), turn.status,
-        turn.error, turn.completedAt, turn.afterCheckpoint ?? null, turn.id);
+        turn.error, turn.completedAt, turn.afterCheckpoint ?? null, turn.gitBranch ?? null, turn.changesBaseCheckpoint ?? null, turn.id);
       this.#db.prepare("UPDATE threads SET lastActivityAt = ? WHERE id = ?").run(turn.completedAt ?? Date.now(), turn.threadId);
       if (rerunProjectId) {
         if (turn.status === "completed") this.#activate(turn.threadId, turn.id);

@@ -274,6 +274,7 @@ export class AntigravityDriver implements HarnessDriver {
 
 class AntigravitySession extends Session {
   #acceptsImages: boolean;
+  #tools = new Map<string, Record<string, unknown>>();
 
   constructor(rpc: JsonlRpc, id: string, acceptsImages: boolean) {
     super(rpc, id);
@@ -298,7 +299,7 @@ class AntigravitySession extends Session {
         { type: "text", text },
         ...(input.images ?? []).map(({ mimeType, data }) => ({ type: "image", mimeType, data: Buffer.from(data).toString("base64") })),
       ],
-    }, 0));
+    }, 0).finally(() => this.#tools.clear()));
     const { stopReason } = result;
     if (["end_turn", "stop"].includes(stopReason)) {
       this.emit({ kind: "done", status: "completed" });
@@ -327,8 +328,11 @@ class AntigravitySession extends Session {
       }
       case "tool_call":
       case "tool_call_update": {
-        const kind = update.kind === "execute" ? "command" : update.kind === "edit" ? "file_change" : "tool";
-        this.emit({ kind, label: typeof update.title === "string" ? update.title : "Tool update", data: update });
+        const activityId = typeof update.toolCallId === "string" ? update.toolCallId : undefined;
+        const data = activityId ? { ...this.#tools.get(activityId), ...update } : update;
+        if (activityId) this.#tools.set(activityId, data);
+        const kind = data.kind === "execute" ? "command" : data.kind === "edit" ? "file_change" : "tool";
+        this.emit({ kind, label: typeof data.title === "string" ? data.title : "Tool update", data, activityId });
         break;
       }
       case "plan":

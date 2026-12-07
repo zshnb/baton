@@ -275,7 +275,8 @@ class ClaudeTurn extends Session {
         } else if (block.type === "tool_use" && typeof block.name === "string") {
           const kind = block.name === "Bash" ? "command"
             : ["Edit", "Write", "NotebookEdit"].includes(block.name) ? "file_change" : "tool";
-          this.emit({ kind, label: block.name, data: block.input });
+          const activityId = typeof block.id === "string" ? block.id : undefined;
+          this.emit({ kind, label: block.name, data: block.input, activityId });
         }
       }
     } else if (method === "result") {

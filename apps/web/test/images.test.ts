@@ -91,6 +91,14 @@ for (const provider of ["codex", "antigravity", "deepseek"] as const) {
               notify("item/agentMessage/delta", { threadId: native, turnId: turnId, delta: answer });
               notify("turn/completed", { threadId: native, turn: { id: turnId, status: "completed" } });
             } else {
+              if (!deepseek) {
+                for (const change of [
+                  { sessionUpdate: "tool_call", title: "Inspect image", kind: "read", rawInput: { file: "Screenshot.png" }, status: "in_progress" },
+                  { sessionUpdate: "tool_call_update", status: "completed" },
+                ]) {
+                  notify("session/update", { sessionId: native, update: { toolCallId: "image-tool", ...change } });
+                }
+              }
               update("agent_message_chunk", { type: "text", text: answer });
               result({ stopReason: "end_turn" });
             }
@@ -142,6 +150,11 @@ for (const provider of ["codex", "antigravity", "deepseek"] as const) {
     const sent = await run({ ...input, images: [screenshot], ...(index ? { model: imageModel } : {}) });
     assert.equal(sent.prompt, input.prompt);
     assert.equal(sent.answer, assistant);
+    if (provider === "antigravity") {
+      assert.deepEqual(sent.activities.map(({ activityId, label, detail }) => ({
+        activityId, label, status: JSON.parse(detail!).status, input: JSON.parse(detail!).rawInput,
+      })), [{ activityId: "image-tool", label: "Inspect image", status: "completed", input: { file: "Screenshot.png" } }]);
+    }
     assert.deepEqual(sent.images?.map(({ name, mimeType }) => ({ name, mimeType })),
       [{ name: screenshot.name, mimeType: screenshot.mimeType }]);
     const thumbnail = await fetch(`${base}/images/${sent.images![0].id}`);

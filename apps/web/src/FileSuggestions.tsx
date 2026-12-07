@@ -40,7 +40,7 @@ export function FileSuggestions({ id, paths, agentCount, failed, selected, onCho
           </span>
         </div>;
       })}
-    </div> : <div className="file-suggestions-status" role="status">
+    </div> : <div className="composer-suggestions-status" role="status">
       {failed ? "Could not search project files." : paths ? "No matching files."
         : <><LoaderCircle size={14} className="spin" aria-hidden="true" /> Searching files…</>}
     </div>}

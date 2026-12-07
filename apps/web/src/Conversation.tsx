@@ -1,10 +1,11 @@
-import { Fragment, lazy, memo, Suspense, useEffect, useDeferredValue, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { Fragment, lazy, memo, Suspense, useCallback, useEffect, useDeferredValue, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { Component, createContext, useContext, type ReactNode } from "react";
 import Markdown from "react-markdown";
 import type { Components } from "react-markdown";
-import { ArrowDown, X, CircleHelp, Copy, Download, FileCode2, FileText, GitCompareArrows, ListChecks, LoaderCircle, ShieldAlert, Terminal, Wrench } from "lucide-react";
+import { ArrowDown, X, CircleHelp, Copy, FileCode2, GitCompareArrows, ListChecks, LoaderCircle, ShieldAlert, Terminal, Wrench } from "lucide-react";
 import { Button, IconButton, Input, RadioChoices, Select } from "./components/ui/Controls.tsx";
 import { DesktopLink } from "./components/ui/DesktopLink.ts";
+import { ChangedFileRow, FileAttachmentCard, FileChip, type FileLocation } from "./components/ui/FilePresentation.tsx";
 import { Collapsible, Dialog, DialogClose } from "./components/ui/Overlays.tsx";
 import { useCopy } from "./components/ui/Feedback.tsx";
 import { apiUrl, streamCommandOutput } from "./client.ts";
@@ -12,6 +13,9 @@ import type { CommandOutput, Interaction, Provider, Turn } from "./types.ts";
 import { providerName } from "./types.ts";
 import { Stat, totals } from "./diff-stats.tsx";
 import { conversationMarkdown } from "./markdown.ts";
+import { isProjectFileLink, projectFileHref, projectFileLocation, relativeProjectPath } from "./links.ts";
+import { messageFileMentions } from "./mentions.ts";
+import { stepFilePaths } from "./activity-files.ts";
 import { turnReplySections } from "./turn-reply.ts";
 
 export function BatonMark() {
@@ -183,13 +187,23 @@ function ImageAttachment({ src, name, loading }: { src: string; name: string; lo
   </>;
 }
 
-function ThinkingTime({ start }: { start: number }) {
-  const [now, setNow] = useState(Date.now);
+function TurnTime({ start, end, running }: { start: number; end: number | null; running: boolean }) {
+  const [now, setNow] = useState(() => running ? Date.now() : start);
   useEffect(() => {
-    const timer = setInterval(() => setNow(Date.now()), 1_000);
+    if (!running) return;
+    const tick = () => setNow(Date.now());
+    tick();
+    const timer = setInterval(tick, 1_000);
     return () => clearInterval(timer);
-  }, []);
-  return <>Thinking · {Math.max(0, Math.floor((now - start) / 1_000))}s</>;
+  }, [running, start]);
+  if (!running && end === null) return null;
+  const elapsed = Math.max(0, Math.floor(((running ? now : end ?? start) - start) / 1_000));
+  const hours = Math.floor(elapsed / 3_600);
+  const minutes = Math.floor(elapsed / 60) % 60;
+  const seconds = elapsed % 60;
+  return <time className="turn-time" title="Elapsed time" dateTime={`PT${elapsed}S`}>
+    {hours ? `${hours}h ` : ""}{hours || minutes ? `${minutes}m ` : ""}{seconds}s
+  </time>;
 }
 
 const markdownComponents: Components = {
@@ -240,12 +254,13 @@ function CommandLog({ turnId, commandId }: { turnId: string; commandId: string }
 
 type ConversationProps = {
   threadId: string;
+  workspacePath?: string;
   turns: Turn[];
   pending?: PendingTurn;
   selectedDiff: string | null;
   interactions: { turnId: string; requests: Interaction[]; activity?: string } | null;
   respond: (turnId: string, requestId: string, payload: ResponsePayload) => Promise<void>;
-  showDiff: (turnId: string) => void;
+  showDiff: (turnId: string, path?: string) => void;
   opening: boolean;
   readingPositions: Map<string, number>;
   findOpen: boolean;
@@ -266,10 +281,11 @@ export const Conversation = memo(function Conversation({ threadId, turns, pendin
   const restored = useRef(false);
   const timeline = useRef<HTMLDivElement>(null);
   const [away, setAway] = useState(false);
-  const replyComponents = useMemo<Components>(() => ({
-    ...markdownComponents,
-    a: ({ node: _node, ...props }) => <DesktopLink {...props} threadId={threadId} />,
-  }), [threadId]);
+  const turnHistory = useRef(turns);
+  useLayoutEffect(() => { turnHistory.current = turns; }, [turns]);
+  const findChangedTurn = useCallback((path: string, branch?: string) => turnHistory.current.findLast(
+    (turn) => turn.gitBranch === branch && turn.changes.some((change) => change.path === path),
+  )?.id, []);
   const visibleTurns = pending ? [...turns, pending] : turns;
   const latestLocalTurn = turns.findLast(({ external }) => !external);
   const retryId = latestLocalTurn?.provider === "codex" && latestLocalTurn.status === "failed"
@@ -346,7 +362,7 @@ export const Conversation = memo(function Conversation({ threadId, turns, pendin
         {visibleTurns.map((turn) => (
           <TurnItem key={turn.id} turn={turn} pending={turn === pending ? pending : undefined}
             diffSelected={selectedDiff === turn.id} matched={match?.id === turn.id} interactions={interactions?.turnId === turn.id ? interactions : null}
-            retryId={turn === latestLocalTurn ? retryId : undefined} replyComponents={replyComponents} {...actions} />
+            retryId={turn === latestLocalTurn ? retryId : undefined} findChangedTurn={findChangedTurn} {...actions} />
         ))}
       </div>}
     </div>
@@ -357,15 +373,84 @@ export const Conversation = memo(function Conversation({ threadId, turns, pendin
   );
 });
 
+type RenderFile = (file: FileLocation, href?: string, showDirectory?: boolean) => ReactNode;
+
+const PromptWithFiles = memo(function PromptWithFiles({ text, renderFile }: { text: string; renderFile: RenderFile }) {
+  const mentions = useMemo(() => messageFileMentions(text).map((mention) => {
+    const line = text[mention.start + 1] !== '"' ? /:(\d+(?::\d+)?)$/.exec(mention.query) : null;
+    const file = line ? { path: mention.query.slice(0, line.index), line: line[1] } : { path: mention.query };
+    return { ...mention, file, href: line ? projectFileHref(file.path) + line[0] : undefined };
+  }), [text]);
+  const uniquePathsByName = new Map<string | undefined, Set<string>>();
+  for (const { file } of mentions) {
+    const name = file.path.split("/").at(-1);
+    const paths = uniquePathsByName.get(name) ?? new Set<string>();
+    paths.add(file.path);
+    uniquePathsByName.set(name, paths);
+  }
+  let end = 0;
+  return <>{mentions.map(({ start, end: nextEnd, file, href }) => {
+    const preceding = text.slice(end, start);
+    end = nextEnd;
+    const paths = uniquePathsByName.get(file.path.split("/").at(-1));
+    return <Fragment key={start}>{preceding}{renderFile(file, href, (paths?.size ?? 0) > 1)}</Fragment>;
+  })}{text.slice(end)}</>;
+});
+
+const visibleChangedFiles = 4;
+function TurnChanges({ turn, showDiff, defaultOpen, onOpenChange }: {
+  turn: Turn;
+  showDiff: ConversationProps["showDiff"];
+  defaultOpen?: boolean;
+  onOpenChange: (open: boolean) => void;
+}) {
+  const [showAll, setShowAll] = useState(false);
+  const hidden = turn.changes.length - visibleChangedFiles;
+  return <Collapsible className="turn-files" defaultOpen={defaultOpen ?? true} onOpenChange={onOpenChange}
+    label={<><GitCompareArrows size={15} aria-hidden="true" />
+      <span>Changed {turn.changes.length} {turn.changes.length === 1 ? "file" : "files"}</span>
+      <Stat {...totals(turn.changes)} /></>}>
+    <div className="turn-file-list">
+      {(showAll ? turn.changes : turn.changes.slice(0, visibleChangedFiles)).map((file) =>
+        <ChangedFileRow key={file.path} file={file} threadId={turn.threadId} select={() => showDiff(turn.id, file.path)} />)}
+    </div>
+    {hidden > 0 && <Button variant="ghost" className="turn-files-more" aria-expanded={showAll} onClick={() => setShowAll(!showAll)}>
+      {showAll ? "Show fewer files" : `Show ${hidden} more ${hidden === 1 ? "file" : "files"}`}
+    </Button>}
+  </Collapsible>;
+}
 
 const TurnItem = memo(function TurnItem({ turn, pending, diffSelected, matched, disclosures, interactions, respond, showDiff, retryId,
-  retryCodex, retryTurn, rerun, previewVariant, compareVariants, rollback, branchLocked, replyComponents }: Omit<
+  retryCodex, retryTurn, rerun, previewVariant, compareVariants, rollback, branchLocked, workspacePath, findChangedTurn }: Omit<
   ConversationProps, "threadId" | "turns" | "selectedDiff" | "opening" | "readingPositions" | "findOpen" | "closeFind"
-> & { turn: Turn; diffSelected: boolean; matched: boolean; retryId?: string; replyComponents: Components }) {
+> & { turn: Turn; diffSelected: boolean; matched: boolean; retryId?: string; findChangedTurn: (path: string, branch?: string) => string | undefined }) {
   function disclosure(key: string) {
     const id = `${turn.threadId}:${turn.id}:${key}`;
     return { defaultOpen: disclosures.get(id), onOpenChange: (open: boolean) => disclosures.set(id, open) };
   }
+  const activeLabel = interactions?.activity;
+  const trackedActivity = turn.activities.findLast((activity) => activity.label === activeLabel);
+  const { id, threadId, gitBranch, changes } = turn;
+  const renderFile = useCallback<RenderFile>((file, href, showDirectory) => {
+    const path = relativeProjectPath(file.path, workspacePath);
+    const changed = changes.find((change) => change.path === path);
+    const name = path.split("/").at(-1);
+    const sameName = name && changes.some(({ path: other }) => other !== path && other.split("/").at(-1) === name);
+    return <FileChip file={file} href={href} threadId={threadId} workspacePath={workspacePath} deleted={changed?.status === "D"}
+      showDirectory={showDirectory || !!sameName}
+      viewDiff={changed ? () => showDiff(id, path) : undefined}
+      findViewDiff={() => {
+        const target = findChangedTurn(path, gitBranch);
+        return target ? () => showDiff(target, path) : undefined;
+      }} />;
+  }, [changes, findChangedTurn, gitBranch, id, showDiff, threadId, workspacePath]);
+  const replyComponents = useMemo<Components>(() => ({
+    ...markdownComponents,
+    a: ({ node: _node, ...props }) => {
+      const file = props.href && isProjectFileLink(props.href) ? projectFileLocation(props.href) : undefined;
+      return file?.path ? renderFile(file, props.href) : <DesktopLink {...props} threadId={threadId} />;
+    },
+  }), [renderFile, threadId]);
 
   return (
     <article className="turn" data-turn-id={turn.id} data-search-match={matched || undefined} aria-label={`${providerName[turn.provider]} turn`}>
@@ -373,15 +458,12 @@ const TurnItem = memo(function TurnItem({ turn, pending, diffSelected, matched, 
         {(!!turn.images?.length || !!turn.attachments?.length || (!!pending?.filePreviews.length)) &&
           <div className="message-attachments" role="group" aria-label="Attachments">
             {turn.images?.map(({ id, name }) => <ImageAttachment key={id} src={apiUrl(`/images/${id}`)} name={name} loading="lazy" />)}
-            {turn.attachments?.map(({ id, name }) => <a key={id} className="file-attachment"
-              href={apiUrl(`/attachments/${id}`)} download={name} title={name} aria-label={"Download " + name}>
-              <FileText size={16} aria-hidden="true" /><span>{name}</span><Download size={14} aria-hidden="true" />
-            </a>)}
+            {turn.attachments?.map(({ id, name }) => <FileAttachmentCard key={id} name={name} href={apiUrl(`/attachments/${id}`)} />)}
             {pending?.filePreviews.map(({ name, src }, index) => src
               ? <ImageAttachment key={src} src={src} name={name} />
-              : <div key={index} className="file-attachment" title={name}><FileText size={16} aria-hidden="true" /><span>{name}</span></div>)}
+              : <FileAttachmentCard key={index} name={name} />)}
           </div>}
-        {turn.prompt && <div className="bubble">{turn.prompt}</div>}
+        {turn.prompt && <div className="bubble"><PromptWithFiles text={turn.prompt} renderFile={renderFile} /></div>}
         <div className="user-meta"><time dateTime={new Date(turn.createdAt).toISOString()}>{clock.format(turn.createdAt)}</time>
           {turn.prompt && <CopyButton text={turn.prompt} label="Copy message" />}</div>
       </div>
@@ -400,38 +482,44 @@ const TurnItem = memo(function TurnItem({ turn, pending, diffSelected, matched, 
           <div className="assistant-header">
             <div className="identity"><ProviderMark provider={turn.provider} labelled />
               <span className="identity-model">{turn.modelLabel}</span>
+              {(!pending || pending.preparing) && <TurnTime start={turn.createdAt} end={turn.completedAt} running={turn.status === "running"} />}
               {turn.external && <span className="synced">Synced from native client</span>}</div>
             {!!turn.changes.length && <button className="inline-diff" onClick={() => showDiff(turn.id)}
               aria-label={`View changes from ${providerName[turn.provider]}`} aria-pressed={diffSelected}>
               <GitCompareArrows size={14} /><Stat {...totals(turn.changes)} />
             </button>}
           </div>
-          {!!turn.reasoning && <Collapsible {...disclosure("thinking")} className="activity activity-group" label={turn.status === "running" ? <ThinkingTime start={turn.createdAt} /> : "Thinking"}>
+          {!!turn.reasoning && <Collapsible {...disclosure("thinking")} className="activity activity-group" label="Thinking">
             <div className="thinking markdown"><ReplyMarkdown streaming={turn.status === "running"} components={replyComponents} prefix={`thinking-${turn.id}-`} text={turn.reasoning} /></div>
           </Collapsible>}
           {turn.activities.length > 0 && (
             <Collapsible {...disclosure("steps")} className="activity activity-group"
-              label={<><Wrench size={14} /><span>{turn.status === "running" ? turn.activities.at(-1)?.label + " · " : ""}{turn.activities.length} {turn.activities.length === 1 ? "step" : "steps"}</span></>}>
+              label={<><Wrench size={14} /><span>{turn.status === "running" && trackedActivity &&
+                <span className="current-step">{trackedActivity.label} · </span>}
+                {turn.activities.length} {turn.activities.length === 1 ? "step" : "steps"}</span></>}>
               <div className="activities">{turn.activities.map((activity, index) => {
                 const Icon = activityIcon[activity.kind];
-                if (activity.commandId) return (
-                  <Collapsible {...disclosure(activity.commandId)} className="activity" key={activity.commandId}
-                    label={<><Icon size={14} /><span>{activity.label}</span></>}>
-                    <CommandLog turnId={turn.id} commandId={activity.commandId} />
+                const paths = stepFilePaths(activity);
+                const label = paths.length ? activity.kind === "file_change" ? "Edit" : activity.kind === "command" ? "Command" : "Read" : activity.label;
+                const files = paths.length ? <div className="step-files">{paths.map((path) =>
+                  <Fragment key={path}>{/^file:\/\//i.test(path) ? renderFile(projectFileLocation(path), path) : renderFile({ path })}</Fragment>)}</div> : undefined;
+                const key = activity.commandId ?? (activity.activityId ? "call:" + activity.activityId : String(index));
+                return activity.detail || activity.commandId ? (
+                  <Collapsible {...disclosure(key)} className="activity" key={key} aside={files}
+                    label={<><Icon size={14} /><span>{label}</span></>}>
+                    {activity.commandId ? <>
+                      {files && <pre>{activity.label}</pre>}
+                      <CommandLog turnId={turn.id} commandId={activity.commandId} />
+                    </> : <pre>{activity.detail}</pre>}
                   </Collapsible>
-                );
-                return activity.detail ? (
-                  <Collapsible {...disclosure(String(index))} className="activity" key={index} label={<><Icon size={14} /><span>{activity.label}</span></>}>
-                    <pre>{activity.detail}</pre>
-                  </Collapsible>
-                ) : <div className="activity" key={index}><Icon size={14} /><span>{activity.label}</span></div>;
+                ) : <div className="activity" key={key}><Icon size={14} /><span>{label}</span>{files}</div>;
               })}</div>
             </Collapsible>
           )}
           {turnReplySections(turn).map(({ answer, steer }, index) => <Fragment key={index}>
             {answer.trim() && <div className="markdown"><ReplyMarkdown streaming={turn.status === "running"} components={replyComponents} prefix={`answer-${turn.id}-${index}-`} text={answer} /></div>}
             {steer && <div className="steered-message">
-              <div className="bubble">{steer.prompt}</div>
+              <div className="bubble"><PromptWithFiles text={steer.prompt} renderFile={renderFile} /></div>
               <div className="user-meta"><span>Steered</span>
                 <time dateTime={new Date(steer.createdAt).toISOString()}>{clock.format(steer.createdAt)}</time>
                 <CopyButton text={steer.prompt} label="Copy steered message" />
@@ -441,7 +529,7 @@ const TurnItem = memo(function TurnItem({ turn, pending, diffSelected, matched, 
           {turn.status === "running" && <div className="turn-state" role="status">
             <span className="working-dot" aria-hidden="true" />
             <span className="turn-state-label">
-              {pending ? (pending.preparing ? "Preparing checkpoint…" : "Sending…") : (interactions?.turnId === turn.id && interactions.activity) || "Working…"}
+              {pending ? (pending.preparing ? "Preparing checkpoint…" : "Sending…") : (!trackedActivity && activeLabel) || "Working…"}
             </span>
           </div>}
           {interactions?.turnId === turn.id && interactions.requests.map((request) => (
@@ -454,13 +542,9 @@ const TurnItem = memo(function TurnItem({ turn, pending, diffSelected, matched, 
               <Button disabled={!retryCodex} onClick={() => retryCodex?.(turn, retryId)}>Restore and retry in Baton</Button>
             </div>
           </div> : turn.status !== "running" && turn.error && <div className="turn-error">{turn.error}</div>}
+          {!!turn.changes.length && <TurnChanges turn={turn} showDiff={showDiff} {...disclosure("changed-files")} />}
           {turn.status !== "running" && <div className="turn-actions">
             {turn.answer && <CopyButton text={turn.answer} label="Copy reply" />}
-            {!!turn.changes.length && <IconButton label="Toggle changes for this turn" tooltip="View changes" onClick={() => showDiff(turn.id)}
-              aria-pressed={diffSelected}><GitCompareArrows size={15} /></IconButton>}
-            {turn.completedAt && !turn.error && !turn.external && <span>
-              {Math.max(1, Math.round((turn.completedAt - turn.createdAt) / 1_000))}s
-            </span>}
             {turn.canRerun && <Button variant="ghost" disabled={branchLocked} onClick={() => rerun(turn)}>Edit and rerun</Button>}
             {turn.canRerun && retryTurn && (turn.status === "failed" || turn.status === "interrupted") &&
               <Button variant="ghost" disabled={branchLocked} onClick={() => retryTurn(turn)}>Retry</Button>}

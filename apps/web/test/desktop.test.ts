@@ -1,12 +1,13 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { once } from "node:events";
-import { mkdtemp, mkdir, rm, writeFile } from "node:fs/promises";
+import { mkdtemp, mkdir, realpath, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createInterface } from "node:readline";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
+import { Store } from "../server/store.ts";
 
 test("the desktop service gates requests, checks updates, persists appearance and exits with the parent pipe", { timeout: 8_000 }, async () => {
   const root = await mkdtemp(join(tmpdir(), "baton-desktop-test-"));
@@ -107,6 +108,17 @@ test("the desktop service gates requests, checks updates, persists appearance an
       assert.equal((await setTheme(origin, "dark")).status, 404);
       assert.equal((await setTheme(prefix, "auto")).status, 400);
       assert.deepEqual(await (await setTheme(prefix, "dark")).json(), { theme: "dark" });
+      const store = new Store(join(root, "data"));
+      const { thread } = store.openProject({ name: "Test project", path: await realpath(oldBin), branch: "main" });
+      store.close();
+      const reveal = (file: { path: string } | { href: string }, local = true) => fetch(`${prefix}/api/reveal-file`, {
+        method: "POST", headers: { "Content-Type": "application/json", ...(local && { "X-Baton": "1" }) },
+        body: JSON.stringify({ threadId: thread.id, file }),
+      });
+      assert.equal((await reveal({ path: "missing.txt" }, false)).status, 403);
+      assert.equal((await reveal({ path: "missing.txt" })).status, 404);
+      assert.equal((await reveal({ href: "https://example.com" })).status, 400);
+      assert.equal((await reveal({ path: join(root, "web", "index.html") })).status, 404);
     });
     await run(async (_, prefix, theme) => {
       assert.equal(theme, "dark");

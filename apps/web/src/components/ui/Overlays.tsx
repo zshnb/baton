@@ -49,15 +49,17 @@ export function Popover({ open, onOpenChange, trigger, label, children }: {
   </BasePopover.Root>;
 }
 
-export function Collapsible({ label, children, className, defaultOpen, onOpenChange }: {
+export function Collapsible({ label, children, className, defaultOpen, onOpenChange, aside }: {
   label: ReactNode;
   children: ReactNode;
   className?: string;
   defaultOpen?: boolean;
   onOpenChange?: (open: boolean) => void;
+  aside?: ReactNode;
 }) {
+  const trigger = <BaseCollapsible.Trigger className="ui-disclosure">{label}<ChevronRight size={14} className="activity-arrow" aria-hidden="true" /></BaseCollapsible.Trigger>;
   return <BaseCollapsible.Root defaultOpen={defaultOpen} onOpenChange={onOpenChange} className={className}>
-    <BaseCollapsible.Trigger className="ui-disclosure">{label}<ChevronRight size={14} className="activity-arrow" aria-hidden="true" /></BaseCollapsible.Trigger>
+    {aside ? <div className="ui-disclosure-heading">{trigger}{aside}</div> : trigger}
     <BaseCollapsible.Panel className="ui-disclosure-panel"><div>{children}</div></BaseCollapsible.Panel>
   </BaseCollapsible.Root>;
 }

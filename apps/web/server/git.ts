@@ -34,6 +34,18 @@ export async function currentBranch(cwd: string): Promise<string> {
   return (await git(cwd, ["branch", "--show-current"])).trim() || "detached HEAD";
 }
 
+export async function gitCheckouts(cwd: string) {
+  // The reflog records the destination before any subsequent commits on the new branch.
+  const log = await git(cwd, ["reflog", "show", "--grep-reflog=^checkout: moving from ",
+    "--format=%H%x09%gD%x09%gs", "--date=unix", "HEAD"], gitEnv, 4 * 1024 * 1024).catch(() => "");
+  return log.split("\n").flatMap((entry) => {
+    const match = /^([a-f0-9]{40,64})\tHEAD@\{(\d+)\}\tcheckout: moving from (.+) to (.+)$/.exec(entry);
+    if (!match || match[3] === match[4]) return [];
+    const [, commit, time, from, branch] = match;
+    return [{ entry, commit, time: Number(time) * 1_000, from, branch }];
+  });
+}
+
 export async function listProjectFiles(cwd: string): Promise<string[]> {
   const files = await git(cwd, ["ls-files", "--cached", "--others", "--deleted", "--exclude-standard", "-t", "-z"],
     gitEnv, 32 * 1024 * 1024);

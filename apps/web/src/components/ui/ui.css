@@ -17,6 +17,13 @@
 }
 .ui-tooltip kbd { display: inline-block; border-radius: 4px; padding: 2px 4px; background: var(--subtle); }
 .tooltip-keys { display: inline-flex; gap: 3px; }
+.file-menu-positioner { z-index: 95; }
+.file-menu { min-width: 160px; padding: 4px; border-radius: 9px; }
+.file-menu-item {
+  display: flex; align-items: center; gap: 8px; padding: 6px 8px; border-radius: 6px;
+  font-size: 13px; white-space: nowrap; cursor: default; user-select: none;
+}
+.file-menu-item[data-highlighted] { background: var(--hover); outline: none; }
 
 .button, .icon-button { transition: background-color var(--ease), scale var(--ease); }
 .button:active:not(:disabled), .icon-button:active:not(:disabled) { scale: .96; }

@@ -3,7 +3,7 @@ import { tmpdir } from "node:os";
 import { isAbsolute } from "node:path";
 import { z } from "zod";
 import { JsonlRpc, RpcError, type Command, type Params } from "./rpc.ts";
-import { formatTurnPrompt, NativeSessionActiveWriterError, NativeSessionReferencedError, NativeSessionUnavailableError, Session, type HarnessDriver, type HarnessSession, type HistoryItem, type LoginOptions, type Model, type PermissionMode, type Probe, type Quota, type SessionOpenOptions, type TurnInput } from "./session.ts";
+import { formatTurnPrompt, NativeSessionActiveWriterError, NativeSessionReferencedError, NativeSessionUnavailableError, Session, type HarnessDriver, type HarnessSession, type HistoryItem, type LoginOptions, type Model, type PermissionMode, type Probe, type Quota, type SessionOpenOptions, type SkillReference, type TurnInput } from "./session.ts";
 
 const thread = z.object({ thread: z.object({ id: z.string().min(1) }) });
 const status = z.object({
@@ -319,6 +319,7 @@ class HarnessSessionCodex extends Session {
         ...(input.images ?? []).map(({ mimeType, data }) => ({
           type: "image", url: `data:${mimeType};base64,${Buffer.from(data).toString("base64")}`,
         })),
+        ...(input.skills ?? []).map(({ name, path }) => ({ type: "skill", name, path })),
       ],
       model: this.#model,
       effort: this.#reasoning,
@@ -333,14 +334,17 @@ class HarnessSessionCodex extends Session {
     }
   }
 
-  async steer(prompt: string): Promise<void> {
+  async steer(prompt: string, skills: SkillReference[] = []): Promise<void> {
     if (this.active && !this.#turnId) await this.#start;
     const expectedTurnId = this.#turnId;
     if (!this.active || !expectedTurnId) throw new Error("The Codex turn has ended.");
     const { turnId } = z.object({ turnId: z.string() }).parse(await this.rpc.request("turn/steer", {
       threadId: this.nativeSessionId,
       expectedTurnId,
-      input: [{ type: "text", text: prompt, text_elements: [] }],
+      input: [
+        { type: "text", text: prompt, text_elements: [] },
+        ...skills.map(({ name, path }) => ({ type: "skill", name, path })),
+      ],
     }));
     if (turnId !== expectedTurnId) throw new Error("Codex acknowledged a different turn.");
   }
@@ -393,7 +397,8 @@ class HarnessSessionCodex extends Session {
     if (method === "turn/plan/updated") {
       this.emit({ kind: "plan", label: "Plan updated", data: params });
     } else if (method === "item/fileChange/patchUpdated") {
-      this.emit({ kind: "file_change", label: "Patch updated", data: params });
+      const activityId = typeof params.itemId === "string" ? params.itemId : undefined;
+      this.emit({ kind: "file_change", label: activityId ? "File change" : "Patch updated", data: params, activityId });
     } else if (method === "item/started" || method === "item/completed") {
       const item = z.looseObject({ type: z.string() }).parse(params.item);
       if (item.type === "reasoning" && method === "item/completed" && typeof item.id === "string" && !this.#summaryItems.has(item.id)) {
@@ -412,7 +417,8 @@ class HarnessSessionCodex extends Session {
         }
         this.emit({ kind, label, commandId: item.id, commandFinished: method === "item/completed", data: { phase: method.split("/")[1], ...metadata } });
       } else {
-        this.emit({ kind, label, data: { phase: method.split("/")[1], ...item } });
+        const activityId = typeof item.id === "string" ? item.id : undefined;
+        this.emit({ kind, label, data: { phase: method.split("/")[1], ...item }, activityId });
       }
     }
   }

@@ -1,4 +1,4 @@
-import { maxCommandTail, type CommandOutputFrame, type StreamMessage } from "./types.ts";
+import { maxCommandTail, type CommandOutputFrame, type Provider, type Skill, type StreamMessage } from "./types.ts";
 
 export class ApiError extends Error {
   readonly code?: string;
@@ -35,6 +35,13 @@ export async function searchProjectFiles(projectId: string, query: string, signa
   const params = new URLSearchParams({ q: query });
   const result = await request(`/projects/${projectId}/files?${params}`, { signal, headers: { "X-Baton": "1" } });
   return result.json() as Promise<string[]>;
+}
+
+export async function searchSkills(provider: Provider, projectId: string | null, query: string, signal: AbortSignal): Promise<Skill[]> {
+  const params = new URLSearchParams({ provider, q: query });
+  if (projectId) params.set("projectId", projectId);
+  const result = await request(`/skills?${params}`, { signal, headers: { "X-Baton": "1" } });
+  return result.json() as Promise<Skill[]>;
 }
 
 async function* readMessages<T>(result: Response): AsyncGenerator<T> {

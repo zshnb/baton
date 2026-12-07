@@ -2,22 +2,24 @@ import { randomUUID } from "node:crypto";
 import { rm } from "node:fs/promises";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { homedir, tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, sep } from "node:path";
 import { gt, parse as parseVersion } from "semver";
 import { z } from "zod";
 import { NativeSessionActiveWriterError, NativeSessionReferencedError, NativeSessionUnavailableError, type HarnessDriver, type HarnessSession, type HistoryItem, type PermissionMode, type Quota } from "@baton/harness";
 import { maxAttachmentBytes, maxAttachments } from "../src/attachments.ts";
 import { imageTypes, maxImageBytes, maxImages, type ImageType } from "../src/images.ts";
 import { isProjectFileLink } from "../src/links.ts";
-import { fileSearchQueryLimit } from "../src/mentions.ts";
+import { fileSearchQueryLimit, skillSearchQueryLimit } from "../src/mentions.ts";
 import type { Catalog, Interaction, LoginState, NativeSessionRecord, Project, ProjectDeletion, Provider, ProviderStatus, PublicRelease, StreamMessage, Thread, ThreadView, Turn, WorkspaceChange } from "../src/types.ts";
-import { conversationWidths, queueModes, updateCommand } from "../src/types.ts";
+import { conversationWidths, queueModes, updateActivity } from "../src/types.ts";
+import { activityFiles } from "../src/activity-files.ts";
 import { CommandOutputHub } from "./command-output.ts";
 import { attachmentName, stageAttachments } from "./attachments.ts";
 import { ProjectFileSearch } from "./file-search.ts";
-import { currentBranch, changesBetween, checkpointTree, deleteCheckpoints, deleteThreadCheckpoints, locateProject, restoreCheckpoint, saveCheckpoint, saveSafetyCheckpoint, scratchProject, snapshot } from "./git.ts";
-import { externalLink, openProjectFile, resolveProjectFile } from "./links.ts";
+import { currentBranch, changesBetween, checkpointTree, deleteCheckpoints, deleteThreadCheckpoints, gitCheckouts, locateProject, restoreCheckpoint, saveCheckpoint, saveSafetyCheckpoint, scratchProject, snapshot } from "./git.ts";
+import { externalLink, openProjectFile, resolveProjectFile, resolveWorkspaceFile, revealProjectFile } from "./links.ts";
 import { configuredDriver, defaultProviderSettings, modelVisibility, nativeLink, providerConfig, providerConnection, providerDirectory, providerId, providerProfile } from "./providers.ts";
+import { SkillSearch } from "./skills.ts";
 import { Store, type StoredAttachment, type StoredImage } from "./store.ts";
 
 const permissionModes = z.enum(["auto", "full-access"]);
@@ -241,8 +243,10 @@ export function createApi(options: {
   const store = new Store(directory);
   const commandOutput = new CommandOutputHub();
   const fileSearch = new ProjectFileSearch();
+  const skillSearch = new SkillSearch(directory);
   const warm = new Map<string, SessionEntry>();
   const active = new Map<string, Active>();
+  const changeBaselineUpgrades = new Map<string, Promise<void>>();
   const workspaceOperations = new Map<string, Promise<void>>();
   const deleting = new Map<string, Promise<WorkspaceChange>>();
   const deletingProjects = new Map<string, { path: string; result: Promise<ProjectDeletion> }>();
@@ -452,6 +456,7 @@ export function createApi(options: {
       const removed = store.deleteProject(id);
       for (const provider of providerId.options) catalogCache.delete(`${provider}:${id}`);
       fileSearch.invalidate(project.path);
+      skillSearch.invalidate(project.path);
       return { threadIds: removed, backupRef };
     })().finally(() => deletingProjects.delete(id));
     deletingProjects.set(id, { path: project.path, result });
@@ -509,11 +514,38 @@ export function createApi(options: {
     return busy;
   }
 
-  function checkpointRef(turn: Turn, phase: "base" | "after"): string {
+  function checkpointRef(turn: Pick<Turn, "threadId" | "id">, phase: "base" | "after" | "changes-base"): string {
     return `refs/baton/checkpoints/${turn.threadId}/${turn.id}/${phase}`;
   }
 
-  function view(threadId: string, leaf?: string): ThreadView {
+  function upgradeChangeBaselines(threadId: string, project: Project): Promise<void> {
+    const pending = changeBaselineUpgrades.get(threadId);
+    if (pending) return pending;
+    const legacy = store.legacyChangeBaselines(threadId);
+    if (!legacy.length) return Promise.resolve();
+    const upgrade = (async () => {
+      const checkouts = await gitCheckouts(project.path);
+      for (const turn of legacy) {
+        const checkout = checkouts.find(({ time }) => time <= turn.completedAt);
+        const branch = checkout?.branch ?? checkouts.at(-1)?.from ?? "";
+        if (!checkout || checkout.time < turn.createdAt) {
+          store.saveChangeBaseline(turn.id, branch);
+          continue;
+        }
+        const ref = checkpointRef({ id: turn.id, threadId }, "changes-base");
+        try {
+          const changes = await changesBetween(project.path, checkout.commit, turn.afterCheckpoint, undefined, false);
+          await saveCheckpoint(project.path, ref, await checkpointTree(project.path, checkout.commit));
+          if (!store.saveChangeBaseline(turn.id, branch, ref, changes)) await deleteCheckpoints(project.path, new Set([ref]));
+        } catch { /* A historical checkpoint or reflog object may no longer be available. */ }
+      }
+    })().finally(() => changeBaselineUpgrades.delete(threadId));
+    changeBaselineUpgrades.set(threadId, upgrade);
+    return upgrade;
+  }
+
+  async function view(threadId: string, project: Project, leaf?: string): Promise<ThreadView> {
+    await upgradeChangeBaselines(threadId, project);
     const result = store.view(threadId, leaf);
     const abandoned = (turn: Pick<Turn, "status" | "id">) => turn.status === "running" && !active.has(turn.id);
     const normalize = (variant: NonNullable<Turn["variants"]>[number]) => abandoned(variant)
@@ -588,7 +620,7 @@ export function createApi(options: {
         const { backupRef } = await prepareSwitch(project, actual, store.latestCheckpoint(thread.id));
         await restoreCheckpoint(project.path, actual, target);
         store.apply(thread.id, tip, project.id);
-        return { ...view(thread.id), backupRef };
+        return { ...await view(thread.id, project), backupRef };
       }
       if (turn.external || !turn.baseCheckpoint) throw new HttpError(409, "This turn has no workspace checkpoint.");
       const subtree = store.subtree(turn.id);
@@ -616,10 +648,10 @@ export function createApi(options: {
       const retained = await deleteNativeSessions(project, sessions);
       store.deleteBranch(turn, subtree, sessions.filter((session) => !retained.includes(session)), [...retired, ...retained], project.id);
       const kept = new Set(store.threadCheckpoints(thread.id));
-      const refs = new Set(subtree.flatMap(({ baseCheckpoint, afterCheckpoint }) =>
-        [baseCheckpoint, afterCheckpoint].filter((ref): ref is string => !!ref && !kept.has(ref))));
+      const refs = new Set(subtree.flatMap(({ baseCheckpoint, afterCheckpoint, changesBaseCheckpoint }) =>
+        [baseCheckpoint, afterCheckpoint, changesBaseCheckpoint].filter((ref): ref is string => !!ref && !kept.has(ref))));
       await deleteCheckpoints(project.path, refs);
-      return { ...view(thread.id), backupRef, ...(retained.length ? { retainedCodexHistory: true } : {}) };
+      return { ...await view(thread.id, project), backupRef, ...(retained.length ? { retainedCodexHistory: true } : {}) };
     });
   }
 
@@ -662,7 +694,7 @@ export function createApi(options: {
       throw new HttpError(409, "This turn cannot be rerun.");
     }
     const rerun = original || undefined;
-    const chain = rerun && !rerun.parentId ? [] : view(thread.id, rerun?.parentId ?? undefined).turns;
+    let chain = rerun && !rerun.parentId ? [] : store.view(thread.id, rerun?.parentId ?? undefined).turns;
     const restoreAttachments = (id: string) => {
       images = store.turnImages(id).map((image) => ({ ...image, id: randomUUID() }));
       attachments = store.turnAttachments(id).map((file) => ({ ...file, id: randomUUID() }));
@@ -676,7 +708,6 @@ export function createApi(options: {
       restoreAttachments(original.id);
     }
     if (!input.prompt && !hasAttachments()) throw new HttpError(400, "Enter a message or attach a file.");
-    const previous = chain.filter(({ status }) => status === "completed");
     const id = randomUUID();
     const turn: Turn = {
       id, variantGroupId: rerun?.variantGroupId ?? id, branchAnchorId: rerun ? id : store.branchAnchor(thread.id), parentId: chain.at(-1)?.id ?? null, threadId: thread.id,
@@ -700,8 +731,10 @@ export function createApi(options: {
       "Cache-Control": "no-store, no-transform",
     });
     res.on("close", () => { if (active.has(turn.id) && !res.writableEnded) stop(run); });
-    run.send({ type: "preparing" });
+    run.send({ type: "preparing", startedAt: turn.createdAt });
     let before: string | undefined;
+    let beforeHead: string | undefined;
+    let beforeCheckout: string | undefined;
     let backupRef: string | undefined;
     let switched = false;
     let started = false;
@@ -715,8 +748,15 @@ export function createApi(options: {
         switched = true;
         backupRef = backup.backupRef ?? backupRef;
         await restoreCheckpoint(project.path, actual, rerun.baseCheckpoint!);
+        skillSearch.invalidate(project.path);
         before = await checkpointTree(project.path, rerun.baseCheckpoint!);
       } else before = actual;
+      if (!rerun || rerun.parentId) chain = (await view(thread.id, project, rerun?.parentId ?? undefined)).turns;
+      const [checkouts, head] = await Promise.all([
+        gitCheckouts(project.path), checkpointTree(project.path, "HEAD").catch(() => undefined),
+      ]);
+      beforeCheckout = checkouts[0]?.entry;
+      beforeHead = head;
       if (res.destroyed) {
         if (switched) await recoverWorkspace(project);
         return;
@@ -742,6 +782,7 @@ export function createApi(options: {
       }
     }
     run.send({ type: "history", turns: chain });
+    const previous = chain.filter(({ status }) => status === "completed");
     run.send({ type: "turn", turn });
 
     const key = `${thread.id}:${turn.branchAnchorId ?? ""}:${input.provider}`;
@@ -790,11 +831,12 @@ export function createApi(options: {
           run.signal.signal.throwIfAborted();
           saved = undefined;
           const label = "Replaced unavailable native session";
-          turn.activities.push({
+          const activity = {
             kind: "tool", label,
             detail: "Baton will restore recent history into a new session.",
-          });
-          run.send({ type: "activity", label });
+          } as const;
+          turn.activities = updateActivity(turn.activities, activity);
+          run.send({ type: "activity", label, activity });
           return open();
         });
         entry = { session, permissionMode, imageModel, record: saved ?? {
@@ -824,16 +866,34 @@ export function createApi(options: {
       const inlineContext = delta.length && !entry.session.injectHistory
         ? `Prior turns from the same thread (JSON):\n${JSON.stringify(delta)}` : undefined;
       if (attachments.length) staged = await stageAttachments(attachments);
+      const skillRoot = thread.projectId ? project.path : undefined;
+      async function skillInput(prompt: string, context?: string) {
+        const selected = await skillSearch.resolve(input.provider, skillRoot, prompt);
+        const readByPath = selected.filter(({ scope, path }) => input.provider !== "codex" || scope === "native"
+          || (skillRoot && path.startsWith(join(skillRoot, ".codex", "skills") + sep)));
+        const references = readByPath.length
+          ? "Referenced skills (read each SKILL.md before proceeding):\n"
+            + readByPath.map(({ name, path }) => `- $${name}: ${JSON.stringify(path)}`).join("\n")
+          : undefined;
+        return {
+          prompt: [prompt || (context ? "See the attached files." : ""), context, references].filter(Boolean).join("\n\n"),
+          ...(input.provider === "codex" && selected.length ? { skills: selected.map(({ name, path }) => ({ name, path })) } : {}),
+        };
+      }
+      const withSkills = await skillInput(input.prompt, staged?.context);
       run.signal.signal.throwIfAborted();
-      const prompt = staged ? [input.prompt || "See the attached files.", staged.context].join("\n\n") : input.prompt;
-      const turnInput = { prompt, inlineContext, ...(images.length ? { images } : {}) };
+      const turnInput = { ...withSkills, inlineContext, ...(images.length ? { images } : {}) };
       origin = {};
       const steer = entry.session.steer?.bind(entry.session);
       if (steer) {
         run.steer = async (prompt) => {
           if ((turn.steers?.length ?? 0) >= 32) throw new HttpError(409, "This turn has reached its steer limit. Queue the message for the next turn.");
           const message = { id: randomUUID(), prompt, createdAt: Date.now(), answerOffset: turn.answer.length };
-          try { await steer(prompt); }
+          try {
+            const next = await skillInput(prompt);
+            run.signal.signal.throwIfAborted();
+            await steer(next.prompt, next.skills);
+          }
           catch (error) { throw new HttpError(409, errorMessage(error)); }
           (turn.steers ??= []).push(message);
           try { store.saveSteers(turn); }
@@ -862,7 +922,7 @@ export function createApi(options: {
           commandOutput.append(turn.id, event.commandId, event.text, event.fallback);
           if (event.text && !turn.activities.some(({ commandId }) => commandId === event.commandId)) {
             const activity = { kind: "command", label: "Command output", commandId: event.commandId } as const;
-            turn.activities = updateCommand(turn.activities, activity);
+            turn.activities = updateActivity(turn.activities, activity);
             run.send({ type: "command", activity });
           }
         } else if (event.kind === "approval" || event.kind === "question") {
@@ -874,22 +934,22 @@ export function createApi(options: {
           origin.nativeKey = event.nativeTurnId;
         } else if ("label" in event) {
           const label = event.label.slice(0, 160);
-          if (!(event.kind === "command" && event.commandId)
-            && turn.activities.filter(({ commandId }) => !commandId).length >= 40) {
-            if (label !== "Tool update") run.send({ type: "activity", label });
-            continue;
-          }
           const detail = JSON.stringify(event.data)?.slice(0, 2_000);
+          const paths = activityFiles(event.kind, event.label, event.data);
+          const files = paths.length ? { files: paths } : {};
           if (event.kind === "command" && event.commandId) {
             if (label !== "Tool update") run.send({ type: "activity", label });
             commandOutput.track(turn.id, event.commandId, !!event.commandFinished);
-            const activity = { kind: event.kind, label, detail, commandId: event.commandId } as const;
-            turn.activities = updateCommand(turn.activities, activity);
+            const activity = { kind: event.kind, label, detail, commandId: event.commandId, ...files } as const;
+            turn.activities = updateActivity(turn.activities, activity);
             run.send({ type: "command", activity });
           } else {
-            const activity = { kind: event.kind, label, detail };
-            turn.activities.push(activity);
-            run.send({ type: "activity", label, activity });
+            const activity = { kind: event.kind, label, detail, activityId: event.activityId, ...files };
+            const activities = updateActivity(turn.activities, activity);
+            if (activities !== turn.activities) {
+              turn.activities = activities;
+              run.send({ type: "activity", label, activity });
+            } else if (label !== "Tool update") run.send({ type: "activity", label });
           }
         }
       }
@@ -911,9 +971,18 @@ export function createApi(options: {
         }
         if (before) {
           try {
-            const after = await snapshot(project.path);
+            const [after, branch, checkouts] = await Promise.all([
+              snapshot(project.path), currentBranch(project.path), gitCheckouts(project.path),
+            ]);
             turn.afterCheckpoint = await saveCheckpoint(project.path, checkpointRef(turn, "after"), after);
-            turn.changes = await changesBetween(project.path, before, after, undefined, false);
+            turn.gitBranch = branch;
+            const checkout = checkouts[0]?.entry !== beforeCheckout ? checkouts[0] : undefined;
+            if (checkout) {
+              const tree = await checkpointTree(project.path, checkout.commit);
+              turn.changesBaseCheckpoint = await saveCheckpoint(project.path, checkpointRef(turn, "changes-base"),
+                tree === beforeHead ? before : tree);
+            }
+            turn.changes = await changesBetween(project.path, turn.changesBaseCheckpoint ?? before, after, undefined, false);
           } catch (error) {
             if (rerun && !turn.afterCheckpoint) turn.status = "failed";
             turn.error = [turn.error, `Could not capture Git changes. ${errorMessage(error)}`].filter(Boolean).join(" ");
@@ -943,7 +1012,7 @@ export function createApi(options: {
         }
         fileSearch.invalidate(project.path);
         const updatedThread = store.thread(thread.id);
-        run.send({ type: "finished", turn, thread: updatedThread, view: { ...view(thread.id), backupRef },
+        run.send({ type: "finished", turn, thread: updatedThread, view: { ...await view(thread.id, project), backupRef },
           notification: notification && { ...notification, title: updatedThread?.title ?? thread.title } });
       } catch (error) {
         warm.delete(key);
@@ -951,6 +1020,7 @@ export function createApi(options: {
         if (rerun) await recoverWorkspace(project);
         throw error;
       } finally {
+        skillSearch.invalidate(project.path, input.provider);
         active.delete(turn.id);
         options.onActiveTurnsChanged?.(active.size);
         res.end();
@@ -967,6 +1037,14 @@ export function createApi(options: {
     const path = url.pathname.split("/").filter(Boolean);
     const localRequest = req.headers["x-baton"] === "1" && (!req.headers.origin || req.headers.origin === `http://${host}`);
     if (req.method === "GET") {
+      if (url.pathname === "/api/skills") {
+        if (!localRequest) throw new HttpError(403, "This request must come from the local Baton app.");
+        const { provider, projectId, q } = z.object({
+          provider: providerId, projectId: z.uuid().optional(), q: z.string().max(skillSearchQueryLimit).default(""),
+        }).parse(Object.fromEntries(url.searchParams));
+        const project = catalogProject(projectId ?? null);
+        return json(res, await skillSearch.search(provider, project?.path, q));
+      }
       if (path[1] === "projects" && path.length === 4 && path[3] === "branch") {
         const project = store.project(z.uuid().parse(path[2]));
         if (!project) throw new HttpError(404, "Project not found.");
@@ -1009,33 +1087,46 @@ export function createApi(options: {
           return turn;
         };
         if (left && right && left !== right && !turnId && !threadId) {
+          const { project, thread } = projectsThread(load(left).threadId);
+          if (load(right).threadId !== thread.id) throw new HttpError(409, "Select two checkpointed variants from the same turn.");
+          await upgradeChangeBaselines(thread.id, project);
           const a = load(left), b = load(right);
           if (a.threadId !== b.threadId || a.variantGroupId !== b.variantGroupId
             || !a.baseCheckpoint || !b.baseCheckpoint || !a.afterCheckpoint || !b.afterCheckpoint) {
             throw new HttpError(409, "Select two checkpointed variants from the same turn.");
           }
-          const { project } = projectsThread(a.threadId);
           const diff = (from: string, to: string) => changesBetween(project.path, from, to, file, !statsOnly);
           const [leftChanges, rightChanges, divergence] = await Promise.all([
-            !comparison || comparison === "left" ? diff(a.baseCheckpoint, a.afterCheckpoint) : [],
-            !comparison || comparison === "right" ? diff(a.baseCheckpoint, b.afterCheckpoint) : [],
+            !comparison || comparison === "left" ? diff(a.changesBaseCheckpoint ?? a.baseCheckpoint, a.afterCheckpoint) : [],
+            !comparison || comparison === "right" ? diff(b.changesBaseCheckpoint ?? b.baseCheckpoint, b.afterCheckpoint) : [],
             !comparison || comparison === "divergence" ? diff(a.afterCheckpoint, b.afterCheckpoint) : [],
           ]);
           const applied = store.turns(a.threadId).find(({ id }) => id === left || id === right)?.id;
           return json(res, { left: leftChanges, right: rightChanges, divergence, applied: applied === left ? "left" : applied === right ? "right" : null });
         }
         if (left || right || comparison || !!turnId === !!threadId) throw new HttpError(400, "Select a turn, thread, or two variants.");
-        const turn = turnId ? load(turnId) : undefined;
-        const { project, thread } = projectsThread(turn?.threadId ?? threadId!);
+        const { project, thread } = projectsThread(turnId ? load(turnId).threadId : threadId!);
         if (leafId && load(leafId).threadId !== thread.id) throw new HttpError(404, "Turn not found in this thread.");
-        const base = turn ? turn.baseCheckpoint : thread.initialCheckpoint;
-        const after = turn ? turn.afterCheckpoint : store.latestCheckpoint(thread.id, leafId);
+        await upgradeChangeBaselines(thread.id, project);
+        const turns = turnId ? [load(turnId)] : store.turns(thread.id, leafId);
+        let base = turnId ? undefined : thread.initialCheckpoint;
+        let after: string | null | undefined;
+        let branch: string | undefined;
+        for (const turn of turns) {
+          if (!turn.afterCheckpoint) continue;
+          if (turn.changesBaseCheckpoint || !base || (branch && turn.gitBranch && branch !== turn.gitBranch)) {
+            base = turn.changesBaseCheckpoint ?? turn.baseCheckpoint;
+          }
+          after = turn.afterCheckpoint;
+          branch = turn.gitBranch ?? branch;
+        }
         return json(res, base && after ? await changesBetween(project.path, base, after, file, !statsOnly) : []);
       }
       if (path[1] === "turns" && path.length === 4 && path[3] === "branch") {
         const turn = store.turn(z.uuid().parse(path[2]));
         if (!turn) throw new HttpError(404, "Turn not found.");
-        return json(res, view(turn.threadId, store.branchTip(turn.id)));
+        const { project } = projectsThread(turn.threadId);
+        return json(res, await view(turn.threadId, project, store.branchTip(turn.id)));
       }
       if (url.pathname === "/api/permissions") return json(res, { permissionMode: store.permissionMode() });
       if (url.pathname === "/api/queue-mode") return json(res, { queueMode: store.queueMode() });
@@ -1082,8 +1173,8 @@ export function createApi(options: {
         if (path[3] === "login") return json(res, login(provider));
       }
       if (path[1] === "threads" && path[2]) {
-        const { thread } = projectsThread(path[2]);
-        return json(res, view(thread.id));
+        const { thread, project } = projectsThread(path[2]);
+        return json(res, await view(thread.id, project));
       }
       if (path[1] === "models") {
         const project = catalogProject(url.searchParams.get("project"));
@@ -1095,6 +1186,22 @@ export function createApi(options: {
         throw new HttpError(403, "This request must come from the local Baton app.");
       }
       const data = await body(req, path[1] === "turns" && path.length === 2 ? maxEncodedAttachmentBytes + 256_000 : undefined);
+      if (options.desktop && url.pathname === "/api/reveal-file") {
+        const { threadId, file } = z.object({
+          threadId: z.uuid(),
+          file: z.union([
+            z.object({ path: z.string().min(1).max(4096) }),
+            z.object({ href: z.string().trim().min(1).max(16_384).refine(isProjectFileLink) }),
+          ]),
+        }).parse(data);
+        const { project } = projectsThread(threadId);
+        const resolved = "path" in file ? await resolveWorkspaceFile(project.path, file.path)
+          : await resolveProjectFile(project.path, file.href);
+        if (!resolved) throw new HttpError(404, "Could not find this file in the project.");
+        try { await revealProjectFile(resolved); }
+        catch { throw new HttpError(502, "Could not show this file in Finder."); }
+        return json(res, {});
+      }
       if (options.desktop && url.pathname === "/api/open-link") {
         const { href, projectId, threadId } = z.object({
           href: z.string().trim().min(1).max(16_384), projectId: z.uuid().optional(), threadId: z.uuid().optional(),
@@ -1191,7 +1298,7 @@ export function createApi(options: {
           requireThreadNotDeleting(thread.id);
           const { projectId } = threadProject.parse(data);
           if (thread.projectId === projectId) return json(res, thread);
-          if (projectId && !store.project(projectId)) throw new HttpError(404, "Project not found.");
+          const targetProject = catalogProject(projectId);
           const move = (target: string | Omit<Project, "id">) => {
             requireThreadNotDeleting(thread.id);
             requireProjectNotDeleting(project.id);
@@ -1202,6 +1309,8 @@ export function createApi(options: {
             }
             const moved = store.moveEmptyThread(thread.id, target);
             if (!moved) throw new HttpError(409, "The project can only be changed before the first turn.");
+            skillSearch.invalidate(project.path);
+            if (targetProject) skillSearch.invalidate(targetProject.path);
             return moved;
           };
           return json(res, projectId ? move(projectId) : await withStandaloneWorkspace(move));
@@ -1245,6 +1354,7 @@ export function createApi(options: {
           const { project, thread } = projectsThread(turn.threadId);
           const result = await changeBranch(turn, thread, project, path[3]);
           fileSearch.invalidate(project.path);
+          skillSearch.invalidate(project.path);
           return json(res, result);
         }
         const run = active.get(path[2]);
@@ -1304,6 +1414,7 @@ export function createApi(options: {
           clearTimeout(timeout);
           return session.close();
         }));
+        await Promise.allSettled(changeBaselineUpgrades.values());
         store.close();
       })();
       return closing;

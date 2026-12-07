@@ -19,7 +19,8 @@ export class NativeSessionUnavailableError extends Error {}
 export class NativeSessionActiveWriterError extends Error {}
 export class NativeSessionReferencedError extends Error {}
 export type PromptImage = { mimeType: string; data: Uint8Array };
-export type TurnInput = { prompt: string; inlineContext?: string; images?: PromptImage[] };
+export type SkillReference = { name: string; path: string };
+export type TurnInput = { prompt: string; inlineContext?: string; images?: PromptImage[]; skills?: SkillReference[] };
 export function formatTurnPrompt({ prompt, inlineContext, images }: TurnInput): string {
   const text = !prompt.trim() && images?.length ? "See the attached images." : prompt;
   return inlineContext ? `${inlineContext}\n\nCurrent request:\n${text}` : text;
@@ -45,7 +46,7 @@ type Done = {
 export type TurnEvent =
   | { kind: "assistant_text" | "reasoning"; text: string }
   | { kind: "quota"; quota: Quota }
-  | { kind: "command" | "file_change" | "tool" | "plan"; label: string; data: unknown; commandId?: string; commandFinished?: boolean }
+  | { kind: "command" | "file_change" | "tool" | "plan"; label: string; data: unknown; activityId?: string; commandId?: string; commandFinished?: boolean }
   | { kind: "command_output"; commandId: string; text: string; fallback?: boolean }
   | ((Approval | Ask) & { requestId: string })
   | Done;
@@ -65,7 +66,7 @@ export interface HarnessSession {
   setModel(id: string, reasoning?: string): Promise<void>;
   injectHistory?(items: HistoryItem[]): Promise<void>;
   startTurn(input: TurnInput): AsyncIterable<TurnEvent>;
-  steer?(prompt: string): Promise<void>;
+  steer?(prompt: string, skills?: SkillReference[]): Promise<void>;
   respondApproval(requestId: string, decision: ApprovalDecision): void;
   respondUserInput(requestId: string, answers: Answers): void;
   interrupt(): Promise<void>;

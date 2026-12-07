@@ -5,7 +5,7 @@ import { open as pickFolder } from "@tauri-apps/plugin-dialog";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { ChevronDown, ChevronRight, ShieldAlert, Pencil, FolderGit2, FolderOpen, GitBranch, GitCompareArrows, History, LoaderCircle, MessageSquare, PanelLeftClose, PanelLeftOpen, Plus, Settings2, Trash2, X } from "lucide-react";
 import { api, ApiError, streamTurn } from "./client.ts";
-import { Composer, reasoningEffort, selectedModel, type ModelSelection } from "./Composer.tsx";
+import { Composer, reasoningEffort, routedSelection, selectedModel, type ModelSelection } from "./Composer.tsx";
 import { BatonMark, Conversation, ProviderMark, type PendingTurn } from "./Conversation.tsx";
 import { Stat, totals } from "./diff-stats.tsx";
 import { CommandPalette, matchesSearch } from "./CommandPalette.tsx";
@@ -18,7 +18,7 @@ import { fileImageType, maxImageBytes } from "./images.ts";
 import { routePrompt } from "./mentions.ts";
 import { shellWord } from "./shell.ts";
 import type { Catalog, Change, ConversationWidth, Interaction, Opened, Project, ProjectDeletion, Provider, QueueMode, Thread, ThreadReadState, ThreadView, Turn, TurnVariantSummary, Workspace, WorkspaceChange } from "./types.ts";
-import { providerIds, updateCommand } from "./types.ts";
+import { providerIds, updateActivity } from "./types.ts";
 
 const Diff = lazy(() => import("./Diff.tsx").then(({ Diff }) => ({ default: Diff })));
 const RerunDialog = lazy(() => import("./RerunDialog.tsx").then(({ RerunDialog }) => ({ default: RerunDialog })));
@@ -305,6 +305,7 @@ export function App() {
   const quotaRequests = useRef<Partial<Record<Provider, symbol>>>({});
   const [collapsed, setCollapsed] = useState(() => window.innerWidth < 720 || localStorage.getItem("baton.sidebarCollapsed") === "1");
   const [drawer, setDrawer] = useState<string | null>(null);
+  const [diffFile, setDiffFile] = useState<{ turnId: string; path: string }>();
   const [threadStats, setThreadStats] = useState<{ key: string; totals: ReturnType<typeof totals> }>();
   const [comparison, setComparison] = useState<TurnVariantSummary[]>();
   const [preview, setPreview] = useState<{ threadId: string; target: Turn; view: ThreadView }>();
@@ -371,9 +372,9 @@ export function App() {
   const steerByDefault = queueMode === "steer" && canSteerDraft && (draftProvider ?? model.provider) === run?.provider
     && (model.provider !== run.provider || !model.model || model.model === turns.at(-1)?.model);
   const queueing = sending || queued.length > 0;
-  const latest = turns.findLast((turn) => turn.changes.length) ?? turns.at(-1);
+  const latest = turns.findLast(({ afterCheckpoint }) => !!afterCheckpoint) ?? turns.at(-1);
   const viewed = drawer === "thread" ? latest : displayedTurns.find(({ id }) => id === drawer);
-  const checkpoint = turns.findLast(({ afterCheckpoint }) => !!afterCheckpoint)?.afterCheckpoint;
+  const checkpoint = latest?.afterCheckpoint;
   const statsKey = `${current.id}:${checkpoint ?? ""}`;
   const overlay = mac && isTauri();
   const refreshBranch = useLatestCallback((id: string) => {
@@ -864,8 +865,7 @@ export function App() {
       setSendError("Enable this provider in Settings before sending a message.");
       return;
     }
-    const selection: ModelSelection = retry ? { provider, model: retry.turn.model }
-      : provider === model.provider ? model : { provider, model: "" };
+    const selection: ModelSelection = retry ? { provider, model: retry.turn.model } : routedSelection(model, routed);
     const chosen = retry ? undefined : selectedModel(models, selection);
     const modelId = chosen?.id ?? (!retry && models?.[provider].hiddenModelIds?.includes(selection.model) ? "" : selection.model);
     if (!prompt && !hasFiles) return;
@@ -937,6 +937,7 @@ export function App() {
       const target = result.turns.find((turn) => turn.id === id);
       if (!target) throw new Error("The selected variant is unavailable.");
       setPreview({ threadId: current.id, target, view: result });
+      setDiffFile(undefined);
       setDrawer(id);
       setComparison(undefined);
     } catch (failure) { if (request === previewRequest.current) setSendError(message(failure)); }
@@ -1020,7 +1021,7 @@ export function App() {
         if (event.type !== "text" && event.type !== "reasoning") flushText();
         switch (event.type) {
           case "preparing":
-            setRuns((state) => ({ ...state, [threadId]: { pending: { ...pending, preparing: true } } }));
+            setRuns((state) => ({ ...state, [threadId]: { pending: { ...pending, createdAt: event.startedAt, preparing: true } } }));
             break;
           case "history":
             update(() => event.turns);
@@ -1039,7 +1040,7 @@ export function App() {
             frame ??= requestAnimationFrame(flushText);
             break;
           case "command":
-            updateTurn((turn) => ({ ...turn, activities: updateCommand(turn.activities, event.activity) }));
+            updateTurn((turn) => ({ ...turn, activities: updateActivity(turn.activities, event.activity) }));
             break;
           case "steerable":
             updateRun((active) => ({ ...active, steerable: event.enabled }));
@@ -1047,10 +1048,12 @@ export function App() {
           case "steer":
             updateTurn((turn) => ({ ...turn, steers: [...(turn.steers ?? []), event.message] }));
             break;
-          case "activity":
-            if (event.activity) updateTurn((turn) => ({ ...turn, activities: [...turn.activities, event.activity!] }));
+          case "activity": {
+            const { activity } = event;
+            if (activity) updateTurn((turn) => ({ ...turn, activities: updateActivity(turn.activities, activity) }));
             updateRun((active) => active.activity === event.label ? active : { ...active, activity: event.label });
             break;
+          }
           case "interaction":
           case "resolved":
             updateRun((active) => ({ ...active, requests: event.type === "interaction"
@@ -1179,7 +1182,11 @@ export function App() {
   const openVariant = useLatestCallback((id: string, applied: boolean) => void previewVariant(id, applied));
   const openComparison = useLatestCallback((turn: Turn) => { setDrawer(turn.id); setComparison(turn.variants); });
   const confirmRollback = useLatestCallback((turn: Turn) => setConfirmBranch({ id: turn.id, action: "rollback" }));
-  const showDiff = useLatestCallback((id: string) => { setComparison(undefined); setDrawer(drawer === id ? null : id); });
+  const showDiff = useLatestCallback((id: string, path?: string) => {
+    setComparison(undefined);
+    setDiffFile(path ? { turnId: id, path } : undefined);
+    setDrawer(path || comparison || drawer !== id ? id : null);
+  });
   const respond = useCallback(async (turnId: string, requestId: string, payload: object) => {
     await api(`/turns/${turnId}/respond`, { requestId, ...payload });
   }, []);
@@ -1218,7 +1225,7 @@ export function App() {
         <BatonMark />
         <h2>Start a conversation</h2>
         <Button onClick={() => void newThread()}>New thread</Button>
-      </div></div> : <Conversation key={`conversation:${current.id}`} threadId={current.id} readingPositions={readingPositions.current} disclosures={disclosures.current} findOpen={findOpen} closeFind={closeFind} turns={displayedTurns} pending={pending} opening={!records[current.id]}
+      </div></div> : <Conversation key={`conversation:${current.id}`} threadId={current.id} workspacePath={workspacePath} readingPositions={readingPositions.current} disclosures={disclosures.current} findOpen={findOpen} closeFind={closeFind} turns={displayedTurns} pending={pending} opening={!records[current.id]}
         selectedDiff={drawer === "thread" ? null : viewed?.id ?? null} interactions={run ?? null}
         retryCodex={branchLocked || branchPreview ? undefined : retryCodex}
         retryTurn={permissionMode && !branchPreview ? retryTurn : undefined} rerun={setRerunTurn} branchLocked={branchLocked}
@@ -1252,7 +1259,7 @@ export function App() {
           projectId, projects: workspace.projects, disabled: !!moving || sending || deletingCurrent || queued.length > 0,
           onChange: (id) => void moveThread(id),
         } : undefined}
-        loadingModels={!loadedProviders[model.provider]}
+        loadingModels={!loadedProviders[quotaProvider]}
         queueing={queueing} queueBlocked={queueing && (queueMode === "off" || !queueMode)}
         locked={composerLocked} steering={!!steeringId} steerByDefault={steerByDefault}
         steerTurn={canSteerDraft ? () => steer() : undefined}
@@ -1282,6 +1289,7 @@ export function App() {
     <Suspense fallback={null}>
     {drawer && <Diff key={`${current.id}:${drawer}:${comparison ? "compare" : "changes"}`}
       changes={viewed?.changes ?? []} turnId={viewed?.id} threadId={current.id} variants={comparison}
+      fileRequest={!comparison && diffFile?.turnId === drawer ? diffFile : undefined}
       width={panelDiffWidth} resize={(width) => { setManualDiff(true); setDiffWidth(width); }}
       displaySplit={(value) => { setWideDiff(value); setManualDiff(false); }}
       expanded={expandedDiff} toggleExpanded={() => setExpandedDiff((value) => !value)}

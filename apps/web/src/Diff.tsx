@@ -1,10 +1,12 @@
-import { lazy, Suspense, useEffect, useState } from "react";
+import { lazy, Suspense, useEffect, useRef, useState } from "react";
 import { isTauri } from "@tauri-apps/api/core";
 import { PanelResize } from "./PanelResize.tsx";
-import { CodeXml, ExternalLink, Maximize2, Minimize2, Copy, FileCode2, GitCompareArrows, PanelRightClose } from "lucide-react";
-import { Button, IconButton, Input, SegmentedControl, Select, Tooltip } from "./components/ui/Controls.tsx";
+import { CodeXml, ExternalLink, Maximize2, Minimize2, Copy, GitCompareArrows, PanelRightClose } from "lucide-react";
+import { Button, IconButton, Input, SegmentedControl, Select } from "./components/ui/Controls.tsx";
+import { ChangedFileRow } from "./components/ui/FilePresentation.tsx";
 import { useCopy } from "./components/ui/Feedback.tsx";
 import { api } from "./client.ts";
+import { projectFileHref } from "./links.ts";
 import type { Change, TurnVariantSummary, VariantDiff } from "./types.ts";
 import { providerName } from "./types.ts";
 
@@ -46,13 +48,14 @@ const viewOptions = [
   { value: "divergence", label: "A vs B" }, { value: "left", label: "A vs Base" }, { value: "right", label: "B vs Base" },
 ] as const;
 
-export function Diff({ changes, turnId, threadId, leafId, checkpoint, initialScope, variants, initialLeft, apply, close, overlay, width, resize, displaySplit, expanded, toggleExpanded }: {
+export function Diff({ changes, turnId, threadId, leafId, checkpoint, initialScope, fileRequest, variants, initialLeft, apply, close, overlay, width, resize, displaySplit, expanded, toggleExpanded }: {
   changes: Change[];
   turnId?: string;
   threadId: string;
   leafId?: string;
   checkpoint?: string | null;
   initialScope: "turn" | "thread";
+  fileRequest?: { path: string };
   variants?: TurnVariantSummary[];
   initialLeft?: string;
   apply?: (id: string) => void;
@@ -70,13 +73,14 @@ export function Diff({ changes, turnId, threadId, leafId, checkpoint, initialSco
   const [scope, setScope] = useState(initialScope);
   const [comparison, setComparison] = useState<(typeof viewOptions)[number]["value"]>("divergence");
   const [style, setStyle] = useState<"unified" | "split">("unified");
-  const [path, setPath] = useState<string>();
+  const [path, setPath] = useState(fileRequest?.path);
   const [filter, setFilter] = useState("");
   const [result, setResult] = useState<{ key: string; data: Change[] | VariantDiff }>();
   const [full, setFull] = useState<{ key: string; patch: string }>();
   const [error, setError] = useState("");
   const [patchError, setPatchError] = useState<{ key: string; text: string }>();
   const [retryPatch, setRetryPatch] = useState(0);
+  const fileList = useRef<HTMLDivElement>(null);
   const copy = useCopy();
   const comparing = !!variants && !!left && !!right;
   const cumulative = !comparing && (scope === "thread" || !turnId);
@@ -96,6 +100,18 @@ export function Diff({ changes, turnId, threadId, leafId, checkpoint, initialSco
   const options = candidates.map(({ id, modelLabel, provider, applied }, index) => ({
     value: id, label: `${providerName[provider]} · ${modelLabel} · #${index + 1}${applied ? " ✓" : ""}`,
   }));
+
+  useEffect(() => {
+    if (!fileRequest) return;
+    setScope("turn");
+    setFilter("");
+    setPath(fileRequest.path);
+  }, [fileRequest]);
+  useEffect(() => {
+    if (fileRequest && chosen?.path === fileRequest.path) {
+      fileList.current?.querySelector(".file-row.picked")?.scrollIntoView({ block: "nearest" });
+    }
+  }, [fileRequest, chosen?.path]);
 
   useEffect(() => {
     if (!needsQuery) return;
@@ -155,20 +171,10 @@ export function Diff({ changes, turnId, threadId, leafId, checkpoint, initialSco
     {!!files.length && <div className="diff-filter"><Input aria-label="Filter changed files" placeholder="Filter files…"
       value={filter} onChange={(event) => setFilter(event.target.value)} /></div>}
     {chosen ? <>
-      <div className="files">
+      <div className="files" ref={fileList}>
         <div className="files-top"><span>Changed files</span><Stat {...totals(files)} /></div>
-        {matching.map((file) => {
-          const segments = file.path.split("/");
-          const name = segments.pop();
-          return <Tooltip key={file.path} text={file.path}><button type="button" className={file.path === chosen.path ? "file-row picked" : "file-row"}
-            aria-pressed={file.path === chosen.path} onClick={() => setPath(file.path)}>
-            <FileCode2 size={16} className="file-icon" />
-            <span className="file-label"><strong>{name}</strong>{segments.length > 0 && <small>{segments.join("/")}</small>}</span>
-            {file.status && <span className="file-status" data-status={file.status}
-              title={{ A: "Added", M: "Modified", D: "Deleted" }[file.status]}>{file.status}</span>}
-            <Stat {...file} />
-          </button></Tooltip>;
-        })}
+        {matching.map((file) => <ChangedFileRow key={file.path} file={file} threadId={threadId}
+          selected={file.path === chosen.path} select={() => setPath(file.path)} />)}
       </div>
       {!!patch && <div className="diff-toolbar">
         {/^@@ /m.test(patch) && <SegmentedControl label="Diff layout" value={style}
@@ -178,8 +184,7 @@ export function Diff({ changes, turnId, threadId, leafId, checkpoint, initialSco
       <div className="patch">
         <div className="patch-title"><CodeXml size={15} /><span>{chosenName}</span>
           {isTauri() && chosen.status !== "D" && !patch?.includes("\ndeleted file mode ") && <IconButton label="Open file in editor" onClick={() => {
-            const href = "./" + chosen.path.split("/").map(encodeURIComponent).join("/");
-            void api("/open-link", { href, threadId }).catch((failure) => setError(String(failure)));
+            void api("/open-link", { href: projectFileHref(chosen.path), threadId }).catch((failure) => setError(String(failure)));
           }}><ExternalLink size={14} /></IconButton>}
         </div>
         {!!patch && /^@@ /m.test(patch)
