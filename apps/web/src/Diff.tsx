@@ -1,7 +1,7 @@
 import { lazy, Suspense, useEffect, useRef, useState } from "react";
 import { isTauri } from "@tauri-apps/api/core";
 import { PanelResize } from "./PanelResize.tsx";
-import { CodeXml, ExternalLink, Maximize2, Minimize2, Copy, GitCompareArrows, PanelRightClose } from "lucide-react";
+import { ChevronDown, ChevronRight, CodeXml, ExternalLink, Search, ArrowLeftRight, Check, Maximize2, Minimize2, Copy, GitCompareArrows, PanelRightClose } from "lucide-react";
 import { Button, IconButton, Input, SegmentedControl, Select } from "./components/ui/Controls.tsx";
 import { ChangedFileRow } from "./components/ui/FilePresentation.tsx";
 import { useCopy } from "./components/ui/Feedback.tsx";
@@ -75,6 +75,8 @@ export function Diff({ changes, turnId, threadId, leafId, checkpoint, initialSco
   const [style, setStyle] = useState<"unified" | "split">("unified");
   const [path, setPath] = useState(fileRequest?.path);
   const [filter, setFilter] = useState("");
+  const [showFilter, setShowFilter] = useState(false);
+  const [filesCollapsed, setFilesCollapsed] = useState(false);
   const [result, setResult] = useState<{ key: string; data: Change[] | VariantDiff }>();
   const [full, setFull] = useState<{ key: string; patch: string }>();
   const [error, setError] = useState("");
@@ -105,6 +107,7 @@ export function Diff({ changes, turnId, threadId, leafId, checkpoint, initialSco
     if (!fileRequest) return;
     setScope("turn");
     setFilter("");
+    setFilesCollapsed(false);
     setPath(fileRequest.path);
   }, [fileRequest]);
   useEffect(() => {
@@ -150,39 +153,50 @@ export function Diff({ changes, turnId, threadId, leafId, checkpoint, initialSco
     if (!next) return;
     event.preventDefault();
     setPath(next.path);
+    requestAnimationFrame(() => fileList.current?.querySelector(".file-row.picked")?.scrollIntoView({ block: "nearest" }));
   }}>
     {!expanded && <PanelResize panel="diff" width={width} update={resize} />}
     <header className="diff-header" data-tauri-drag-region={overlay ? "deep" : undefined}>
       <div className="diff-title"><GitCompareArrows size={17} /><h2>Changes</h2><span className="count">{files.length}</span></div>
+      <div className="diff-modes">
+        {comparing ? <SegmentedControl label="Compare variants" value={comparison} options={viewOptions} onChange={setComparison} />
+          : turnId && <SegmentedControl label="Changes scope" value={scope}
+            options={[{ value: "turn", label: "Turn" }, { value: "thread", label: "All" }]} onChange={setScope} />}
+      </div>
       <IconButton onClick={toggleExpanded} label={expanded ? "Restore changes width" : "Expand changes"}>
         {expanded ? <Minimize2 size={16} /> : <Maximize2 size={16} />}
       </IconButton>
       <IconButton onClick={close} label="Close changes"><PanelRightClose size={17} /></IconButton>
     </header>
-    <div className="diff-toolbar diff-modes">
-      {comparing ? <>
-        <Select label="Variant A" value={left!} options={options.filter(({ value }) => value !== right)} onChange={setLeft} />
-        <Select label="Variant B" value={right!} options={options.filter(({ value }) => value !== left)} onChange={setRight} />
-        <SegmentedControl label="Compare variants" value={comparison} options={viewOptions} onChange={setComparison} />
-      </> : turnId && <SegmentedControl label="Changes scope" value={scope}
-        options={[{ value: "turn", label: "Turn changes" }, { value: "thread", label: "All thread changes" }]} onChange={setScope} />}
-    </div>
+    {comparing && <div className="diff-pair">
+      <span>A</span><Select label="Variant A" value={left!} options={options.filter(({ value }) => value !== right)} onChange={setLeft} />
+      <IconButton label="Swap variants" onClick={() => { setLeft(right); setRight(left); }}><ArrowLeftRight size={14} /></IconButton>
+      <span>B</span><Select label="Variant B" value={right!} options={options.filter(({ value }) => value !== left)} onChange={setRight} />
+    </div>}
     {error && <p className="patch-empty" role="alert">{error}</p>}
-    {!!files.length && <div className="diff-filter"><Input aria-label="Filter changed files" placeholder="Filter files…"
-      value={filter} onChange={(event) => setFilter(event.target.value)} /></div>}
-    {chosen ? <>
-      <div className="files" ref={fileList}>
-        <div className="files-top"><span>Changed files</span><Stat {...totals(files)} /></div>
-        {matching.map((file) => <ChangedFileRow key={file.path} file={file} threadId={threadId}
-          selected={file.path === chosen.path} select={() => setPath(file.path)} />)}
+    {!!files.length && <section className="diff-files" aria-label="Changed files">
+      <div className="files-top"><span>Changed files</span><Stat {...totals(files)} />
+        <div className="diff-filter">
+          {(files.length >= 5 || showFilter) ? <label>
+            <Search size={13} /><Input aria-label="Filter changed files" placeholder="Filter files…" value={filter}
+              onChange={(event) => setFilter(event.target.value)} />
+          </label> : <IconButton label="Show file filter" onClick={() => setShowFilter(true)}><Search size={14} /></IconButton>}
+        </div>
+        <IconButton label={filesCollapsed ? "Expand file list" : "Collapse file list"} aria-expanded={!filesCollapsed}
+          onClick={() => setFilesCollapsed(!filesCollapsed)}>
+          {filesCollapsed ? <ChevronRight size={15} /> : <ChevronDown size={15} />}
+        </IconButton>
       </div>
-      {!!patch && <div className="diff-toolbar">
-        {/^@@ /m.test(patch) && <SegmentedControl label="Diff layout" value={style}
-          options={[{ value: "unified", label: "Unified" }, { value: "split", label: "Split" }]} onChange={(layout) => { setStyle(layout); displaySplit(layout === "split"); }} />}
-        <IconButton label="Copy patch" onClick={() => void copy(patch, "Patch copied")}><Copy size={15} /></IconButton>
+      {!filesCollapsed && <div className="files" ref={fileList}>
+        {matching.map((file) => <ChangedFileRow key={file.path} file={file} threadId={threadId}
+          selected={file.path === chosen?.path} select={() => setPath(file.path)} />)}
       </div>}
-      <div className="patch">
-        <div className="patch-title"><CodeXml size={15} /><span>{chosenName}</span>
+    </section>}
+    {chosen ? <div className="patch">
+        <div className="patch-title"><CodeXml size={15} /><span title={chosen.path}>{chosenName}</span>
+          {!!patch && /^@@ /m.test(patch) && <SegmentedControl label="Diff layout" value={style}
+            options={[{ value: "unified", label: "Unified" }, { value: "split", label: "Split" }]} onChange={(layout) => { setStyle(layout); displaySplit(layout === "split"); }} />}
+          {patch && <IconButton label="Copy patch" onClick={() => void copy(patch, "Patch copied")}><Copy size={15} /></IconButton>}
           {isTauri() && chosen.status !== "D" && !patch?.includes("\ndeleted file mode ") && <IconButton label="Open file in editor" onClick={() => {
             void api("/open-link", { href: projectFileHref(chosen.path), threadId }).catch((failure) => setError(String(failure)));
           }}><ExternalLink size={14} /></IconButton>}
@@ -196,16 +210,15 @@ export function Diff({ changes, turnId, threadId, leafId, checkpoint, initialSco
           : patchError?.key === patchKey ? <div className="patch-empty" role="alert">
             <p>{patchError.text}</p><Button onClick={() => setRetryPatch((retry) => retry + 1)}>Retry</Button>
           </div> : <p className="patch-empty" role="status">{patch === "" ? "No text patch." : "Loading patch…"}</p>}
-      </div>
-    </> : !error && <div className="diff-empty"><GitCompareArrows size={27} />
+      </div> : !error && <div className="diff-empty"><GitCompareArrows size={27} />
       <strong>{needsQuery && !current ? "Loading changes…" : files.length ? "No matching files" : "No file changes"}</strong>
     </div>}
     {comparing && <footer className="diff-actions">
       <span>{variants?.find(({ applied }) => applied)?.modelLabel ?? "Another branch"} applied</span>
       {[left!, right!].map((id, index) => {
         const variant = candidates.find((entry) => entry.id === id);
-        return <Button key={id} disabled={!apply || !variant?.canApply || variant.applied}
-          onClick={() => apply?.(id)}>Apply {index === 0 ? "A" : "B"}</Button>;
+        return <Button key={id} variant={variant?.applied ? "secondary" : "primary"} className={variant?.applied ? undefined : "accent-action"} disabled={!apply || !variant?.canApply || variant.applied}
+          onClick={() => apply?.(id)}>{variant?.applied && <Check size={13} />}{variant?.applied ? "Applied" : "Apply"} {index === 0 ? "A" : "B"}</Button>;
       })}
     </footer>}
   </aside>;

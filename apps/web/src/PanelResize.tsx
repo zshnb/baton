@@ -15,12 +15,13 @@ export function PanelResize({ panel, width, update }: {
     onPointerDown={(event) => {
       if (event.button !== 0) return;
       drag.current = { start: event.clientX, width: event.currentTarget.parentElement!.getBoundingClientRect().width };
+      event.currentTarget.dataset.dragging = "";
       event.currentTarget.setPointerCapture(event.pointerId);
     }}
     onPointerMove={(event) => {
       if (drag.current) resize(drag.current.width + (sidebar ? 1 : -1) * (event.clientX - drag.current.start));
     }}
-    onLostPointerCapture={() => { drag.current = null; }}
+    onLostPointerCapture={(event) => { drag.current = null; delete event.currentTarget.dataset.dragging; }}
     onKeyDown={(event) => {
       if (event.key !== "ArrowLeft" && event.key !== "ArrowRight") return;
       event.preventDefault();

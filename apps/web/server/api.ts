@@ -17,7 +17,7 @@ import { CommandOutputHub } from "./command-output.ts";
 import { attachmentName, stageAttachments } from "./attachments.ts";
 import { ProjectFileSearch } from "./file-search.ts";
 import { currentBranch, changesBetween, checkpointTree, deleteCheckpoints, deleteThreadCheckpoints, gitCheckouts, locateProject, restoreCheckpoint, saveCheckpoint, saveSafetyCheckpoint, scratchProject, snapshot } from "./git.ts";
-import { externalLink, openProjectFile, resolveProjectFile, resolveWorkspaceFile, revealProjectFile } from "./links.ts";
+import { externalLink, openProjectFile, openProjectFolder, resolveProjectFile, resolveWorkspaceFile, revealProjectFile } from "./links.ts";
 import { configuredDriver, defaultProviderSettings, modelVisibility, nativeLink, providerConfig, providerConnection, providerDirectory, providerId, providerProfile } from "./providers.ts";
 import { SkillSearch } from "./skills.ts";
 import { Store, type StoredAttachment, type StoredImage } from "./store.ts";
@@ -1200,6 +1200,14 @@ export function createApi(options: {
         if (!resolved) throw new HttpError(404, "Could not find this file in the project.");
         try { await revealProjectFile(resolved); }
         catch { throw new HttpError(502, "Could not show this file in Finder."); }
+        return json(res, {});
+      }
+      if (options.desktop && process.platform === "darwin" && url.pathname === "/api/open-project-folder") {
+        const { projectId } = z.object({ projectId: z.uuid() }).parse(data);
+        const project = store.project(projectId);
+        if (!project) throw new HttpError(404, "Project not found.");
+        try { await openProjectFolder(project.path); }
+        catch { throw new HttpError(502, "Could not open this project in Finder."); }
         return json(res, {});
       }
       if (options.desktop && url.pathname === "/api/open-link") {

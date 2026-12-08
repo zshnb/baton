@@ -231,7 +231,12 @@ fn setup(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
         .min_inner_size(760.0, 530.0)
         .center();
     #[cfg(target_os = "macos")]
-    let window = window.title_bar_style(tauri::TitleBarStyle::Overlay).hidden_title(true);
+    let window = window
+        .title_bar_style(tauri::TitleBarStyle::Overlay)
+        .hidden_title(true)
+        .traffic_light_position(tauri::LogicalPosition::new(14.0, 14.0))
+        .transparent(true)
+        .effects(tauri::window::EffectsBuilder::new().effect(tauri::window::Effect::Sidebar).build());
     let window = window
         .on_navigation(move |url| {
             let local = url.scheme() == "http"
@@ -285,8 +290,60 @@ fn setup(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
+#[cfg(target_os = "macos")]
+fn desktop_menu(app: &tauri::AppHandle) -> tauri::Result<tauri::menu::Menu<tauri::Wry>> {
+    use tauri::menu::{MenuBuilder, MenuItem, SubmenuBuilder};
+
+    let item = |id, title, accelerator| MenuItem::with_id(app, id, title, true, accelerator);
+    let baton = SubmenuBuilder::new(app, "Baton")
+        .about(None)
+        .separator()
+        .item(&item("Comma", "Settings…", Some("Cmd+,"))?)
+        .item(&item("updates", "Check for Updates…", None)?)
+        .separator()
+        .hide()
+        .hide_others()
+        .show_all()
+        .separator()
+        .item(&item("quit-baton", "Quit Baton", Some("Cmd+Q"))?)
+        .build()?;
+    let file = SubmenuBuilder::new(app, "File")
+        .item(&item("KeyN", "New Thread", Some("Cmd+N"))?)
+        .item(&item("KeyO", "Open Project…", Some("Cmd+O"))?)
+        .separator()
+        .item(&item("close-baton", "Close Window", Some("Cmd+W"))?)
+        .build()?;
+    let edit = SubmenuBuilder::new(app, "Edit")
+        .undo().redo().separator().cut().copy().paste().select_all()
+        .build()?;
+    let view = SubmenuBuilder::new(app, "View")
+        .item(&item("KeyK", "Command Palette", Some("Cmd+K"))?)
+        .item(&item("KeyS", "Toggle Sidebar", Some("Cmd+Shift+S"))?)
+        .item(&item("KeyD", "Toggle Changes", Some("Cmd+D"))?)
+        .item(&item("KeyF", "Find in Thread", Some("Cmd+F"))?)
+        .build()?;
+    let window = SubmenuBuilder::new(app, "Window")
+        .minimize()
+        .maximize_with_text("Zoom")
+        .fullscreen()
+        .build()?;
+    MenuBuilder::new(app).items(&[&baton, &file, &edit, &view, &window]).build()
+}
+
 fn main() {
-    tauri::Builder::default()
+    let builder = tauri::Builder::default();
+    #[cfg(target_os = "macos")]
+    let builder = builder.menu(desktop_menu).on_menu_event(|app, event| {
+        let Some(view) = app.get_webview_window("main") else { return };
+        match event.id().as_ref() {
+            "close-baton" | "quit-baton" => { let _ = view.close(); }
+            action @ ("Comma" | "updates" | "KeyN" | "KeyO" | "KeyK" | "KeyS" | "KeyD" | "KeyF") => {
+                let _ = view.eval(format!("window.dispatchEvent(new CustomEvent('baton:menu', {{ detail: '{action}' }}))"));
+            }
+            _ => {}
+        }
+    });
+    builder
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_notification::init())
         .plugin(tauri_plugin_process::init())

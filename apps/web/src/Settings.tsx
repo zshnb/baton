@@ -1,23 +1,21 @@
 import { lazy, Suspense, useCallback, useEffect, useRef, useState } from "react";
 import type { PermissionMode } from "@baton/harness";
+import { getVersion } from "@tauri-apps/api/app";
 import { isTauri } from "@tauri-apps/api/core";
-import { ArrowUpRight, Check, Download, Keyboard, Monitor, Plug, RefreshCw, ShieldAlert, ShieldCheck, X } from "lucide-react";
+import { ArrowUpRight, Check, Download, Keyboard, Monitor, Plug, RefreshCw, X } from "lucide-react";
 import { api } from "./client.ts";
-import { ProviderMark } from "./Conversation.tsx";
+import { BatonMark, ProviderMark } from "./Conversation.tsx";
 const DesktopUpdates = lazy(() => import("./DesktopUpdates.tsx").then(({ DesktopUpdates }) => ({ default: DesktopUpdates })));
 import { Button, IconButton, RadioChoices, Select, Switch } from "./components/ui/Controls.tsx";
 import { DesktopLink } from "./components/ui/DesktopLink.ts";
 import { Collapsible, Dialog, DialogClose } from "./components/ui/Overlays.tsx";
 import { useNotify } from "./components/ui/Feedback.tsx";
+import { PermissionSelect } from "./components/ui/PermissionSelect.tsx";
 import { PathInput } from "./components/ui/PathInput.tsx";
 import { currentTheme, setTheme, themes, type Theme } from "./theme.ts";
 import type { ConversationWidth, LoginState, Provider, ProviderSettings, ProviderStatus, ProvidersResponse, QueueMode, Thread } from "./types.ts";
 import { providerExecutable, providerIds as providers, providerName } from "./types.ts";
 
-const permissionOptions = [
-  { value: "auto", label: "Auto", detail: "Uses the agent’s standard safety checks and asks for approval when required.", icon: <ShieldCheck size={15} aria-hidden="true" /> },
-  { value: "full-access", label: "Full Access", detail: "Uses your account permissions and skips tool approvals.", icon: <ShieldAlert size={15} aria-hidden="true" />, tone: "danger" },
-] as const;
 const queueOptions = [
   { value: "queue", label: "Queue", detail: "Send follow-ups in order after the current turn succeeds." },
   { value: "steer", label: "Prefer Steer", detail: "Steer the running Codex turn when possible. Queue other follow-ups." },
@@ -44,9 +42,6 @@ const sections = [
   { id: "updates", label: "Updates", Icon: Download },
 ] as const;
 type Section = typeof sections[number]["id"];
-const providerOptions = providers.map((value) => ({
-  value, label: providerName[value], icon: <ProviderMark provider={value} small />,
-}));
 const providerCli = { codex: "Codex app-server", antigravity: "Antigravity ACP", claude: "Claude Code CLI", deepseek: "DeepSeek Harness ACP" };
 
 function connection(provider: Provider, settings?: ProviderSettings, status?: ProviderStatus, checking?: boolean, failure?: string) {
@@ -62,10 +57,15 @@ function connection(provider: Provider, settings?: ProviderSettings, status?: Pr
 
 function Shortcuts({ modifier }: { modifier: string }) {
   const mod = modifier === "⌘" ? "⌘" : "Ctrl";
+  const shift = mod === "⌘" ? "⇧" : "Shift";
   const groups = [
-    { title: "Threads & Projects", entries: [["New thread", mod, "N"], ["Open project", mod, "O"]] },
-    { title: "Navigation", entries: [["Toggle sidebar", mod, mod === "⌘" ? "⇧" : "Shift", "S"], ["Open settings", mod, ","], ["Close dialog or menu", "Esc"]] },
-    { title: "Composer", entries: [["Submit message", "Enter"], ["Insert line break", "Shift", "Enter"]] },
+    { title: "Workspace & Navigation", entries: [["New thread", mod, "N"], ["Open project", mod, "O"], ["Command palette", mod, "K"],
+      ["Toggle sidebar", mod, shift, "S"], ["Open settings", mod, ","], ["Close dialog or menu", "Esc"]] },
+    { title: "Conversation", entries: [["Previous thread", mod, "["], ["Next thread", mod, "]"], ["Find in thread", mod, "F"], ["Stop turn", mod, "."],
+      ["Deny approval (card focused)", "Esc"], ["Allow once (card focused)", mod, "Enter"]] },
+    { title: "Diff Inspector", entries: [["Toggle changes", mod, "D"], ["Previous file (inspector focused)", "K"], ["Next file (inspector focused)", "J"]] },
+    { title: "Composer", entries: [["Focus composer", mod, "L"], ["Choose model", mod, shift, "M"],
+      ["Submit message", "Enter"], ["Insert line break", shift, "Enter"]] },
   ];
   return <>{groups.map(({ title, entries }) => <section className="settings-card" key={title}>
     <h3>{title}</h3>
@@ -76,14 +76,16 @@ function Shortcuts({ modifier }: { modifier: string }) {
   </section>)}</>;
 }
 
-export function Settings({ close, onChanged, projectId, onModelVisibilityChanged, modifier, permissionMode, onPermissionChanged, queueMode, onQueueModeChanged,
+export function Settings({ initialSection, close, onChanged, projectId, onModelVisibilityChanged, modifier, permissionMode, permissionSaving, onPermissionChanged, queueMode, onQueueModeChanged,
   conversationWidth, onConversationWidthChanged, activeRuns }: {
+  initialSection: "general" | "updates";
   close: () => void;
   onChanged: () => void;
   projectId: Thread["projectId"];
   onModelVisibilityChanged: (provider: Provider, hiddenModelIds: string[]) => void;
   modifier: string;
   permissionMode: PermissionMode | null;
+  permissionSaving: boolean;
   onPermissionChanged: (mode: PermissionMode) => void;
   queueMode: QueueMode | null;
   onQueueModeChanged: (mode: QueueMode) => void;
@@ -94,7 +96,8 @@ export function Settings({ close, onChanged, projectId, onModelVisibilityChanged
   const notify = useNotify();
   const probeIds = useRef({ codex: 0, antigravity: 0, claude: 0, deepseek: 0 });
   const operation = useRef(false);
-  const [section, setSection] = useState<Section>("general");
+  const [section, setSection] = useState<Section>(initialSection);
+  const [version, setVersion] = useState("");
   const [selectedProvider, setSelectedProvider] = useState<Provider>("codex");
   const [data, setData] = useState<ProvidersResponse>();
   const [loadError, setLoadError] = useState("");
@@ -102,7 +105,7 @@ export function Settings({ close, onChanged, projectId, onModelVisibilityChanged
   const [statuses, setStatuses] = useState<Partial<Record<Provider, ProviderStatus>>>({});
   const [checking, setChecking] = useState<Partial<Record<Provider, boolean>>>({});
   const [probeErrors, setProbeErrors] = useState<Partial<Record<Provider, string>>>({});
-  const [pending, setPending] = useState<"instant" | "paths" | "login" | "permission" | "queue" | "width" | "models">();
+  const [pending, setPending] = useState<"instant" | "paths" | "login" | "queue" | "width" | "models">();
   const [appearance, setAppearance] = useState(currentTheme);
   const [appearancePending, setAppearancePending] = useState(false);
   const [updatePending, setUpdatePending] = useState(false);
@@ -142,6 +145,10 @@ export function Settings({ close, onChanged, projectId, onModelVisibilityChanged
     } catch (failure) { setLoadError(errorText(failure)); }
   }, [refresh]);
 
+  useEffect(() => {
+    if (isTauri()) void getVersion().then(setVersion).catch(() => {});
+  }, []);
+
   useEffect(() => { void load(); }, [load]);
 
   useEffect(() => {
@@ -157,18 +164,6 @@ export function Settings({ close, onChanged, projectId, onModelVisibilityChanged
     catch (failure) {
       notify({ title: "Could not change appearance", description: errorText(failure), type: "error" });
     } finally { setAppearance(currentTheme()); setAppearancePending(false); }
-  }
-
-  async function changePermission(mode: PermissionMode) {
-    if (operation.current) return;
-    operation.current = true;
-    setPending("permission");
-    try {
-      const saved = await api<{ permissionMode: PermissionMode }>("/permissions", { permissionMode: mode });
-      onPermissionChanged(saved.permissionMode);
-    } catch (failure) {
-      notify({ title: "Could not change permission mode", description: errorText(failure), type: "error" });
-    } finally { operation.current = false; setPending(undefined); }
   }
 
   async function changeQueueMode(mode: QueueMode) {
@@ -296,7 +291,7 @@ export function Settings({ close, onChanged, projectId, onModelVisibilityChanged
     : section === "updates" ? "Check for and install new versions of Baton."
     : "Manage appearance, permissions, and your local workspace.";
   const blocked = !!pending || loginPending;
-  const closeBlocked = !!pending || appearancePending || updatePending;
+  const closeBlocked = permissionSaving || !!pending || appearancePending || updatePending;
   const visibleSections = isTauri() ? sections : sections.filter(({ id }) => id !== "updates");
 
   return <Dialog className="settings-dialog" title="Settings" close={close} pending={closeBlocked}>
@@ -308,7 +303,7 @@ export function Settings({ close, onChanged, projectId, onModelVisibilityChanged
           <Icon size={17} aria-hidden="true" /><span>{label}</span>
         </button>)}
       </div>
-      <span className="settings-nav-foot">Baton Desktop</span>
+      <span className="settings-nav-foot"><BatonMark />Baton{version && ` ${version}`}</span>
     </nav>
     <section className="settings-main" aria-label={title}>
       <header className="settings-header">
@@ -317,58 +312,69 @@ export function Settings({ close, onChanged, projectId, onModelVisibilityChanged
       </header>
       <div className="settings-detail" key={section}>
         {section === "general" && <>
-          <section className="settings-card">
-            <h3>Appearance</h3>
-            {appearance === "system" && <p className="settings-help" role="status">Following system · {systemDark ? "Dark" : "Light"}</p>}
-            <div className="theme-choices" role="group" aria-label="Appearance">
-              {themes.map((theme) => <button key={theme} type="button" aria-pressed={appearance === theme}
-                disabled={appearancePending} onClick={() => void changeAppearance(theme)}>
-                <span className="theme-preview" data-preview={theme} aria-hidden="true"><i /><b /><em /></span>
-                <span>{themeLabels[theme]}</span>
-                {appearance === theme && <Check size={13} className="theme-check" aria-hidden="true" />}
-              </button>)}
-            </div>
-          </section>
-          <section className="settings-card">
-            <div className="settings-card-head">
-              <h3 id="conversation-width-heading">Conversation width</h3>
-              <Select label="Conversation width" labelledBy="conversation-width-heading" value={conversationWidth}
-                options={widthOptions} disabled={!!pending} onChange={(width) => void changeConversationWidth(width)} />
+          <h3 className="settings-group-heading">Display</h3>
+          <div className="settings-group">
+            <section className="settings-card">
+              <h3>Appearance</h3>
+              {appearance === "system" && <p className="settings-help" role="status">Following system · {systemDark ? "Dark" : "Light"}</p>}
+              <div className="theme-choices" role="group" aria-label="Appearance">
+                {themes.map((theme) => <button key={theme} type="button" aria-pressed={appearance === theme}
+                  disabled={appearancePending} onClick={() => void changeAppearance(theme)}>
+                  <span className="theme-preview" data-preview={theme} aria-hidden="true"><i /><b /><em /></span>
+                  <span>{themeLabels[theme]}</span>
+                  {appearance === theme && <Check size={13} className="theme-check" aria-hidden="true" />}
+                </button>)}
+              </div>
+            </section>
+            <section className="settings-card">
+              <div className="settings-card-head">
+                <h3 id="conversation-width-heading">Conversation width</h3>
+                <Select label="Conversation width" labelledBy="conversation-width-heading" value={conversationWidth}
+                  options={widthOptions} disabled={!!pending} onChange={(width) => void changeConversationWidth(width)} />
             </div>
             <p className="settings-help">Adjusts the width of messages in the conversation.</p>
           </section>
-          <section className="settings-card">
-            <div className="settings-card-head">
-              <h3 id="permission-heading">Permission mode</h3>
-              <Select label="Permission mode" labelledBy="permission-heading" value={permissionMode} placeholder="Choose a mode"
-                className={`settings-permission ${permissionMode === "full-access" ? "full-access" : ""}`}
-                options={permissionOptions} disabled={!!pending} onChange={(mode) => void changePermission(mode)} />
-            </div>
-            <p className="settings-help">Applies the next time you send a message in any conversation.</p>
-          </section>
-          <section className="settings-card">
-            <div className="settings-card-head">
-              <h3 id="queue-heading">Queue mode</h3>
-              <Select label="Queue mode" labelledBy="queue-heading" value={queueMode} options={queueOptions}
-                placeholder="Choose a mode" disabled={!!pending} onChange={(mode) => void changeQueueMode(mode)} />
+          </div>
+          <h3 className="settings-group-heading">Behavior</h3>
+          <div className="settings-group">
+            <section className="settings-card">
+              <div className="settings-card-head">
+                <h3 id="permission-heading">Permission mode</h3>
+                <PermissionSelect labelledBy="permission-heading" value={permissionMode}
+                  disabled={!!pending || permissionSaving} onChange={onPermissionChanged} />
+              </div>
+              <p className="settings-help">Applies the next time you send a message in any conversation.</p>
+            </section>
+            <section className="settings-card">
+              <div className="settings-card-head">
+                <h3 id="queue-heading">Queue mode</h3>
+                <Select label="Queue mode" labelledBy="queue-heading" value={queueMode} options={queueOptions}
+                  placeholder="Choose a mode" disabled={!!pending} onChange={(mode) => void changeQueueMode(mode)} />
             </div>
             <p className="settings-help">{queueOptions.find(({ value }) => value === queueMode)?.detail
               ?? "Controls what Enter and the send button do during a turn."}</p>
           </section>
-          <section className="settings-card">
-            <div className="settings-card-head"><h3>Workspace</h3><span className="provider-status" data-tone="connected"><i className="provider-dot" data-tone="connected" /> Local</span></div>
-            <p className="settings-help">Projects and conversations are saved on this device. Agents connect through their local CLIs.</p>
-          </section>
+          </div>
+          <h3 className="settings-group-heading">Workspace</h3>
+          <div className="settings-group">
+            <section className="settings-card">
+              <div className="settings-card-head"><h3>Storage</h3><span className="provider-status" data-tone="connected"><i className="provider-dot" data-tone="connected" /> Local</span></div>
+              <p className="settings-help">Projects and conversations are saved on this device. Agents connect through their local CLIs.</p>
+            </section>
+          </div>
         </>}
         {section === "shortcuts" && <Shortcuts modifier={modifier} />}
-        {section === "updates" && <Suspense fallback={null}><DesktopUpdates activeRuns={activeRuns} onInstalling={setUpdatePending} /></Suspense>}
-        {provider && <section className="settings-card">
-          <div className="settings-card-head">
-            <h3 id="provider-heading">Provider</h3>
-            <Select label="Provider" labelledBy="provider-heading" value={provider} options={providerOptions}
-              disabled={!!pending} onChange={setSelectedProvider} />
-          </div>
-        </section>}
+        {section === "updates" && <Suspense fallback={null}><DesktopUpdates checkOnMount={initialSection === "updates"} activeRuns={activeRuns} onInstalling={setUpdatePending} /></Suspense>}
+        {provider && <div className="provider-cards" role="group" aria-label="Providers">
+          {providers.map((kind) => {
+            const state = connection(kind, data?.[kind].settings, statuses[kind], checking[kind], probeErrors[kind]);
+            return <button type="button" key={kind} data-provider={kind} aria-pressed={provider === kind}
+              aria-label={`${providerName[kind]}, ${state.label}`} disabled={!!pending} onClick={() => setSelectedProvider(kind)}>
+              <ProviderMark provider={kind} />{providerName[kind]}<i className="provider-dot" data-tone={state.tone} aria-hidden="true" />
+              <small>{state.label}</small>
+            </button>;
+          })}
+        </div>}
         {provider && saved && draft !== undefined && <form key={provider} className="settings-provider-form" id="settings-provider-paths"
           onSubmit={(event) => { event.preventDefault(); if (dirty) void persist({ executable: draft }, "paths"); }}>
           <section className="settings-card">

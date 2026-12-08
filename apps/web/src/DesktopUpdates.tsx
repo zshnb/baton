@@ -2,7 +2,7 @@
 import { getVersion } from "@tauri-apps/api/app";
 import { relaunch } from "@tauri-apps/plugin-process";
 import { check, type Update } from "@tauri-apps/plugin-updater";
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useEffectEvent, useRef, useState } from "react";
 import { ArrowUpRight } from "lucide-react";
 import Markdown from "react-markdown";
 import { api } from "./client.ts";
@@ -25,8 +25,9 @@ export async function checkUpdateAvailable(): Promise<boolean> {
   return !!(await api<PublicRelease | null>(`/desktop-release?version=${encodeURIComponent(version)}`));
 }
 
-export function DesktopUpdates({ activeRuns, onInstalling }: {
+export function DesktopUpdates({ activeRuns, onInstalling, checkOnMount }: {
   activeRuns: boolean;
+  checkOnMount?: boolean;
   onInstalling: (installing: boolean) => void;
 }) {
   const update = useRef<Update | null>(null);
@@ -83,6 +84,9 @@ export function DesktopUpdates({ activeRuns, onInstalling }: {
       busy.current = false;
     }
   }
+
+  const checkWhenOpened = useEffectEvent(() => { if (checkOnMount) void checkForUpdate(); });
+  useEffect(() => { checkWhenOpened(); }, []);
 
   async function installAndRestart() {
     const candidate = update.current;

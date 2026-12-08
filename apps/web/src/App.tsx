@@ -3,19 +3,20 @@ import type { PermissionMode, Quota } from "@baton/harness";
 import { isTauri } from "@tauri-apps/api/core";
 import { open as pickFolder } from "@tauri-apps/plugin-dialog";
 import { getCurrentWindow } from "@tauri-apps/api/window";
-import { ChevronDown, ChevronRight, ShieldAlert, Pencil, FolderGit2, FolderOpen, GitBranch, GitCompareArrows, History, LoaderCircle, MessageSquare, PanelLeftClose, PanelLeftOpen, Plus, Settings2, Trash2, X } from "lucide-react";
+import { ChevronDown, ChevronRight, Copy, Pencil, Search, FolderGit2, FolderOpen, GitBranch, GitCompareArrows, History, LoaderCircle, MessageSquare, PanelLeftClose, PanelLeftOpen, Plus, Settings2, Trash2, X } from "lucide-react";
 import { api, ApiError, streamTurn } from "./client.ts";
 import { Composer, reasoningEffort, routedSelection, selectedModel, type ModelSelection } from "./Composer.tsx";
 import { BatonMark, Conversation, ProviderMark, type PendingTurn } from "./Conversation.tsx";
 import { Stat, totals } from "./diff-stats.tsx";
-import { CommandPalette, matchesSearch } from "./CommandPalette.tsx";
+import { CommandPalette, matchesSearch, type PaletteAction } from "./CommandPalette.tsx";
+import { SidebarContextMenu, type SidebarAction } from "./SidebarContextMenu.tsx";
 import { PanelResize } from "./PanelResize.tsx";
 import { Button, IconButton, Input, Tooltip } from "./components/ui/Controls.tsx";
 import { Dialog, DialogClose } from "./components/ui/Overlays.tsx";
 import { useCopy, useNotify } from "./components/ui/Feedback.tsx";
 import { encodeAttachment, maxAttachmentBytes, maxAttachments } from "./attachments.ts";
 import { fileImageType, maxImageBytes } from "./images.ts";
-import { routePrompt } from "./mentions.ts";
+import { replaceProviderMention, routePrompt } from "./mentions.ts";
 import { shellWord } from "./shell.ts";
 import type { Catalog, Change, ConversationWidth, Interaction, Opened, Project, ProjectDeletion, Provider, QueueMode, Thread, ThreadReadState, ThreadView, Turn, TurnVariantSummary, Workspace, WorkspaceChange } from "./types.ts";
 import { providerIds, updateActivity } from "./types.ts";
@@ -80,6 +81,10 @@ const mac = /Mac/.test(navigator.platform);
 const modifier = mac ? "⌘" : "Ctrl+";
 const shortcut = (key: string) => <span className="tooltip-keys"><kbd>{mac ? "⌘" : "Ctrl"}</kbd><kbd>{key}</kbd></span>;
 const unreadLabel = (count: number) => `${count} unread ${count === 1 ? "reply" : "replies"}`;
+function activityAge(timestamp: number) {
+  const minutes = Math.max(0, Math.floor((Date.now() - timestamp) / 60_000));
+  return minutes >= 1440 ? `${Math.floor(minutes / 1440)}d` : minutes >= 60 ? `${Math.floor(minutes / 60)}h` : `${minutes}m`;
+}
 const windowIsForeground = () => document.hasFocus() && document.visibilityState === "visible";
 type RunningTurn = {
   turnId: string; provider: Provider; requests: Interaction[]; activity?: string; steerable?: boolean;
@@ -165,7 +170,7 @@ function UnreadBadge({ count }: { count: number }) {
   return count > 0 ? <span className="unread-badge" role="status" aria-label={unreadLabel(count)} title={unreadLabel(count)}>{count}</span> : null;
 }
 
-const Sidebar = memo(function Sidebar({ workspace, current, collapsed, overlay, toggle, pick, open, newThread, runs, unread, unreadTotal, deleting, deleteThread, confirmDeleteProject, openSettings, width, resize, rename, updateReady }: {
+const Sidebar = memo(function Sidebar({ workspace, current, collapsed, overlay, toggle, pick, open, newThread, runs, unread, unreadTotal, deleting, deleteThread, confirmDeleteProject, openSettings, width, resize, rename, updateReady, openPalette, connected }: {
   workspace: Workspace;
   current: Thread;
   collapsed: boolean;
@@ -183,9 +188,13 @@ const Sidebar = memo(function Sidebar({ workspace, current, collapsed, overlay, 
   openSettings: () => void;
   rename: (thread: Thread) => void;
   updateReady: boolean;
+  openPalette: () => void;
+  connected: number;
   width: number;
   resize: (width: number) => void;
 }) {
+  const copy = useCopy();
+  const notify = useNotify();
   const [filter, setFilter] = useState("");
   const [closedGroups, setClosedGroups] = useState<Thread["projectId"][]>([]);
   useEffect(() => {
@@ -205,18 +214,28 @@ const Sidebar = memo(function Sidebar({ workspace, current, collapsed, overlay, 
     const icon = project ? <FolderGit2 size={15} /> : <MessageSquare size={15} />;
     return <div className="project" key={id ?? "standalone"}>
       <div className="project-row">
-        <Tooltip text={project?.path ?? name}><button className="project-heading" type="button" aria-expanded={expanded}
-          aria-label={groupUnread ? `${name}, ${unreadLabel(groupUnread)}` : undefined} onClick={() =>
-          setClosedGroups((groups) => expanded ? [...groups, id] : groups.filter((entry) => entry !== id))}>
-          {expanded ? <ChevronDown size={13} /> : <ChevronRight size={13} />}
-          {icon}<strong>{name}</strong>{groupUnread > 0 && <span className="unread-dot" aria-hidden="true" />}
-        </button></Tooltip>
+        <SidebarContextMenu label={`${name} project actions`} actions={[
+          { label: "New thread", icon: <Plus size={15} />, run: () => newThread(id) },
+          ...(project ? [
+            ...(overlay ? [{ label: "Open in Finder", icon: <FolderOpen size={15} />, run: () => {
+              void api("/open-project-folder", { projectId: project.id }).catch((error) => notify({
+                title: "Could not open project", description: message(error), type: "error",
+              }));
+            } }] : []),
+            { label: "Copy path", icon: <Copy size={15} />, run: () => void copy(project.path, "Path copied") },
+            { label: "Delete project…", icon: <Trash2 size={15} />, danger: true,
+              disabled: deleting !== null || allThreads.some((thread) => thread.id in runs), run: () => confirmDeleteProject(project) },
+          ] : []),
+        ]}>
+          <button className="project-heading" type="button" aria-expanded={expanded} title={project?.path}
+            aria-label={groupUnread ? `${name}, ${unreadLabel(groupUnread)}` : undefined} onClick={() =>
+              setClosedGroups((groups) => expanded ? [...groups, id] : groups.filter((entry) => entry !== id))}>
+            {expanded ? <ChevronDown size={13} /> : <ChevronRight size={13} />}
+            {icon}<strong>{name}</strong>{groupUnread > 0 && <span className="unread-dot" aria-hidden="true" />}
+          </button>
+        </SidebarContextMenu>
         <IconButton className="project-new" label={project ? `New thread in ${name}` : "New thread without a project"}
-          onClick={() => newThread(id)}><Plus size={15} /></IconButton>
-        {project && <IconButton className="project-delete" label={`Delete project “${name}”`}
-          disabled={deleting !== null || allThreads.some((thread) => thread.id in runs)} onClick={() => confirmDeleteProject(project)}>
-          <Trash2 size={15} aria-hidden="true" />
-        </IconButton>}
+          onClick={() => newThread(id)}><Plus size={14} /></IconButton>
       </div>
       {expanded && <div className="thread-list">
         {threads.map((thread) => {
@@ -225,22 +244,24 @@ const Sidebar = memo(function Sidebar({ workspace, current, collapsed, overlay, 
           const waiting = !!(run && "requests" in run && run.requests.length);
           const label = [thread.title, waiting ? "Waiting for approval or input" : run ? "Running" : "",
             count ? unreadLabel(count) : ""].filter(Boolean).join(", ");
+          const actions: SidebarAction[] = [
+            { label: "Rename…", icon: <Pencil size={14} />, disabled: deleting !== null, run: () => rename(thread) },
+            { label: "Copy title", icon: <Copy size={14} />, run: () => void copy(thread.title, "Title copied") },
+            { label: "Delete thread", icon: <Trash2 size={14} />, danger: true,
+              disabled: deleting !== null || !!run, run: () => deleteThread(thread) },
+          ];
           return <div className="thread-row" key={thread.id}>
-            <Tooltip text={label}><button type="button" className="thread-button" onClick={() => pick(thread)}
-              data-unread={count > 0 || undefined} aria-label={label}
-              aria-current={current.id === thread.id ? "page" : undefined}>
-              {waiting ? <ShieldAlert className="waiting-state" size={14} /> : run && <LoaderCircle className="spin" size={14} />}
-              <span>{thread.title}</span>
-              {count > 0 && <span className="unread-dot" aria-hidden="true" />}
-            </button></Tooltip>
-            <IconButton className="thread-rename" label={`Rename “${thread.title}”`}
-              disabled={deleting !== null} onClick={() => rename(thread)}><Pencil size={13} /></IconButton>
-            {!(thread.id in runs) && <IconButton className="thread-delete"
-              label={`Permanently delete “${thread.title}”`}
-              tooltip="Delete this thread and linked Codex or Antigravity conversations"
-              disabled={deleting !== null} onClick={() => deleteThread(thread)}>
-              <Trash2 size={15} aria-hidden="true" />
-            </IconButton>}
+            <SidebarContextMenu label={`Actions for ${thread.title}`} actions={actions}>
+              <button type="button" className="thread-button" onClick={() => pick(thread)} title={label}
+                data-unread={count > 0 || undefined} aria-label={label}
+                aria-current={current.id === thread.id ? "page" : undefined}>
+                <span className="thread-title">{thread.title}</span>
+                <span className="thread-state" aria-hidden="true">
+                  {waiting ? <i className="working-dot waiting-state" /> : run ? <LoaderCircle className="spin running-state" size={13} />
+                    : count > 0 ? <i className="unread-dot" /> : thread.lastActivityAt ? activityAge(thread.lastActivityAt) : null}
+                </span>
+              </button>
+            </SidebarContextMenu>
           </div>;
         })}
       </div>}
@@ -254,21 +275,26 @@ const Sidebar = memo(function Sidebar({ workspace, current, collapsed, overlay, 
       <IconButton label="Collapse sidebar" className="sidebar-toggle" onClick={toggle}><PanelLeftClose size={17} /></IconButton>
       <IconButton label="New thread" shortcut={shortcut("N")} onClick={() => newThread()}><Plus size={18} /></IconButton>
     </div>
-    <div className="sidebar-start">
-      <button className="sidebar-action" onClick={() => newThread()}><Plus size={17} /><span>New thread</span><kbd>{modifier}N</kbd></button>
-      <button className="sidebar-action" onClick={open}><FolderOpen size={17} /><span>Open project</span><kbd>{modifier}O</kbd></button>
+    <div className="sidebar-filter">
+      <Search size={14} aria-hidden="true" />
+      <Input aria-label="Search threads" placeholder="Search threads…" value={filter} onChange={(event) => setFilter(event.target.value)} />
+      {filter ? <IconButton label="Clear search" onClick={() => setFilter("")}><X size={13} /></IconButton>
+        : <button type="button" className="palette-key" aria-label="Open command palette" onClick={openPalette}><kbd>{modifier}K</kbd></button>}
     </div>
-    <div className="sidebar-filter"><Input aria-label="Search threads" placeholder="Search threads…" value={filter}
-      onChange={(event) => setFilter(event.target.value)} /></div>
     <div className="project-list">
       {workspace.threads.some((thread) => thread.projectId === null) && group()}
-      {!!workspace.projects.length && <div className="sidebar-heading">Projects</div>}
+      <div className="sidebar-heading">Projects<IconButton label="Open project" shortcut={shortcut("O")} onClick={open}><Plus size={15} /></IconButton></div>
       {workspace.projects.map((project) => group(project))}
     </div>
     <div className="sidebar-footer">
-      <Tooltip text="Settings" shortcut={shortcut(",")}><button className="sidebar-action local-state" onClick={openSettings} aria-label="Open settings">
-        <span className="local-dot" aria-hidden="true"></span><span>Local workspace</span>{updateReady && <span className="unread-dot" aria-label="Update available" />}<Settings2 size={16} />
-      </button></Tooltip>
+      <Tooltip text={`${connected} of ${providerIds.length} providers connected`}>
+        <span className="local-state"><i className="local-dot" aria-hidden="true" />Local workspace</span>
+      </Tooltip>
+      <IconButton label={updateReady ? "Open settings · Update available" : "Open settings"}
+        className="sidebar-settings" tooltip={updateReady ? "Settings · Update available" : "Settings"}
+        shortcut={shortcut(",")} onClick={openSettings}>
+        <Settings2 size={16} />{updateReady && <i className="unread-dot settings-update-dot" aria-hidden="true" />}
+      </IconButton>
     </div>
     <PanelResize panel="sidebar" width={width} update={resize} />
   </nav>;
@@ -295,6 +321,7 @@ export function App() {
   const [manualDiff, setManualDiff] = useState(false);
   const [expandedDiff, setExpandedDiff] = useState(false);
   const [permissionMode, setPermissionMode] = useState<PermissionMode | null>(null);
+  const [permissionSaving, setPermissionSaving] = useState(false);
   const [queueMode, setQueueMode] = useState<QueueMode | null>(null);
   const [conversationWidth, setConversationWidth] = useState<ConversationWidth>();
   const [models, setCatalog] = useState<Catalog>();
@@ -324,7 +351,7 @@ export function App() {
   const [renaming, setRenaming] = useState(false);
   const [renameError, setRenameError] = useState("");
   const [updateReady, setUpdateReady] = useState(false);
-  const [settingsOpen, setSettingsOpen] = useState(false);
+  const [settingsOpen, setSettingsOpen] = useState<"general" | "updates" | false>(false);
   const [nativeThread, setNativeThread] = useState<string | null>(null);
   const [error, setError] = useState("");
   const [sendErrors, setSendErrors] = useState<Record<string, string>>({});
@@ -342,6 +369,7 @@ export function App() {
   const creatingThread = useRef(false);
   const selectedThread = useRef(selected);
   const permissionRequest = useRef(0);
+  const permissionWrite = useRef(false);
   const current = workspace.threads.find(({ id }) => id === selected) ?? emptyThread;
   const projectId = current.projectId;
   const project = workspace.projects.find(({ id }) => id === projectId);
@@ -427,6 +455,7 @@ export function App() {
     };
     const visibility = () => {
       const visible = active && document.visibilityState === "visible";
+      document.documentElement.dataset.windowFocused = String(visible);
       if (foregroundRef.current === visible) return;
       foregroundRef.current = visible;
       setForeground(visible);
@@ -434,6 +463,7 @@ export function App() {
     };
     const focus = () => { active = true; visibility(); };
     const blur = () => { active = false; visibility(); };
+    visibility();
     window.addEventListener("focus", focus);
     window.addEventListener("blur", blur);
     window.addEventListener("baton:focus", focus);
@@ -494,7 +524,24 @@ export function App() {
     return () => window.clearInterval(timer);
   }, [noThread, foreground, quotaProvider, modelRevision, refreshQuota]);
 
+  async function changePermission(mode: PermissionMode) {
+    if (permissionWrite.current || mode === permissionMode) return;
+    permissionWrite.current = true;
+    permissionRequest.current++;
+    setPermissionSaving(true);
+    try {
+      const saved = await api<{ permissionMode: PermissionMode }>("/permissions", { permissionMode: mode });
+      setPermissionMode(saved.permissionMode);
+    } catch (failure) {
+      notify({ title: "Could not change permission mode", description: message(failure), type: "error" });
+    } finally {
+      permissionWrite.current = false;
+      setPermissionSaving(false);
+    }
+  }
+
   const refreshPermission = useCallback(async () => {
+    if (permissionWrite.current) return;
     const request = ++permissionRequest.current;
     try {
       const data = await api<{ permissionMode: PermissionMode }>("/permissions");
@@ -686,41 +733,53 @@ export function App() {
     )?.focus());
   }
 
-  const onShortcut = useEffectEvent((event: KeyboardEvent) => {
-      if (event.defaultPrevented || event.repeat || event.isComposing || event.altKey ||
-        !(mac ? event.metaKey && !event.ctrlKey : event.ctrlKey && !event.metaKey) ||
-        dialog || settingsOpen || nativeThread || projectToDelete || paletteOpen || renameTarget || queueEdit || rerunTurn || confirmBranch) return;
-      switch (event.code) {
-        case "KeyK": if (event.shiftKey) return; setPaletteOpen(true); break;
-        case "KeyD": if (event.shiftKey || noThread) return; toggleDiff(); break;
-        case "KeyF": if (event.shiftKey || noThread) return; setFindOpen(true); break;
-        case "KeyL":
-          if (event.shiftKey || noThread) return;
-          document.querySelector<HTMLTextAreaElement>(".composer textarea")?.focus();
-          break;
-        case "KeyM": if (!event.shiftKey || noThread) return; openModels(); break;
-        case "BracketLeft":
-        case "BracketRight": {
-          if (event.shiftKey || noThread) return;
-          const list = workspace.threads.toSorted((a, b) => (b.lastActivityAt ?? 0) - (a.lastActivityAt ?? 0));
-          const position = list.findIndex(({ id }) => id === current.id);
-          const next = list[position + (event.code === "BracketLeft" ? -1 : 1)];
-          if (next) pick(next);
-          break;
-        }
-        case "KeyN": if (event.shiftKey) return; void newThread(); break;
-        case "KeyO": if (event.shiftKey) return; setDialog(true); break;
-        case "KeyS": if (!event.shiftKey) return; toggleSidebar(); break;
-        case "Period": if (!run || event.shiftKey) return; stopTurn(); break;
-        case "Comma": if (event.shiftKey) return; setSettingsOpen(true); break;
-        default: return;
+  const runShortcut = useEffectEvent((code: string, shift: boolean) => {
+    if (dialog || settingsOpen || nativeThread || projectToDelete || paletteOpen || renameTarget || queueEdit || rerunTurn || confirmBranch) return false;
+    switch (code) {
+      case "KeyK": if (shift) return false; setPaletteOpen(true); break;
+      case "KeyD": if (shift || noThread) return false; toggleDiff(); break;
+      case "KeyF": if (shift || noThread) return false; setFindOpen(true); break;
+      case "KeyL":
+        if (shift || noThread) return false;
+        document.querySelector<HTMLTextAreaElement>(".composer textarea")?.focus();
+        break;
+      case "KeyM": if (!shift || noThread) return false; openModels(); break;
+      case "BracketLeft":
+      case "BracketRight": {
+        if (shift || noThread) return false;
+        const list = workspace.threads.toSorted((a, b) => (b.lastActivityAt ?? 0) - (a.lastActivityAt ?? 0));
+        const position = list.findIndex(({ id }) => id === current.id);
+        const next = list[position + (code === "BracketLeft" ? -1 : 1)];
+        if (next) pick(next);
+        break;
       }
-      event.preventDefault();
+      case "KeyN": if (shift) return false; void newThread(); break;
+      case "KeyO": if (shift) return false; setDialog(true); break;
+      case "KeyS": if (!shift) return false; toggleSidebar(); break;
+      case "Period": if (!run || shift) return false; stopTurn(); break;
+      case "Comma": if (shift) return false; setSettingsOpen("general"); break;
+      case "updates": setSettingsOpen("updates"); break;
+      default: return false;
+    }
+    return true;
   });
+
   useEffect(() => {
-    const shortcut = (event: KeyboardEvent) => onShortcut(event);
-    window.addEventListener("keydown", shortcut);
-    return () => window.removeEventListener("keydown", shortcut);
+    function keydown(event: KeyboardEvent) {
+      if (event.defaultPrevented || event.repeat || event.isComposing || event.altKey ||
+        !(mac ? event.metaKey && !event.ctrlKey : event.ctrlKey && !event.metaKey)) return;
+      if (runShortcut(event.code, event.shiftKey)) event.preventDefault();
+    }
+    function menu(event: Event) {
+      const action = (event as CustomEvent<string>).detail;
+      if (typeof action === "string") runShortcut(action, action === "KeyS");
+    }
+    window.addEventListener("keydown", keydown);
+    window.addEventListener("baton:menu", menu);
+    return () => {
+      window.removeEventListener("keydown", keydown);
+      window.removeEventListener("baton:menu", menu);
+    };
   }, []);
 
   function forgetThreadState(ids: Set<string>) {
@@ -1158,7 +1217,7 @@ export function App() {
   const retryTurn = useLatestCallback((turn: Turn) => submitRerun({ provider: turn.provider, model: turn.model },
     turn.modelLabel, turn.prompt, turn));
   const panelDiffWidth = !manualDiff && (wideDiff || comparison) ? Math.max(680, diffWidth) : diffWidth;
-  const actualDiffWidth = expandedDiff ? "calc(100% - var(--sidebar-width))"
+  const actualDiffWidth = expandedDiff ? "100%"
     : `min(${panelDiffWidth}px, 68vw)`;
   useEffect(() => {
     setWideDiff(false);
@@ -1175,8 +1234,19 @@ export function App() {
     setDeleteProjectError("");
     setProjectToDelete(project);
   }, []);
-  const sidebarSettings = useCallback(() => setSettingsOpen(true), []);
+  const openPalette = useCallback(() => setPaletteOpen(true), []);
+  const closePalette = useCallback(() => setPaletteOpen(false), []);
+  const sidebarSettings = useCallback(() => setSettingsOpen("general"), []);
 
+  const routeDraft = useLatestCallback((provider: Provider, mention: string) => {
+    const draft = drafts.get(current.id);
+    const next = routePrompt(draft).provider ? replaceProviderMention(draft, provider) : mention + " " + draft;
+    if (!composerLocked && next.length <= 25_000) {
+      drafts.set(current.id, next);
+      if (model.provider !== provider) chooseModel({ provider, model: "" });
+    }
+    document.querySelector<HTMLTextAreaElement>(".composer textarea")?.focus();
+  });
   const closeFind = useCallback(() => setFindOpen(false), []);
   const retryCodex = useLatestCallback((turn: Turn, nativeSessionId: string) => send({ turn, nativeSessionId }));
   const openVariant = useLatestCallback((id: string, applied: boolean) => void previewVariant(id, applied));
@@ -1198,125 +1268,141 @@ export function App() {
     <Sidebar rename={sidebarRename} updateReady={updateReady} width={sidebarWidth} resize={setSidebarWidth} workspace={workspace} current={current} collapsed={collapsed} overlay={overlay} runs={runs} pick={sidebarPick}
       unread={unread} unreadTotal={unreadTotal}
       deleting={deleting} deleteThread={sidebarDelete} confirmDeleteProject={sidebarDeleteProject}
-      open={sidebarOpen} newThread={sidebarNewThread} toggle={sidebarToggle} openSettings={sidebarSettings} />
-    <main className="workspace" aria-label="Baton conversation">
-      <header className="topbar" data-tauri-drag-region={overlay ? "deep" : undefined}>
-        {collapsed && <div className="workspace-actions">
-          <IconButton className="sidebar-restore" label="Expand sidebar" onClick={toggleSidebar}><PanelLeftOpen size={17} /></IconButton>
-          <UnreadBadge count={unreadTotal} />
-          <IconButton label="New thread" shortcut={shortcut("N")} onClick={() => void newThread()}><Plus size={18} /></IconButton>
-        </div>}
-        {!noThread && <div className="breadcrumbs">
-          {project ? <FolderGit2 size={17} /> : <MessageSquare size={17} />}
-          <Tooltip text={workspacePath ?? "No project"}><span className="repo-name">{project?.name ?? "No project"}</span></Tooltip>
-          <ChevronRight size={14} className="breadcrumb-divider" /><h1>{current.title}</h1>
-        </div>}
-        {!noThread && <div className="top-actions">
-          {project && <Tooltip text={project.branch}><span className="branch"><GitBranch size={15} /> <span>{project.branch}</span></span></Tooltip>}
-          <IconButton label="Native sessions" disabled={sending || deletingCurrent}
-            onClick={() => setNativeThread(current.id)}><History size={17} /></IconButton>
-          <button type="button" className="changes-button" aria-label="Toggle changes" aria-expanded={!!drawer}
-            onClick={toggleDiff}>
-            <GitCompareArrows size={16} /><span>Changes</span>{threadStats?.key === statsKey && <Stat {...threadStats.totals} />}
-          </button>
-        </div>}
-      </header>
-      {noThread ? <div className="conversation"><div className="empty-thread">
-        <BatonMark />
-        <h2>Start a conversation</h2>
-        <Button onClick={() => void newThread()}>New thread</Button>
-      </div></div> : <Conversation key={`conversation:${current.id}`} threadId={current.id} workspacePath={workspacePath} readingPositions={readingPositions.current} disclosures={disclosures.current} findOpen={findOpen} closeFind={closeFind} turns={displayedTurns} pending={pending} opening={!records[current.id]}
-        selectedDiff={drawer === "thread" ? null : viewed?.id ?? null} interactions={run ?? null}
-        retryCodex={branchLocked || branchPreview ? undefined : retryCodex}
-        retryTurn={permissionMode && !branchPreview ? retryTurn : undefined} rerun={setRerunTurn} branchLocked={branchLocked}
-        previewVariant={openVariant}
-        compareVariants={openComparison}
-        rollback={branchPreview ? undefined : confirmRollback}
-        showDiff={showDiff}
-        respond={respond} />}
-      {visibleError && <div role="alert" className="error-banner">{visibleError}<IconButton label="Dismiss error"
-        onClick={() => error ? setError("") : setSendError("")}><X size={15} /></IconButton></div>}
-      {!branchPreview && !!detachedRoots[current.id]?.length && <div className="variant-preview" aria-label="Saved branches">
-        <span>Saved branches</span>
-        {detachedRoots[current.id].map((root) => <Button key={root.id} disabled={branchLocked}
-          onClick={() => void previewVariant(root.id, false)}><ProviderMark provider={root.provider} small labelled />{root.modelLabel}</Button>)}
-      </div>}
-      {branchPreview && <div className="variant-preview" role="status">
-        <span>Previewing {branchPreview.target.modelLabel}. Apply to continue from this workspace checkpoint.</span>
-        <Button onClick={closePreview}>Back to active branch</Button>
-        <Button variant="primary" disabled={branchLocked || branchPreview.target.status !== "completed" || !branchPreview.target.afterCheckpoint}
-          onClick={() => void changeBranch(branchPreview.target.id, "apply")}>Apply to workspace</Button>
-        <Button disabled={branchLocked} onClick={() => setConfirmBranch({ id: branchPreview.target.id, action: "delete-variant" })}>Delete variant</Button>
-      </div>}
-      {!noThread && <ThreadComposer key={current.id} drafts={drafts} threadId={current.id} projectId={projectId} selection={model} setSelection={chooseModel} catalog={models}
-        quota={quotas[quotaProvider]}
-        files={draftFiles} addFiles={addFiles}
-        removeFile={(index) => updateFileDrafts((state) => ({
-          ...state, [current.id]: (state[current.id] ?? []).filter((_, position) => position !== index),
-        }))}
-        permissionMode={permissionMode} openPermissions={() => setSettingsOpen(true)} routedProvider={draftProvider}
-        projectPicker={records[current.id]?.length === 0 ? {
-          projectId, projects: workspace.projects, disabled: !!moving || sending || deletingCurrent || queued.length > 0,
-          onChange: (id) => void moveThread(id),
-        } : undefined}
-        loadingModels={!loadedProviders[quotaProvider]}
-        queueing={queueing} queueBlocked={queueing && (queueMode === "off" || !queueMode)}
-        locked={composerLocked} steering={!!steeringId} steerByDefault={steerByDefault}
-        steerTurn={canSteerDraft ? () => steer() : undefined}
-        queue={!!queued.length && <section className="message-queue" aria-label="Queued messages">
-          <div className="queue-heading"><span>{queued.length} queued</span>
-            {!sending && <Button variant="ghost" disabled={!permissionMode || composerLocked}
-              onClick={() => startNext(current.id, permissionMode ?? undefined)}>Resume queue</Button>}
-          </div>
-          <ol>
-            {queued.map((job) => <li key={job.id}>
-              <div className="queued-message">
-                <span title={job.input.prompt}>{job.input.prompt || job.files.map(({ name }) => name).join(", ")}</span>
-                <small><ProviderMark provider={job.input.provider} small labelled /> {job.input.modelLabel}
-                  {!!job.files.length && ` · ${job.files.length} ${job.files.length === 1 ? "file" : "files"}`}</small>
+      open={sidebarOpen} newThread={sidebarNewThread} toggle={sidebarToggle} openSettings={sidebarSettings}
+      openPalette={openPalette} connected={providerIds.filter((id) => models?.[id].enabled && models[id].signedIn).length} />
+    <div className="workspace-shell">
+      <main className="workspace" aria-label="Baton conversation">
+        <header className="topbar" data-tauri-drag-region={overlay ? "deep" : undefined}>
+          {collapsed && <div className="workspace-actions">
+            <IconButton className="sidebar-restore" label="Expand sidebar" onClick={toggleSidebar}><PanelLeftOpen size={17} /></IconButton>
+            <UnreadBadge count={unreadTotal} />
+            <IconButton label="New thread" shortcut={shortcut("N")} onClick={() => void newThread()}><Plus size={18} /></IconButton>
+          </div>}
+          {!noThread && <div className="breadcrumbs">
+            {project ? <FolderGit2 size={17} /> : <MessageSquare size={17} />}
+            <Tooltip text={workspacePath ?? "No project"}><span className="repo-name">{project?.name ?? "No project"}</span></Tooltip>
+            <span className="breadcrumb-divider" aria-hidden="true">/</span>
+            <h1><button className="breadcrumb-rename" type="button" title="Double-click to rename" aria-label={`Rename ${current.title}`}
+              onClick={(event) => { if (!event.detail) startRename(current); }}
+              onDoubleClick={() => startRename(current)}
+              onContextMenu={(event) => { event.preventDefault(); startRename(current); }}>{current.title}</button></h1>
+          </div>}
+          {!noThread && <div className="top-actions">
+            {project && <Tooltip text={project.branch}><button type="button" className="branch" onClick={() => void copy(project.branch, "Branch copied")}><GitBranch size={13} /> <span>{project.branch}</span></button></Tooltip>}
+            <IconButton label="Native sessions" disabled={sending || deletingCurrent}
+              onClick={() => setNativeThread(current.id)}><History size={17} /></IconButton>
+            <button type="button" className="changes-button" aria-label="Toggle changes" aria-expanded={!!drawer}
+              onClick={toggleDiff}>
+              <GitCompareArrows size={16} /><span>Changes</span>{threadStats?.key === statsKey && <Stat {...threadStats.totals} />}
+            </button>
+          </div>}
+        </header>
+        {noThread ? <div className="conversation"><div className="empty-thread">
+          <BatonMark />
+          <h2>Start a conversation</h2>
+          <Button onClick={() => void newThread()}>New thread</Button>
+          <Button variant="ghost" onClick={sidebarOpen}>Open project</Button>
+        </div></div> : <Conversation key={`conversation:${current.id}`} threadId={current.id} workspacePath={workspacePath} readingPositions={readingPositions.current} disclosures={disclosures.current} findOpen={findOpen} closeFind={closeFind} turns={displayedTurns} pending={pending} opening={!records[current.id]}
+          projectLabel={project?.name} branch={project?.branch} onRoute={routeDraft}
+          selectedDiff={drawer === "thread" ? null : viewed?.id ?? null} interactions={run ?? null}
+          retryCodex={branchLocked || branchPreview ? undefined : retryCodex}
+          retryTurn={permissionMode && !branchPreview ? retryTurn : undefined} rerun={setRerunTurn} branchLocked={branchLocked}
+          previewVariant={openVariant}
+          compareVariants={openComparison}
+          rollback={branchPreview ? undefined : confirmRollback}
+          showDiff={showDiff}
+          respond={respond} />}
+        {visibleError && <div role="alert" className="error-banner">{visibleError}<IconButton label="Dismiss error"
+          onClick={() => error ? setError("") : setSendError("")}><X size={15} /></IconButton></div>}
+        {!noThread && <div className="composer-dock">
+          {!branchPreview && !!detachedRoots[current.id]?.length && <div className="variant-preview" aria-label="Saved branches">
+            <span>Saved branches</span>
+            {detachedRoots[current.id].map((root) => <Button key={root.id} disabled={branchLocked}
+              onClick={() => void previewVariant(root.id, false)}><ProviderMark provider={root.provider} small labelled />{root.modelLabel}</Button>)}
+          </div>}
+          {branchPreview && <div className="variant-preview" role="status">
+            <span>Previewing {branchPreview.target.modelLabel}. Apply to continue from this workspace checkpoint.</span>
+            <Button onClick={closePreview}>Back to active branch</Button>
+            <Button variant="primary" disabled={branchLocked || branchPreview.target.status !== "completed" || !branchPreview.target.afterCheckpoint}
+              className="accent-action" onClick={() => void changeBranch(branchPreview.target.id, "apply")}>Apply to workspace</Button>
+            <Button disabled={branchLocked} onClick={() => setConfirmBranch({ id: branchPreview.target.id, action: "delete-variant" })}>Delete variant</Button>
+          </div>}
+          <ThreadComposer key={current.id} drafts={drafts} threadId={current.id} projectId={projectId} selection={model} setSelection={chooseModel} catalog={models}
+            quota={quotas[quotaProvider]}
+            files={draftFiles} addFiles={addFiles}
+            removeFile={(index) => updateFileDrafts((state) => ({
+              ...state, [current.id]: (state[current.id] ?? []).filter((_, position) => position !== index),
+            }))}
+            permissionMode={permissionMode} permissionSaving={permissionSaving} onPermissionChanged={changePermission} routedProvider={draftProvider}
+            projectPicker={records[current.id]?.length === 0 ? {
+              projectId, projects: workspace.projects, disabled: !!moving || sending || deletingCurrent || queued.length > 0,
+              onChange: (id) => void moveThread(id),
+            } : undefined}
+            loadingModels={!loadedProviders[quotaProvider]}
+            queueing={queueing} queueBlocked={queueing && (queueMode === "off" || !queueMode)}
+            locked={composerLocked} steering={!!steeringId} steerByDefault={steerByDefault}
+            steerTurn={canSteerDraft ? () => steer() : undefined}
+            queue={!!queued.length && <section className="message-queue" aria-label="Queued messages">
+              <div className="queue-heading"><span>{queued.length} queued</span>
+                {!sending && <Button variant="ghost" disabled={!permissionMode || composerLocked}
+                  onClick={() => startNext(current.id, permissionMode ?? undefined)}>Resume queue</Button>}
               </div>
-              {run?.steerable && run.provider === job.input.provider && !job.files.length &&
-                <Button variant="ghost" disabled={!!steeringId || composerLocked} onClick={() => steer(job)}>Steer now</Button>}
-              <IconButton label="Edit queued message" disabled={steeringId === job.id || composerLocked}
-                onClick={() => setQueueEdit({ threadId: current.id, job, prompt: job.input.prompt })}><Pencil size={14} /></IconButton>
-              <IconButton label="Remove queued message" disabled={steeringId === job.id || composerLocked}
-                onClick={() => updateQueue(current.id, (items) => items.filter(({ id }) => id !== job.id))}><X size={15} /></IconButton>
-            </li>)}
-          </ol>
-        </section>}
-        stopTurn={run ? stopTurn : undefined} submit={() => send()} />}
-    </main>
-    <Suspense fallback={null}>
-    {drawer && <Diff key={`${current.id}:${drawer}:${comparison ? "compare" : "changes"}`}
-      changes={viewed?.changes ?? []} turnId={viewed?.id} threadId={current.id} variants={comparison}
-      fileRequest={!comparison && diffFile?.turnId === drawer ? diffFile : undefined}
-      width={panelDiffWidth} resize={(width) => { setManualDiff(true); setDiffWidth(width); }}
-      displaySplit={(value) => { setWideDiff(value); setManualDiff(false); }}
-      expanded={expandedDiff} toggleExpanded={() => setExpandedDiff((value) => !value)}
-      initialScope={drawer === "thread" ? "thread" : "turn"} checkpoint={checkpoint}
-      leafId={drawer === "thread" ? undefined : branchPreview?.view.turns.at(-1)?.id}
-      initialLeft={viewed?.id} apply={branchLocked ? undefined : (id) => void changeBranch(id, "apply")}
-      close={() => { setDrawer(null); setComparison(undefined); }} overlay={overlay} />}
-    </Suspense>
+              <ol>
+                {queued.map((job) => <li key={job.id}>
+                  <div className="queued-message">
+                    <span title={job.input.prompt}>{job.input.prompt || job.files.map(({ name }) => name).join(", ")}</span>
+                    <small><ProviderMark provider={job.input.provider} small labelled /> {job.input.modelLabel}
+                      {!!job.files.length && ` · ${job.files.length} ${job.files.length === 1 ? "file" : "files"}`}</small>
+                  </div>
+                  {run?.steerable && run.provider === job.input.provider && !job.files.length &&
+                    <Button variant="ghost" disabled={!!steeringId || composerLocked} onClick={() => steer(job)}>Steer now</Button>}
+                  <IconButton label="Edit queued message" disabled={steeringId === job.id || composerLocked}
+                    onClick={() => setQueueEdit({ threadId: current.id, job, prompt: job.input.prompt })}><Pencil size={14} /></IconButton>
+                  <IconButton label="Remove queued message" disabled={steeringId === job.id || composerLocked}
+                    onClick={() => updateQueue(current.id, (items) => items.filter(({ id }) => id !== job.id))}><X size={15} /></IconButton>
+                </li>)}
+              </ol>
+            </section>}
+            stopTurn={run ? stopTurn : undefined} submit={() => send()} />
+        </div>}
+      </main>
+      <Suspense fallback={null}>
+      {drawer && <Diff key={`${current.id}:${drawer}:${comparison ? "compare" : "changes"}`}
+        changes={viewed?.changes ?? []} turnId={viewed?.id} threadId={current.id} variants={comparison}
+        fileRequest={!comparison && diffFile?.turnId === drawer ? diffFile : undefined}
+        width={panelDiffWidth} resize={(width) => { setManualDiff(true); setDiffWidth(width); }}
+        displaySplit={(value) => { setWideDiff(value); setManualDiff(false); }}
+        expanded={expandedDiff} toggleExpanded={() => setExpandedDiff((value) => !value)}
+        initialScope={drawer === "thread" ? "thread" : "turn"} checkpoint={checkpoint}
+        leafId={drawer === "thread" ? undefined : branchPreview?.view.turns.at(-1)?.id}
+        initialLeft={viewed?.id} apply={branchLocked ? undefined : (id) => void changeBranch(id, "apply")}
+        close={() => { setDrawer(null); setComparison(undefined); }} overlay={overlay} />}
+      </Suspense>
+    </div>
     <Suspense fallback={null}>
     {rerunTurn && <RerunDialog turn={rerunTurn} catalog={models} close={() => setRerunTurn(undefined)} submit={submitRerun} />}
     </Suspense>
-    {paletteOpen && <CommandPalette close={() => setPaletteOpen(false)} actions={[
-      { id: "new", label: "New thread", run: () => void newThread() },
-      { id: "open", label: "Open project", run: () => setDialog(true) },
-      ...(!noThread ? [
-        { id: "model", label: "Choose model", run: openModels },
-        { id: "diff", label: drawer ? "Close changes" : "Show changes", run: toggleDiff },
-        { id: "rename", label: "Rename current thread", run: () => startRename(current) },
-      ] : []),
-      ...workspace.projects.map((entry) => ({ id: entry.id, label: entry.name, detail: entry.path, run: () => {
+    {paletteOpen && <CommandPalette close={closePalette} actions={[
+      ...([
+        { id: "new", label: "New thread", icon: Plus, keyHint: modifier + "N", run: () => void newThread() },
+        { id: "open", label: "Open project", icon: FolderOpen, keyHint: modifier + "O", run: sidebarOpen },
+        { id: "sidebar", label: "Toggle sidebar", icon: PanelLeftOpen, keyHint: modifier + (mac ? "⇧S" : "Shift+S"), run: toggleSidebar },
+        { id: "settings", label: "Settings", icon: Settings2, keyHint: modifier + ",", run: sidebarSettings },
+        ...(!noThread ? [
+          { id: "model", label: "Choose model", icon: ChevronDown, keyHint: modifier + (mac ? "⇧M" : "Shift+M"), run: openModels },
+          { id: "diff", label: drawer ? "Close changes" : "Show changes", icon: GitCompareArrows, keyHint: modifier + "D", run: toggleDiff },
+          { id: "find", label: "Find in thread", icon: Search, keyHint: modifier + "F", run: () => setFindOpen(true) },
+          { id: "rename", label: "Rename current thread", icon: Pencil, run: () => startRename(current) },
+        ] : []),
+      ] satisfies Omit<PaletteAction, "group">[]).map((item) => ({ ...item, group: "Commands" as const })),
+      ...workspace.projects.map((entry) => ({ id: entry.id, group: "Projects" as const, icon: FolderGit2, label: entry.name, detail: entry.path, run: () => {
         const thread = workspace.threads.find(({ projectId }) => projectId === entry.id);
         if (thread) pick(thread);
         else void newThread(entry.id);
       } })),
-      ...workspace.threads.map((thread) => ({
-        id: thread.id, label: thread.title, detail: workspace.projects.find(({ id }) => id === thread.projectId)?.name ?? "No project",
-        run: () => pick(thread),
+      ...workspace.threads.toSorted((a, b) => (b.lastActivityAt ?? 0) - (a.lastActivityAt ?? 0)).map((thread) => ({
+        id: thread.id, group: "Recent Threads" as const, icon: MessageSquare, label: thread.title,
+        detail: workspace.projects.find(({ id }) => id === thread.projectId)?.name ?? "No project", run: () => pick(thread),
       })),
     ]} />}
     {renameTarget && <Dialog className="open-dialog" title="Rename thread" pending={renaming} close={() => setRenameTarget(undefined)}>
@@ -1369,13 +1455,13 @@ export function App() {
     {dialog && <OpenProject close={() => setDialog(false)} onOpen={openProject} />}
     <Suspense fallback={null}>
     {nativeThread && <NativeSessions threadId={nativeThread} close={() => setNativeThread(null)} />}
-    {settingsOpen && <Settings close={() => setSettingsOpen(false)} onChanged={refreshModels} modifier={modifier}
+    {settingsOpen && <Settings initialSection={settingsOpen} close={() => setSettingsOpen(false)} onChanged={refreshModels} modifier={modifier}
       projectId={projectId} onModelVisibilityChanged={(provider, hiddenModelIds) => {
         setModel((selection) => selection.provider === provider && hiddenModelIds.includes(selection.model)
           ? { provider, model: "" } : selection);
         refreshModels();
       }}
-      permissionMode={permissionMode} onPermissionChanged={(mode) => { permissionRequest.current++; setPermissionMode(mode); }}
+      permissionMode={permissionMode} permissionSaving={permissionSaving} onPermissionChanged={changePermission}
       queueMode={queueMode} onQueueModeChanged={setQueueMode}
       conversationWidth={conversationWidth ?? "standard"} onConversationWidthChanged={setConversationWidth}
       activeRuns={Object.keys(runs).length > 0} />}

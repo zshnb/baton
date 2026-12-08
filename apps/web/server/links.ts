@@ -60,3 +60,7 @@ export async function openProjectFile(file: string): Promise<void> {
 export async function revealProjectFile(file: string): Promise<void> {
   await exec("/usr/bin/open", ["-R", file]);
 }
+
+export async function openProjectFolder(folder: string): Promise<void> {
+  await exec("/usr/bin/open", ["-a", "Finder", folder]);
+}

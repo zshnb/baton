@@ -1,8 +1,9 @@
 import { useEffect, useLayoutEffect, useId, useRef, useState, type ReactNode } from "react";
 import type { Model, PermissionMode, Quota, QuotaWindow } from "@baton/harness";
 import { Toolbar } from "@base-ui/react/toolbar";
-import { ArrowUp, Check, ChevronDown, CornerUpRight, FileText, FolderGit2, ListPlus, LoaderCircle, Paperclip, ShieldAlert, ShieldCheck, Square, X } from "lucide-react";
+import { ArrowUp, Check, ChevronDown, CornerUpRight, FileText, FolderGit2, ListPlus, LoaderCircle, Paperclip, Square, X } from "lucide-react";
 import { Button, IconButton, Select, Tooltip } from "./components/ui/Controls.tsx";
+import { PermissionSelect } from "./components/ui/PermissionSelect.tsx";
 import { Popover } from "./components/ui/Overlays.tsx";
 import { ProviderMark } from "./Conversation.tsx";
 import { FileSuggestions, useFileSuggestions } from "./FileSuggestions.tsx";
@@ -33,7 +34,12 @@ function effortLabel(effort: string) {
 
 function QuotaReading({ label, window }: { label: string; window: QuotaWindow }) {
   const reset = window.resetsAt ? ` · Resets ${new Date(window.resetsAt * 1_000).toLocaleString()}` : "";
-  return <span title={`${window.remainingPercent}% remaining${reset}`}>{label} {window.remainingPercent}%</span>;
+  const remaining = Math.max(0, Math.min(100, window.remainingPercent));
+  return <Tooltip text={`${remaining}% remaining${reset}`}>
+    <span className="quota-reading" data-tone={remaining <= 5 ? "danger" : remaining < 20 ? "warning" : undefined}>
+      {label} {remaining}%<span className="quota-track" aria-hidden="true"><i style={{ width: `${remaining}%` }} /></span>
+    </span>
+  </Tooltip>;
 }
 
 function ModelStatus({ provider, catalog, loading }: { provider: Provider; catalog?: Catalog; loading: boolean }) {
@@ -63,7 +69,7 @@ function AttachmentPreview({ file, disabled, remove }: { file: File; disabled: b
   </li>;
 }
 
-export function Composer({ projectId, draft, setDraft, files, addFiles, removeFile, selection, setSelection, routedProvider, projectPicker, catalog, quota: providerQuota, loadingModels, queueing, queueBlocked, queue, locked, stopTurn, steerTurn, steerByDefault, steering, submit, permissionMode, openPermissions }: {
+export function Composer({ projectId, draft, setDraft, files, addFiles, removeFile, selection, setSelection, routedProvider, projectPicker, catalog, quota: providerQuota, loadingModels, queueing, queueBlocked, queue, locked, stopTurn, steerTurn, steerByDefault, steering, submit, permissionMode, permissionSaving, onPermissionChanged }: {
   projectId: Thread["projectId"];
   draft: string;
   setDraft: (value: string) => void;
@@ -87,7 +93,8 @@ export function Composer({ projectId, draft, setDraft, files, addFiles, removeFi
   steering: boolean;
   submit: () => void;
   permissionMode: PermissionMode | null;
-  openPermissions: () => void;
+  permissionSaving: boolean;
+  onPermissionChanged: (mode: PermissionMode) => void;
 }) {
   const [open, setOpen] = useState(false);
   const [dropping, setDropping] = useState(false);
@@ -128,7 +135,6 @@ export function Composer({ projectId, draft, setDraft, files, addFiles, removeFi
   const effortOptions = [{ value: "", label: effectiveModel?.defaultReasoning
     ? `${effortLabel(effectiveModel.defaultReasoning)} (default)` : "Model default" },
   ...efforts.map((value) => ({ value, label: effortLabel(value) }))];
-  const fullAccess = permissionMode === "full-access";
   useEffect(() => { if (locked) setOpen(false); }, [locked]);
   const sendLabel = steerByDefault ? "Steer message" : queueing ? "Queue message" : "Send message";
   const sendDraft = steerByDefault ? steerTurn : submit;
@@ -289,9 +295,6 @@ export function Composer({ projectId, draft, setDraft, files, addFiles, removeFi
               addFiles(Array.from(event.currentTarget.files ?? []));
               event.currentTarget.value = "";
             }} />
-          <IconButton label="Attach files" disabled={locked} onClick={() => picker.current?.click()}>
-            <Paperclip size={17} aria-hidden="true" />
-          </IconButton>
           <div className="model-picker">
             <Popover open={open} onOpenChange={setOpen} label="Model picker" trigger={
               <button className="model-trigger" type="button" aria-label={`Choose a model (${modelDescription})`}
@@ -312,7 +315,10 @@ export function Composer({ projectId, draft, setDraft, files, addFiles, removeFi
                       setDraft(nextDraft);
                       setSelection({ provider: nextProvider, model: "" });
                     }}>
-                    <ProviderMark provider={nextProvider} small />{providerName[nextProvider]}
+                    <ProviderMark provider={nextProvider} small />
+                    <span>{nextProvider === "antigravity" ? "Antigravity" : nextProvider === "claude" ? "Claude" : providerName[nextProvider]}</span>
+                    <i className="provider-dot" data-tone={catalog?.[nextProvider].signedIn ? "connected"
+                      : catalog?.[nextProvider].enabled && catalog[nextProvider].available ? "warning" : undefined} />
                   </Toolbar.Button>
                 ))}
               </Toolbar.Root>
@@ -324,7 +330,7 @@ export function Composer({ projectId, draft, setDraft, files, addFiles, removeFi
                       chooseModel(model);
                       setOpen(false);
                     }}>
-                    <span>{model.label}</span>{effectiveModel?.id === model.id && <Check size={14} />}
+                    <span>{model.label}</span>{model.isDefault && <small>Default</small>}{effectiveModel?.id === model.id && <Check size={14} />}
                   </Toolbar.Button>)}
                 </Toolbar.Root>}
               </div>
@@ -336,11 +342,10 @@ export function Composer({ projectId, draft, setDraft, files, addFiles, removeFi
                   onChange={(effort) => setSelection({ ...effectiveSelection, model: effectiveModel.id, reasoning: effort || undefined })} />
                 : <strong title={effortOptions[0].label}>{effortOptions[0].label}</strong>}
             </div>
-            {(quota?.fiveHour || quota?.weekly) && <div className="composer-quota" role="group" aria-label={`${providerName[effectiveSelection.provider]} remaining quota`}>
-              {quota.fiveHour && <QuotaReading label="5h" window={quota.fiveHour} />}
-              {quota.weekly && <QuotaReading label="weekly" window={quota.weekly} />}
-            </div>}
           </div>
+          <IconButton label="Attach files" disabled={locked} onClick={() => picker.current?.click()}>
+            <Paperclip size={17} aria-hidden="true" />
+          </IconButton>
           {projectPicker && <Select className="composer-project" label="Choose a project" side="top"
             value={projectPicker.projectId ?? ""} disabled={projectPicker.disabled}
             onChange={(id) => projectPicker.onChange(id || null)}
@@ -348,15 +353,17 @@ export function Composer({ projectId, draft, setDraft, files, addFiles, removeFi
               value: project.id, label: project.name, detail: project.path, icon: <FolderGit2 size={14} aria-hidden="true" />,
             }))]} />}
           <div className="send-controls">
-            <button type="button" onClick={openPermissions} className={`permission-mode ${fullAccess ? "full-access" : ""}`} aria-label="Open permission settings">
-              {fullAccess ? <ShieldAlert size={15} aria-hidden="true" /> : <ShieldCheck size={15} aria-hidden="true" />}
-              {permissionMode ? fullAccess ? "Full Access" : "Auto" : "Permissions unavailable"}
-            </button>
+            {(quota?.fiveHour || quota?.weekly) && <div className="composer-quota" role="group" aria-label={`${providerName[effectiveSelection.provider]} remaining quota`}>
+              {quota.fiveHour && <QuotaReading label="5h" window={quota.fiveHour} />}
+              {quota.weekly && <QuotaReading label="weekly" window={quota.weekly} />}
+            </div>}
+
+            <PermissionSelect compact value={permissionMode} disabled={permissionSaving} onChange={onPermissionChanged} />
             {steerByDefault ? <Button variant="ghost" disabled={draftUnavailable || !permissionMode} onClick={submit}
               title="Queue this message for a new turn">Queue</Button>
               : steerTurn && <Button variant="ghost" disabled={draftUnavailable} onClick={steerTurn}
                 title="Send to the running Codex turn">Steer</Button>}
-            {stopTurn && <IconButton label="Stop turn" onClick={stopTurn}><Square size={12} fill="currentColor" /></IconButton>}
+            {stopTurn && <IconButton className="stop-turn" label="Stop turn" onClick={stopTurn}><Square size={12} fill="currentColor" /></IconButton>}
             <Tooltip text={queueBlocked ? "Queueing is unavailable" : sendLabel}><button className="send-button" type="submit"
               aria-label={sendLabel} disabled={draftUnavailable || (!steerByDefault && (!permissionMode || queueBlocked))}>
               {steerByDefault ? <CornerUpRight size={18} /> : queueing ? <ListPlus size={18} /> : <ArrowUp size={20} />}
@@ -364,7 +371,6 @@ export function Composer({ projectId, draft, setDraft, files, addFiles, removeFi
           </div>
         </div>
       </form>
-      <div className="composer-note">Shift + Enter for a new line</div>
     </div>
   );
 }

@@ -2,7 +2,7 @@ import { Fragment, lazy, memo, Suspense, useCallback, useEffect, useDeferredValu
 import { Component, createContext, useContext, type ReactNode } from "react";
 import Markdown from "react-markdown";
 import type { Components } from "react-markdown";
-import { ArrowDown, X, CircleHelp, Copy, FileCode2, GitCompareArrows, ListChecks, LoaderCircle, ShieldAlert, Terminal, Wrench } from "lucide-react";
+import { ArrowDown, Check, ChevronDown, ChevronUp, X, CircleHelp, Copy, FileCode2, GitCompareArrows, ListChecks, LoaderCircle, ShieldAlert, Terminal, Wrench } from "lucide-react";
 import { Button, IconButton, Input, RadioChoices, Select } from "./components/ui/Controls.tsx";
 import { DesktopLink } from "./components/ui/DesktopLink.ts";
 import { ChangedFileRow, FileAttachmentCard, FileChip, type FileLocation } from "./components/ui/FilePresentation.tsx";
@@ -10,11 +10,11 @@ import { Collapsible, Dialog, DialogClose } from "./components/ui/Overlays.tsx";
 import { useCopy } from "./components/ui/Feedback.tsx";
 import { apiUrl, streamCommandOutput } from "./client.ts";
 import type { CommandOutput, Interaction, Provider, Turn } from "./types.ts";
-import { providerName } from "./types.ts";
+import { providerIds, providerName } from "./types.ts";
 import { Stat, totals } from "./diff-stats.tsx";
 import { conversationMarkdown } from "./markdown.ts";
 import { isProjectFileLink, projectFileHref, projectFileLocation, relativeProjectPath } from "./links.ts";
-import { messageFileMentions } from "./mentions.ts";
+import { messageFileMentions, providerMention } from "./mentions.ts";
 import { stepFilePaths } from "./activity-files.ts";
 import { turnReplySections } from "./turn-reply.ts";
 
@@ -66,8 +66,8 @@ function RequestCard({ request, respond }: {
           </Collapsible>
           : <pre>{request.detail}</pre>)}
         <div className="request-actions">
-          <Button disabled={busy} aria-keyshortcuts="Escape" onClick={() => void send({ decision: "deny" })}>Deny</Button>
-          {request.canAllow && <Button variant="primary" disabled={busy} aria-keyshortcuts="Meta+Enter Control+Enter" onClick={() => void send({ decision: "allow" })}>Allow once</Button>}
+          <Button disabled={busy} aria-keyshortcuts="Escape" onClick={() => void send({ decision: "deny" })}>Deny <kbd>Esc</kbd></Button>
+          {request.canAllow && <Button variant="primary" className="accent-action" disabled={busy} aria-keyshortcuts="Meta+Enter Control+Enter" onClick={() => void send({ decision: "allow" })}>Allow once <kbd>{/Mac/.test(navigator.platform) ? "⌘" : "Ctrl"}↵</kbd></Button>}
         </div>
       </> : <form onSubmit={(event) => {
         event.preventDefault();
@@ -242,10 +242,12 @@ function CommandLog({ turnId, commandId }: { turnId: string; commandId: string }
   }, [output]);
   return <>
     {output?.truncated && <div className="activity-note">Showing the latest output.</div>}
-    {output?.text && <pre ref={scroll} tabIndex={0} aria-label="Command output" onScroll={(event) => {
+    {output?.text && <div className="code-card command-output">
+      <div className="code-heading"><span>Command output</span><CopyButton text={output.text} label="Copy command output" /></div>
+      <pre ref={scroll} tabIndex={0} aria-label="Command output" onScroll={(event) => {
       const element = event.currentTarget;
       follow.current = element.scrollHeight - element.scrollTop - element.clientHeight < 30;
-    }}>{output.text}</pre>}
+    }}>{output.text}</pre></div>}
     {error || !output?.text ? <div className="activity-note" role="status">
       {error || (output?.finished ? "No command output." : "Waiting for output…")}
     </div> : null}
@@ -275,7 +277,11 @@ type ConversationProps = {
   branchLocked: boolean;
 };
 
-export const Conversation = memo(function Conversation({ threadId, turns, pending, selectedDiff, interactions, opening, readingPositions, findOpen, closeFind, ...actions }: ConversationProps) {
+export const Conversation = memo(function Conversation({ threadId, turns, pending, selectedDiff, interactions, opening, readingPositions, findOpen, closeFind, projectLabel, branch, onRoute, ...actions }: ConversationProps & {
+  projectLabel?: string;
+  branch?: string;
+  onRoute: (provider: Provider, mention: string) => void;
+}) {
   const scroll = useRef<HTMLDivElement>(null);
   const stick = useRef(!readingPositions.has(threadId));
   const restored = useRef(false);
@@ -320,7 +326,9 @@ export const Conversation = memo(function Conversation({ threadId, turns, pendin
     return search ? visibleTurns.filter((turn) => [turn.prompt, turn.answer, ...(turn.steers ?? []).map(({ prompt }) => prompt)]
       .some((text) => text.toLowerCase().includes(search))) : [];
   }, [findOpen, query, visibleTurns]);
-  const match = matches[findIndex % (matches.length || 1)];
+  const index = findIndex % (matches.length || 1);
+  const match = matches[index];
+  const stepFind = (delta: number) => setFindIndex((index + delta + matches.length) % matches.length);
   useEffect(() => {
     if (findOpen) findInput.current?.focus();
     else { setQuery(""); setFindIndex(0); }
@@ -339,10 +347,12 @@ export const Conversation = memo(function Conversation({ threadId, turns, pendin
           if (event.nativeEvent.isComposing || event.nativeEvent.keyCode === 229) return;
           if (event.key === "Escape") closeFind();
           if (event.key === "Enter" && matches.length) {
-            setFindIndex((findIndex + (event.shiftKey ? matches.length - 1 : 1)) % matches.length);
+            stepFind(event.shiftKey ? -1 : 1);
           }
         }} />
-      <small role="status">{query ? `${matches.length} matching turns` : ""}</small>
+      <small role="status" aria-label={match ? `Match ${index + 1} of ${matches.length}` : "No matches"}>{query && `${match ? index + 1 : 0} / ${matches.length}`}</small>
+      <IconButton label="Previous match" disabled={!matches.length} onClick={() => stepFind(-1)}><ChevronUp size={15} /></IconButton>
+      <IconButton label="Next match" disabled={!matches.length} onClick={() => stepFind(1)}><ChevronDown size={15} /></IconButton>
       <IconButton label="Close conversation search" onClick={closeFind}><X size={16} /></IconButton>
     </div>}
     <div className="conversation" ref={scroll} onScroll={(event) => {
@@ -356,7 +366,16 @@ export const Conversation = memo(function Conversation({ threadId, turns, pendin
         <div className="empty-thread">
           {opening ? <LoaderCircle className="spin" size={24} /> : <BatonMark />}
           <h2>{opening ? "Opening thread…" : "What are we working on?"}</h2>
-          {!opening && <p className="route-hints">Route a message with <code>@codex</code>, <code>@agy</code>, <code>@claude</code>, or <code>@deepseek</code></p>}
+          {!opening && <>
+            {projectLabel && <div className="empty-project">{projectLabel}{branch && <span className="branch">{branch}</span>}</div>}
+            <div className="route-hints" role="group" aria-label="Route a message">
+              {providerIds.map((provider) => <Button key={provider} data-provider={provider}
+                onClick={() => onRoute(provider, "@" + providerMention[provider])}>
+                <i className="provider-color-dot" />@{providerMention[provider]}
+              </Button>)}
+            </div>
+            <p className="empty-shortcuts"><kbd>{/Mac/.test(navigator.platform) ? "⌘" : "Ctrl+"}K</kbd> Command Palette · <kbd>@</kbd> Files · <kbd>$</kbd> Skills</p>
+          </>}
         </div>
       ) : <div className="timeline" ref={timeline}>
         {visibleTurns.map((turn) => (
@@ -470,17 +489,18 @@ const TurnItem = memo(function TurnItem({ turn, pending, diffSelected, matched, 
       <div className="message-assistant">
         <div className="assistant-content">
           {turn.variants && <div className="variant-strip" role="group" aria-label="Turn variants">
-            {turn.variants.map((variant) => <Button key={variant.id} variant={variant.id === turn.id ? "secondary" : "ghost"}
+            {turn.variants.map((variant) => <Button key={variant.id} variant="ghost" data-provider={variant.provider}
               aria-pressed={variant.id === turn.id} disabled={branchLocked}
               onClick={() => previewVariant(variant.id, variant.applied)}>
-              <ProviderMark provider={variant.provider} small labelled />{variant.modelLabel}
-              <Stat {...variant} />{variant.applied ? " ✓" : ""}{variant.status === "completed" ? "" : ` · ${variant.status}`}
+              <i className="provider-color-dot" aria-label={providerName[variant.provider]} />{variant.modelLabel}
+              <Stat {...variant} />{variant.applied && <Check className="applied-variant" size={13} aria-label="Applied" />}{variant.status === "completed" ? "" : ` · ${variant.status}`}
             </Button>)}
             {turn.variants.filter(({ canCompare }) => canCompare).length > 1 &&
-              <Button variant="ghost" onClick={() => compareVariants(turn)}>Compare</Button>}
+              <Button className="variant-compare" variant="ghost" onClick={() => compareVariants(turn)}><GitCompareArrows size={14} />Compare</Button>}
           </div>}
           <div className="assistant-header">
-            <div className="identity"><ProviderMark provider={turn.provider} labelled />
+            <div className="identity"><ProviderMark provider={turn.provider} />
+              <strong>{providerName[turn.provider]}</strong>
               <span className="identity-model">{turn.modelLabel}</span>
               {(!pending || pending.preparing) && <TurnTime start={turn.createdAt} end={turn.completedAt} running={turn.status === "running"} />}
               {turn.external && <span className="synced">Synced from native client</span>}</div>
@@ -489,12 +509,12 @@ const TurnItem = memo(function TurnItem({ turn, pending, diffSelected, matched, 
               <GitCompareArrows size={14} /><Stat {...totals(turn.changes)} />
             </button>}
           </div>
-          {!!turn.reasoning && <Collapsible {...disclosure("thinking")} className="activity activity-group" label="Thinking">
+          {!!turn.reasoning && <Collapsible {...disclosure("thinking")} className="activity activity-group" label={<>• Thinking</>}>
             <div className="thinking markdown"><ReplyMarkdown streaming={turn.status === "running"} components={replyComponents} prefix={`thinking-${turn.id}-`} text={turn.reasoning} /></div>
           </Collapsible>}
           {turn.activities.length > 0 && (
             <Collapsible {...disclosure("steps")} className="activity activity-group"
-              label={<><Wrench size={14} /><span>{turn.status === "running" && trackedActivity &&
+              label={<>{turn.status === "running" ? <i className="working-dot running-state" /> : <Wrench size={14} />}<span>{turn.status === "running" && trackedActivity &&
                 <span className="current-step">{trackedActivity.label} · </span>}
                 {turn.activities.length} {turn.activities.length === 1 ? "step" : "steps"}</span></>}>
               <div className="activities">{turn.activities.map((activity, index) => {
@@ -520,7 +540,7 @@ const TurnItem = memo(function TurnItem({ turn, pending, diffSelected, matched, 
             {answer.trim() && <div className="markdown"><ReplyMarkdown streaming={turn.status === "running"} components={replyComponents} prefix={`answer-${turn.id}-${index}-`} text={answer} /></div>}
             {steer && <div className="steered-message">
               <div className="bubble"><PromptWithFiles text={steer.prompt} renderFile={renderFile} /></div>
-              <div className="user-meta"><span>Steered</span>
+              <div className="user-meta"><span>Steered ·</span>
                 <time dateTime={new Date(steer.createdAt).toISOString()}>{clock.format(steer.createdAt)}</time>
                 <CopyButton text={steer.prompt} label="Copy steered message" />
               </div>
