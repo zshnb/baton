@@ -363,7 +363,8 @@ export function Composer({ projectId, draft, setDraft, files, addFiles, removeFi
               title="Queue this message for a new turn">Queue</Button>
               : steerTurn && <Button variant="ghost" disabled={draftUnavailable} onClick={steerTurn}
                 title="Send to the running Codex turn">Steer</Button>}
-            {stopTurn && <IconButton className="stop-turn" label="Stop turn" onClick={stopTurn}><Square size={12} fill="currentColor" /></IconButton>}
+            {stopTurn && <IconButton className="stop-turn" label="Stop turn" shortcut={<kbd>Esc</kbd>} aria-keyshortcuts="Escape"
+              onClick={stopTurn}><Square size={12} fill="currentColor" /></IconButton>}
             <Tooltip text={queueBlocked ? "Queueing is unavailable" : sendLabel}><button className="send-button" type="submit"
               aria-label={sendLabel} disabled={draftUnavailable || (!steerByDefault && (!permissionMode || queueBlocked))}>
               {steerByDefault ? <CornerUpRight size={18} /> : queueing ? <ListPlus size={18} /> : <ArrowUp size={20} />}

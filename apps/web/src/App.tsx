@@ -756,6 +756,10 @@ export function App() {
       case "KeyN": if (shift) return false; void newThread(); break;
       case "KeyO": if (shift) return false; setDialog(true); break;
       case "KeyS": if (!shift) return false; toggleSidebar(); break;
+      case "Escape":
+        if (!run || document.querySelector(".ui-dialog[data-open], .ui-positioner .ui-floating[data-open]")) return false;
+        stopTurn();
+        break;
       case "Period": if (!run || shift) return false; stopTurn(); break;
       case "Comma": if (shift) return false; setSettingsOpen("general"); break;
       case "updates": setSettingsOpen("updates"); break;
@@ -766,8 +770,12 @@ export function App() {
 
   useEffect(() => {
     function keydown(event: KeyboardEvent) {
-      if (event.defaultPrevented || event.repeat || event.isComposing || event.altKey ||
-        !(mac ? event.metaKey && !event.ctrlKey : event.ctrlKey && !event.metaKey)) return;
+      if (event.defaultPrevented || event.repeat || event.isComposing || event.keyCode === 229 || event.altKey) return;
+      if (event.key === "Escape" && !event.metaKey && !event.ctrlKey && !event.shiftKey) {
+        if (runShortcut("Escape", false)) event.preventDefault();
+        return;
+      }
+      if (!(mac ? event.metaKey && !event.ctrlKey : event.ctrlKey && !event.metaKey)) return;
       if (runShortcut(event.code, event.shiftKey)) event.preventDefault();
     }
     function menu(event: Event) {

@@ -61,7 +61,7 @@ function Shortcuts({ modifier }: { modifier: string }) {
   const groups = [
     { title: "Workspace & Navigation", entries: [["New thread", mod, "N"], ["Open project", mod, "O"], ["Command palette", mod, "K"],
       ["Toggle sidebar", mod, shift, "S"], ["Open settings", mod, ","], ["Close dialog or menu", "Esc"]] },
-    { title: "Conversation", entries: [["Previous thread", mod, "["], ["Next thread", mod, "]"], ["Find in thread", mod, "F"], ["Stop turn", mod, "."],
+    { title: "Conversation", entries: [["Previous thread", mod, "["], ["Next thread", mod, "]"], ["Find in thread", mod, "F"], ["Stop turn", "Esc"], ["Stop turn (alternate)", mod, "."],
       ["Deny approval (card focused)", "Esc"], ["Allow once (card focused)", mod, "Enter"]] },
     { title: "Diff Inspector", entries: [["Toggle changes", mod, "D"], ["Previous file (inspector focused)", "K"], ["Next file (inspector focused)", "J"]] },
     { title: "Composer", entries: [["Focus composer", mod, "L"], ["Choose model", mod, shift, "M"],

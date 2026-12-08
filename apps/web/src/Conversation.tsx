@@ -48,11 +48,12 @@ function RequestCard({ request, respond }: {
 
   return (
     <div className="request-card" onKeyDown={(event) => {
-      if (request.kind !== "approval" || busy || event.repeat || event.defaultPrevented) return;
+      if (request.kind !== "approval" || event.repeat || event.defaultPrevented
+        || event.nativeEvent.isComposing || event.nativeEvent.keyCode === 229) return;
       if (event.key === "Escape") {
         event.preventDefault();
-        void send({ decision: "deny" });
-      } else if (event.key === "Enter" && (event.metaKey || event.ctrlKey) && request.canAllow) {
+        if (!busy) void send({ decision: "deny" });
+      } else if (!busy && event.key === "Enter" && (event.metaKey || event.ctrlKey) && request.canAllow) {
         event.preventDefault();
         void send({ decision: "allow" });
       }
@@ -341,11 +342,14 @@ export const Conversation = memo(function Conversation({ threadId, turns, pendin
 
   return (
     <div className="conversation-area">
-    {findOpen && <div className="conversation-find">
+    {findOpen && <div className="conversation-find" onKeyDown={(event) => {
+      if (event.key !== "Escape" || event.nativeEvent.isComposing || event.nativeEvent.keyCode === 229) return;
+      event.preventDefault();
+      closeFind();
+    }}>
       <Input ref={findInput} aria-label="Find in conversation" placeholder="Find in conversation…" value={query}
         onChange={(event) => { setQuery(event.target.value); setFindIndex(0); }} onKeyDown={(event) => {
           if (event.nativeEvent.isComposing || event.nativeEvent.keyCode === 229) return;
-          if (event.key === "Escape") closeFind();
           if (event.key === "Enter" && matches.length) {
             stepFind(event.shiftKey ? -1 : 1);
           }
