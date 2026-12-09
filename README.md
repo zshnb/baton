@@ -113,7 +113,7 @@ Baton 用一套克制、轻量的原生桌面界面驱动你本机已安装并�
 
 ### 本地 CLI 统一管理与隔离会话
 
-在 **Settings → Providers** 一站式启用、登录、检测连接与配置自定义 CLI 路径。四个编码助手都使用 Baton 专用目录保存会话。Claude Code 与 DeepSeek 可在右上角 **Native sessions** 复制使用专用目录的续接命令，终端里发送的新消息留在原生记录中。
+在 **Settings → Providers** 一站式启用、登录、检测连接与配置自定义 CLI 路径。四个编码助手都使用 Baton 专用目录保存会话。
 
 </td>
 <td width="52%">

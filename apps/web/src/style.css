@@ -262,14 +262,31 @@ kbd { color: var(--quiet); font: 11.5px var(--mono); white-space: nowrap; }
 .thread-state { margin-inline-start: auto; color: var(--quiet); font: 10.5px var(--mono); display: flex; align-items: center; }
 .unread-dot { flex: none; width: 6px; height: 6px; border-radius: 50%; background: var(--accent); }
 .running-state { color: var(--accent); }
-.project-new, .sidebar-more {
+.project-new, .sidebar-more, .thread-delete {
   position: absolute; inset-inline-end: 2px; top: 50%; translate: 0 -50%; width: 23px; height: 23px;
 }
 .project-new { inset-inline-end: 26px; }
+.thread-delete { display: none; }
+.thread-delete:hover:not(:disabled) { color: var(--danger); background: var(--danger-bg); }
 @media (hover: hover) {
   .project-new, .sidebar-more { opacity: 0; transition: opacity var(--ease); }
   :is(.project-row, .thread-row):is(:hover, :focus-within) :is(.project-new, .sidebar-more),
   .sidebar-more[data-popup-open] { opacity: 1; }
+  .thread-row .thread-delete { display: inline-grid; opacity: 0; pointer-events: none; z-index: 2; }
+  .thread-row:has(.thread-delete[aria-busy], .thread-delete:focus-visible),
+  .thread-row:is(:hover, :has(:focus-visible), :has(.sidebar-more[data-popup-open])):has(.thread-delete:enabled) {
+    &::after {
+      content: ""; position: absolute; inset-block: 0; inset-inline-end: 0; width: 52px; z-index: 1;
+      border-radius: 0 var(--r-sm) var(--r-sm) 0; pointer-events: none;
+      background: linear-gradient(var(--hover), var(--hover)), var(--shell-bg);
+    }
+    &:has(.thread-button[aria-current])::after {
+      background-image: linear-gradient(var(--accent-soft), var(--accent-soft));
+    }
+    & .thread-state { visibility: hidden; }
+    & .sidebar-more { inset-inline-end: 26px; z-index: 2; opacity: 1; }
+    & .thread-delete { opacity: 1; pointer-events: auto; }
+  }
 }
 .sidebar-footer {
   display: flex; align-items: center; gap: 7px; margin-block-start: auto; flex: none;
@@ -710,14 +727,6 @@ a.file-attachment:hover { background: var(--hover); }
 .button:hover:not(:disabled) { background: var(--hover); }
 .button.primary { border-color: transparent; background: var(--action); color: var(--on-action); }
 .button.primary:hover:not(:disabled) { background: var(--action-hover); }
-.native-dialog { width: min(570px, 100% - 28px); }
-.native-session { border: 1px solid var(--line); background: var(--canvas); border-radius: 12px; padding: 12px; min-width: 0; }
-.native-session { margin-top: 10px; }
-.native-session header { display: flex; align-items: center; flex-wrap: wrap; gap: 6px; font-size: 13px; }
-.native-session header strong { margin-inline-end: auto; }
-.native-id { margin: 7px 0 5px; color: var(--muted); font: 11px var(--mono); overflow-wrap: anywhere; }
-.native-session code { display: block; overflow-wrap: anywhere; padding: 7px; border-radius: 6px; background: var(--code); font: 11.5px/1.5 var(--mono); }
-.native-session p { margin: 6px 0 0; font-size: 11px; }
 
 .spin { animation: spin 950ms linear infinite; }
 @keyframes spin { to { transform: rotate(360deg); } }

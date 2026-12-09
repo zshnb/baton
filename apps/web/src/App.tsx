@@ -3,7 +3,7 @@ import type { PermissionMode, Quota } from "@baton/harness";
 import { isTauri } from "@tauri-apps/api/core";
 import { open as pickFolder } from "@tauri-apps/plugin-dialog";
 import { getCurrentWindow } from "@tauri-apps/api/window";
-import { ChevronDown, ChevronRight, Copy, Pencil, Search, FolderGit2, FolderOpen, GitBranch, GitCompareArrows, History, LoaderCircle, MessageSquare, PanelLeftClose, PanelLeftOpen, Plus, Settings2, Trash2, X } from "lucide-react";
+import { ChevronDown, ChevronRight, Copy, Pencil, Search, FolderGit2, FolderOpen, GitBranch, GitCompareArrows, LoaderCircle, MessageSquare, PanelLeftClose, PanelLeftOpen, Plus, Settings2, Trash2, X } from "lucide-react";
 import { api, ApiError, streamTurn } from "./client.ts";
 import { Composer, reasoningEffort, routedSelection, selectedModel, type ModelSelection } from "./Composer.tsx";
 import { BatonMark, Conversation, ProviderMark, type PendingTurn } from "./Conversation.tsx";
@@ -23,7 +23,6 @@ import { providerIds, updateActivity } from "./types.ts";
 
 const Diff = lazy(() => import("./Diff.tsx").then(({ Diff }) => ({ default: Diff })));
 const RerunDialog = lazy(() => import("./RerunDialog.tsx").then(({ RerunDialog }) => ({ default: RerunDialog })));
-const NativeSessions = lazy(() => import("./NativeSessions.tsx").then(({ NativeSessions }) => ({ default: NativeSessions })));
 const Settings = lazy(() => import("./Settings.tsx").then(({ Settings }) => ({ default: Settings })));
 
 const empty: Workspace = { projects: [], threads: [] };
@@ -262,6 +261,11 @@ const Sidebar = memo(function Sidebar({ workspace, current, collapsed, overlay, 
                 </span>
               </button>
             </SidebarContextMenu>
+            {!run && <IconButton className="thread-delete" label={`Permanently delete “${thread.title}”`}
+              tooltip="Delete this thread and linked Codex or Antigravity conversations"
+              disabled={deleting !== null} aria-busy={deleting === thread.id || undefined} onClick={() => deleteThread(thread)}>
+              {deleting === thread.id ? <LoaderCircle className="spin" size={14} /> : <Trash2 size={14} />}
+            </IconButton>}
           </div>;
         })}
       </div>}
@@ -352,7 +356,6 @@ export function App() {
   const [renameError, setRenameError] = useState("");
   const [updateReady, setUpdateReady] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState<"general" | "updates" | false>(false);
-  const [nativeThread, setNativeThread] = useState<string | null>(null);
   const [error, setError] = useState("");
   const [sendErrors, setSendErrors] = useState<Record<string, string>>({});
   const [deleting, setDeleting] = useState<string | null>(null);
@@ -734,7 +737,7 @@ export function App() {
   }
 
   const runShortcut = useEffectEvent((code: string, shift: boolean) => {
-    if (dialog || settingsOpen || nativeThread || projectToDelete || paletteOpen || renameTarget || queueEdit || rerunTurn || confirmBranch) return false;
+    if (dialog || settingsOpen || projectToDelete || paletteOpen || renameTarget || queueEdit || rerunTurn || confirmBranch) return false;
     switch (code) {
       case "KeyK": if (shift) return false; setPaletteOpen(true); break;
       case "KeyD": if (shift || noThread) return false; toggleDiff(); break;
@@ -1297,8 +1300,6 @@ export function App() {
           </div>}
           {!noThread && <div className="top-actions">
             {project && <Tooltip text={project.branch}><button type="button" className="branch" onClick={() => void copy(project.branch, "Branch copied")}><GitBranch size={13} /> <span>{project.branch}</span></button></Tooltip>}
-            <IconButton label="Native sessions" disabled={sending || deletingCurrent}
-              onClick={() => setNativeThread(current.id)}><History size={17} /></IconButton>
             <button type="button" className="changes-button" aria-label="Toggle changes" aria-expanded={!!drawer}
               onClick={toggleDiff}>
               <GitCompareArrows size={16} /><span>Changes</span>{threadStats?.key === statsKey && <Stat {...threadStats.totals} />}
@@ -1462,7 +1463,6 @@ export function App() {
     </Dialog>}
     {dialog && <OpenProject close={() => setDialog(false)} onOpen={openProject} />}
     <Suspense fallback={null}>
-    {nativeThread && <NativeSessions threadId={nativeThread} close={() => setNativeThread(null)} />}
     {settingsOpen && <Settings initialSection={settingsOpen} close={() => setSettingsOpen(false)} onChanged={refreshModels} modifier={modifier}
       projectId={projectId} onModelVisibilityChanged={(provider, hiddenModelIds) => {
         setModel((selection) => selection.provider === provider && hiddenModelIds.includes(selection.model)

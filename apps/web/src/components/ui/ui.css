@@ -72,7 +72,6 @@
   box-shadow: var(--bevel-top), var(--float-shadow); pointer-events: auto; transition: opacity var(--ease), transform var(--ease);
 }
 .ui-dialog-viewport .open-dialog { width: min(430px, 100%); }
-.ui-dialog-viewport .native-dialog { width: min(570px, 100%); }
 .ui-dialog:is([data-starting-style], [data-ending-style]) { opacity: 0; transform: translateY(5px) scale(.98); }
 .ui-dialog-backdrop:is([data-starting-style], [data-ending-style]) { opacity: 0; }
 
