@@ -1,9 +1,11 @@
-import { realpath } from "node:fs/promises";
+import { createReadStream } from "node:fs";
+import { readdir, realpath } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { isAbsolute } from "node:path";
+import { isAbsolute, join } from "node:path";
+import { createInterface } from "node:readline";
 import { z } from "zod";
 import { JsonlRpc, RpcError, type Command, type Params } from "./rpc.ts";
-import { formatTurnPrompt, NativeSessionActiveWriterError, NativeSessionReferencedError, NativeSessionUnavailableError, Session, type HarnessDriver, type HarnessSession, type HistoryItem, type LoginOptions, type Model, type PermissionMode, type Probe, type Quota, type SessionOpenOptions, type SkillReference, type TurnInput } from "./session.ts";
+import { formatTurnPrompt, NativeSessionActiveWriterError, NativeSessionReferencedError, NativeSessionUnavailableError, Session, type ContextUsage, type HarnessDriver, type HarnessSession, type HistoryItem, type LoginOptions, type Model, type PermissionMode, type Probe, type Quota, type SessionOpenOptions, type SkillReference, type TurnInput } from "./session.ts";
 
 const thread = z.object({ thread: z.object({ id: z.string().min(1) }) });
 const status = z.object({
@@ -38,6 +40,19 @@ const rateLimitWindow = z.object({
   windowDurationMins: z.number(),
   resetsAt: z.number().positive().nullish(),
 });
+const tokenUsage = z.object({
+  last: z.object({ totalTokens: z.int().nonnegative() }),
+  modelContextWindow: z.int().positive().nullish(),
+});
+const nativeThreadId = z.uuid();
+const rolloutEvent = z.object({
+  type: z.literal("event_msg"),
+  payload: z.object({ type: z.string(), turn_id: z.string().optional(), info: z.unknown() }),
+});
+const rolloutUsage = z.object({
+  last_token_usage: z.object({ total_tokens: z.int().nonnegative() }),
+  model_context_window: z.int().positive().nullish(),
+});
 function missingThread(error: unknown): boolean {
   return error instanceof RpcError && error.code === -32600 &&
     /no rollout found for thread id|thread not (?:found|loaded)/i.test(error.message);
@@ -56,10 +71,12 @@ function sessionPolicy(cwd: string, mode: PermissionMode) {
 export class CodexDriver implements HarnessDriver {
   readonly kind = "codex";
   #command: Command;
+  #home?: string;
   #env?: NodeJS.ProcessEnv;
 
   constructor(command: Command = ["codex", "app-server", "--stdio"], home?: string) {
     this.#command = command;
+    this.#home = home;
     if (home) this.#env = { ...process.env, CODEX_HOME: home };
   }
 
@@ -137,6 +154,48 @@ export class CodexDriver implements HarnessDriver {
       return quota;
     } finally {
       await rpc.close();
+    }
+  }
+
+  async readTurnContextUsage(nativeSessionId: string, nativeTurnId: string): Promise<ContextUsage | undefined> {
+    if (!this.#home || !nativeThreadId.safeParse(nativeSessionId).success) return;
+    for (const directory of ["sessions", "archived_sessions"]) {
+      const entries = await readdir(join(this.#home, directory), { recursive: true, withFileTypes: true }).catch(() => []);
+      const rollout = entries.find((entry) => entry.isFile() && entry.name.startsWith("rollout-")
+        && entry.name.endsWith(`-${nativeSessionId}.jsonl`));
+      if (!rollout) continue;
+      const input = createReadStream(join(rollout.parentPath, rollout.name));
+      const lines = createInterface({ input, crlfDelay: Infinity });
+      let activeTurn: string | undefined;
+      let usage: ContextUsage | undefined;
+      try {
+        for await (const line of lines) {
+          if (!line.includes('"event_msg"')) continue;
+          let raw: unknown;
+          try { raw = JSON.parse(line); }
+          catch { continue; }
+          const event = rolloutEvent.safeParse(raw).data?.payload;
+          if (!event) continue;
+          if (event.type === "task_started") {
+            if (activeTurn === nativeTurnId) break;
+            activeTurn = event.turn_id;
+          } else if (activeTurn === nativeTurnId) {
+            if (event.type === "task_complete" && event.turn_id === nativeTurnId) break;
+            if (event.type !== "token_count") continue;
+            const reading = rolloutUsage.safeParse(event.info).data;
+            if (reading) usage = {
+              usedTokens: reading.last_token_usage.total_tokens,
+              contextWindow: reading.model_context_window ?? undefined,
+            };
+          }
+        }
+        return usage;
+      } catch {
+        // A native session can be removed while opening it.
+        return;
+      } finally {
+        input.destroy();
+      }
     }
   }
 
@@ -381,6 +440,14 @@ class HarnessSessionCodex extends Session {
       return;
     }
     if (params.turnId !== this.#turnId || !this.#turnId) return;
+
+    if (method === "thread/tokenUsage/updated") {
+      const usage = tokenUsage.safeParse(params.tokenUsage);
+      if (usage.success) this.emit({ kind: "context_usage", usage: {
+        usedTokens: usage.data.last.totalTokens, contextWindow: usage.data.modelContextWindow ?? undefined,
+      } });
+      return;
+    }
 
     if (typeof params.delta === "string") {
       if (method === "item/agentMessage/delta" && params.delta) {

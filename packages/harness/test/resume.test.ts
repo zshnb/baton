@@ -249,6 +249,9 @@ test("Antigravity keeps long approvals manual in Auto and opens Full Access with
         }
         if (method === "session/prompt") {
           assert.equal(currentModeId, full ? "default" : "auto");
+          send({ method: "session/update", params: {
+            sessionId: "test", update: { sessionUpdate: "usage_update", used: 12_000, size: 100_000 },
+          } });
           if (full) return send({ id, result: { stopReason: "end_turn" } });
           turnId = id;
           for (const offered of [true, false]) send({ id: offered ? 100 : 101, method: "session/request_permission", params: {
@@ -265,8 +268,10 @@ test("Antigravity keeps long approvals manual in Auto and opens Full Access with
     `, "--", "--sandbox"]);
     const session = await driver.openSession(process.cwd(), undefined, mode);
     const approvals: boolean[] = [];
+    const contextReadings: unknown[] = [];
     try {
       for await (const event of session.startTurn({ prompt: "Update styling" })) {
+        if (event.kind === "context_usage") contextReadings.push(event.usage);
         if (event.kind !== "approval") continue;
         assert.deepEqual(JSON.parse(event.detail!), rawInput);
         approvals.push(event.canAllow);
@@ -274,6 +279,7 @@ test("Antigravity keeps long approvals manual in Auto and opens Full Access with
         session.respondApproval(event.requestId, event.canAllow ? "allow" : "deny");
       }
       assert.deepEqual(approvals, mode === "auto" ? [true, false] : []);
+      assert.deepEqual(contextReadings, [{ usedTokens: 12_000, contextWindow: 100_000 }]);
     } finally { await session.close(); }
   }
 });

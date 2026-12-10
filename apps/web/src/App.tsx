@@ -398,6 +398,8 @@ export function App() {
   const hasRecord = !!record;
   const turns = record ?? noTurns;
   const displayedTurns = branchPreview?.view.turns ?? turns;
+  const contextTurn = displayedTurns.findLast((turn) => turn.provider === quotaProvider
+    && (turn.contextUsage || turn.status === "completed"));
   const canSteerDraft = !!(run?.steerable && hasDraftPrompt && !draftFiles.length
     && (!draftProvider || draftProvider === run.provider));
   const steerByDefault = queueMode === "steer" && canSteerDraft && (draftProvider ?? model.provider) === run?.provider
@@ -1109,6 +1111,9 @@ export function App() {
             reasoningDelta += event.text;
             frame ??= requestAnimationFrame(flushText);
             break;
+          case "context_usage":
+            updateTurn((turn) => ({ ...turn, contextUsage: event.usage }));
+            break;
           case "command":
             updateTurn((turn) => ({ ...turn, activities: updateActivity(turn.activities, event.activity) }));
             break;
@@ -1337,7 +1342,7 @@ export function App() {
             <Button disabled={branchLocked} onClick={() => setConfirmBranch({ id: branchPreview.target.id, action: "delete-variant" })}>Delete variant</Button>
           </div>}
           <ThreadComposer key={current.id} drafts={drafts} threadId={current.id} projectId={projectId} selection={model} setSelection={chooseModel} catalog={models}
-            quota={quotas[quotaProvider]}
+            quota={quotas[quotaProvider]} contextTurn={contextTurn}
             files={draftFiles} addFiles={addFiles}
             removeFile={(index) => updateFileDrafts((state) => ({
               ...state, [current.id]: (state[current.id] ?? []).filter((_, position) => position !== index),

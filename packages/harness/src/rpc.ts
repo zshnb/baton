@@ -93,12 +93,17 @@ export class JsonlRpc {
     return this.#error;
   }
 
-  request(method: string, params: Params, timeoutMs = 30_000): Promise<unknown> {
+  request(method: string, params: Params, timeoutMs = 30_000, { fatalTimeout = true } = {}): Promise<unknown> {
     if (this.#error) return Promise.reject(this.#error);
     const id = this.#nextId++;
     const { promise, resolve, reject } = Promise.withResolvers<unknown>();
     const timer = timeoutMs > 0 ? setTimeout(() => {
-      this.#fail(new Error(`JSON-RPC request timed out: ${method}`));
+      const error = new Error(`JSON-RPC request timed out: ${method}`);
+      if (fatalTimeout) this.#fail(error);
+      else {
+        this.#pending.delete(id);
+        reject(error);
+      }
     }, timeoutMs) : undefined;
     this.#pending.set(id, { method, resolve, reject, timer });
     this.#send({ id, method, params });

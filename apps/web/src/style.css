@@ -576,15 +576,23 @@ a.file-attachment:hover { background: var(--hover); }
 .send-button:disabled { color: var(--on-disabled); background: var(--disabled); opacity: 1; }
 .composer-effort { display: flex; align-items: center; flex-shrink: 0; gap: 5px; color: var(--quiet); font-size: 12px; white-space: nowrap; }
 .composer-effort strong { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
-.composer-quota {
-  display: flex; align-items: center; gap: 6px; flex: none;
-  color: var(--muted); font-size: 11px; font-variant-numeric: tabular-nums; white-space: nowrap;
+.composer-usage { display: flex; align-items: center; gap: 4px; flex: none; }
+.composer-usage-ring {
+  --usage-color: var(--accent);
+  position: relative; display: grid; place-items: center; width: 23px; height: 23px;
+  border-radius: 50%; color: var(--muted);
 }
-.quota-reading { display: inline-flex; align-items: center; gap: 3px; }
-.quota-track { width: 20px; height: 3.5px; border-radius: 4px; background: var(--border); overflow: hidden; }
-.quota-track > i { display: block; height: 100%; border-radius: inherit; background: var(--success); }
-.quota-reading[data-tone="warning"] .quota-track > i { background: var(--warning); }
-.quota-reading[data-tone="danger"] .quota-track > i { background: var(--danger); }
+.composer-usage-ring[role="meter"] {
+  background: conic-gradient(var(--usage-color) var(--usage-progress), var(--border) 0);
+}
+.composer-usage-ring[role="meter"]::before {
+  content: ""; position: absolute; inset: 2px; border-radius: inherit; background: var(--surface);
+}
+.composer-usage-ring[role="img"] { border: 1px dashed var(--border); color: var(--quiet); }
+.composer-usage-ring > svg { position: relative; }
+.composer-usage-ring[data-tone="quota"] { --usage-color: var(--success); }
+.composer-usage-ring[data-tone="warning"] { --usage-color: var(--warning); }
+.composer-usage-ring[data-tone="danger"] { --usage-color: var(--danger); }
 .composer-effort strong, .composer-effort .effort-select { color: var(--muted); font-weight: 600; }
 
 .request-card {

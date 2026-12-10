@@ -76,6 +76,7 @@ const fakePi = [process.execPath, "--input-type=module", "-e", `
     },
   ];
   let currentModel = models[0] ?? null;
+  let contextTokens = 7_000;
   let thinkingLevel = "high";
   let streaming = false;
   let clearedQueue = false;
@@ -106,6 +107,8 @@ const fakePi = [process.execPath, "--input-type=module", "-e", `
         sessionId,
         pendingMessageCount: 0,
       });
+    } else if (type === "get_session_stats") {
+      ok(id, type, { contextUsage: { tokens: contextTokens, contextWindow: 200_000 }, tokens: { total: 240_000 } });
     } else if (type === "get_available_models") {
       assert.equal(process.env.PI_TEST_DOTENV_LOADED, process.env.PI_TEST_EXPECT_DOTENV ?? process.env.PI_TEST_DOTENV_LOADED);
       ok(id, type, { models });
@@ -146,6 +149,7 @@ const fakePi = [process.execPath, "--input-type=module", "-e", `
         await writeFile(sessionFile, JSON.stringify({ type: "session", id: sessionId }) + "\\n");
       }
       if (frame.message === "/handled-cmd") {
+        contextTokens = null;
         ok(id, type, { disposition: "handled" });
         continue;
       }
@@ -314,6 +318,7 @@ test("Pi discovers models, runs RPC turns with permissions/UI/steer/abort, and m
     );
     assert.ok(events.some((event) => event.kind === "file_change" && event.label === "edit"));
     assert.ok(events.some((event) => event.kind === "command" && event.commandFinished === true));
+    assert.deepEqual(events.at(-2), { kind: "context_usage", usage: { usedTokens: 7_000, contextWindow: 200_000 } });
     assert.deepEqual(events.at(-1), { kind: "done", status: "completed" });
 
     // Extension-handled slash command finishes without waiting for agent_settled.

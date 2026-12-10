@@ -7,7 +7,7 @@ import { setTimeout as delay } from "node:timers/promises";
 import { DatabaseSync } from "node:sqlite";
 import { z } from "zod";
 import { JsonlRpc, RpcError, type Command, type Params } from "./rpc.ts";
-import { formatTurnPrompt, NativeSessionUnavailableError, Session, type HarnessDriver, type HarnessSession, type LoginOptions, type PermissionMode, type Probe, type Quota, type TurnInput } from "./session.ts";
+import { acpContextUsage, formatTurnPrompt, NativeSessionUnavailableError, Session, type HarnessDriver, type HarnessSession, type LoginOptions, type PermissionMode, type Probe, type Quota, type TurnInput } from "./session.ts";
 
 const quotaBucket = z.object({
   remaining_fraction: z.number().min(0).max(1),
@@ -318,6 +318,11 @@ class AntigravitySession extends Session {
     if (!this.active || method !== "session/update" || params.sessionId !== this.nativeSessionId) return;
     const update = z.looseObject({ sessionUpdate: z.string() }).parse(params.update);
     switch (update.sessionUpdate) {
+      case "usage_update": {
+        const usage = acpContextUsage.safeParse(update);
+        if (usage.success) this.emit({ kind: "context_usage", usage: usage.data });
+        break;
+      }
       case "agent_message_chunk":
       case "agent_thought_chunk": {
         const content = z.object({ type: z.string(), text: z.string().optional() }).parse(update.content);

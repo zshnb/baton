@@ -37,6 +37,9 @@ const sessionState = z.object({
 const availableModels = z.object({ models: z.array(piModel) });
 const availableThinkingLevels = z.object({ levels: z.array(z.string()) });
 const promptResponse = z.object({ disposition: z.string().optional() }).loose();
+const sessionStats = z.object({ contextUsage: z.object({
+  tokens: z.int().nonnegative(), contextWindow: z.int().positive(),
+}) });
 const contentBlock = z.looseObject({ type: z.string() });
 
 const blockedDotEnvKeys = new Set(["PATH", "HOME", "SHELL", "USER", "TMPDIR", "NODE_OPTIONS", "PI_CODING_AGENT_SESSION_DIR"]);
@@ -394,6 +397,7 @@ class PiSession extends Session {
   #retryError?: string;
   #retrying = false;
   #compacting = false;
+  #settling = false;
   #legacyEndTimer?: ReturnType<typeof setTimeout>;
 
   constructor(rpc: JsonlRpc, id: string, acceptsImages: boolean, tempDir?: string) {
@@ -431,6 +435,7 @@ class PiSession extends Session {
     this.#retryError = undefined;
     this.#retrying = false;
     this.#compacting = false;
+    this.#settling = false;
 
     const payload: Params = {
       message: formatTurnPrompt(input),
@@ -442,7 +447,7 @@ class PiSession extends Session {
     };
     const response = promptResponse.parse(await this.rpc.request("prompt", payload));
     if (response.disposition === "handled") {
-      this.#completeTurn(false);
+      await this.#completeTurn(false);
     }
   }
 
@@ -480,9 +485,10 @@ class PiSession extends Session {
     this.emit({ kind: "assistant_text", text: prefix + text });
   }
 
-  #completeTurn(aborted: boolean): void {
+  async #completeTurn(aborted: boolean): Promise<void> {
     this.#clearLegacyTimer();
-    if (!this.active) return;
+    if (!this.active || this.#settling) return;
+    this.#settling = true;
     if (aborted || this.#aborted || this.#lastAssistantStop?.reason === "aborted") {
       this.emit({ kind: "done", status: "interrupted" });
       return;
@@ -495,7 +501,13 @@ class PiSession extends Session {
       });
       return;
     }
-    this.emit({ kind: "done", status: "completed" });
+    const raw = await this.rpc.request("get_session_stats", {}, 1_000, { fatalTimeout: false }).catch(() => undefined);
+    const stats = sessionStats.safeParse(raw);
+    if (stats.success) {
+      const { tokens, contextWindow } = stats.data.contextUsage;
+      this.emit({ kind: "context_usage", usage: { usedTokens: tokens, contextWindow } });
+    }
+    this.emit({ kind: "done", status: this.#aborted ? "interrupted" : "completed" });
   }
 
   #notification(method: string, params: Params): void {
@@ -647,7 +659,7 @@ class PiSession extends Session {
       return;
     }
     if (method === "agent_settled") {
-      this.#completeTurn(params.aborted === true);
+      void this.#completeTurn(params.aborted === true);
       return;
     }
     if (method === "agent_end" && params.willRetry !== true && !this.#retrying && !this.#compacting) {
@@ -659,7 +671,7 @@ class PiSession extends Session {
         void this.rpc.request("get_state", {}, 5_000).then((raw) => {
           const state = sessionState.safeParse(raw);
           if (!state.success || (!state.data.isStreaming && !state.data.isCompacting && !state.data.pendingMessageCount)) {
-            this.#completeTurn(this.#aborted);
+            return this.#completeTurn(this.#aborted);
           }
         }).catch(() => {});
       }, 200);

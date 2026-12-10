@@ -15,9 +15,10 @@ const selectThreads = "SELECT threads.*, projects.standalone, projects.path FROM
 function publicThread({ standalone, path, customTitle: _customTitle, ...thread }: ThreadRow): Thread {
   return standalone ? { ...thread, projectId: null, workspacePath: path } : thread;
 }
-type TurnRow = Omit<Turn, "activities" | "changes" | "external" | "images" | "attachments" | "steers" | "variants" | "canRerun"> & {
+type TurnRow = Omit<Turn, "activities" | "changes" | "external" | "images" | "attachments" | "steers" | "variants" | "canRerun" | "contextUsage"> & {
   activities: string;
   changes: string;
+  contextUsage: string | null;
   external: number | null;
   images: string;
   attachments: string;
@@ -90,7 +91,7 @@ export class Store {
         status TEXT NOT NULL, error TEXT, createdAt INTEGER NOT NULL, completedAt INTEGER,
         reasoning TEXT NOT NULL DEFAULT '', steers TEXT NOT NULL DEFAULT '[]',
         variantGroupId TEXT NOT NULL, branchAnchorId TEXT NOT NULL, preferred INTEGER NOT NULL DEFAULT 1,
-        baseCheckpoint TEXT, afterCheckpoint TEXT
+        baseCheckpoint TEXT, afterCheckpoint TEXT, contextUsage TEXT
       );
       CREATE INDEX IF NOT EXISTS turns_parent ON turns(parentId);
       CREATE INDEX IF NOT EXISTS turns_variant ON turns(variantGroupId);
@@ -142,7 +143,8 @@ export class Store {
         COMMIT;
       `);
     }
-    if (!this.#db.prepare("PRAGMA table_info(turns)").all().some(({ name }) => name === "additions")) {
+    const turnColumns = this.#db.prepare("PRAGMA table_info(turns)").all().map(({ name }) => name);
+    if (!turnColumns.includes("additions")) {
       this.#db.exec(`
         BEGIN IMMEDIATE;
         ALTER TABLE turns ADD COLUMN additions INTEGER NOT NULL DEFAULT 0;
@@ -153,13 +155,16 @@ export class Store {
         COMMIT;
       `);
     }
-    if (!this.#db.prepare("PRAGMA table_info(turns)").all().some(({ name }) => name === "gitBranch")) {
+    if (!turnColumns.includes("gitBranch")) {
       this.#db.exec(`
         BEGIN IMMEDIATE;
         ALTER TABLE turns ADD COLUMN gitBranch TEXT;
         ALTER TABLE turns ADD COLUMN changesBaseCheckpoint TEXT;
         COMMIT;
       `);
+    }
+    if (!turnColumns.includes("contextUsage")) {
+      this.#db.exec("ALTER TABLE turns ADD COLUMN contextUsage TEXT");
     }
   }
 
@@ -272,7 +277,7 @@ export class Store {
       WHERE ${selection} ORDER BY turns.rowid
     `);
     this.#turnReaders.set(selection, reader);
-    return (reader.all(id) as TurnRow[]).map(({ external, images, attachments, steers, reasoning, gitBranch, changesBaseCheckpoint, preferred: _, additions: _added, deletions: _removed, ...row }) => ({
+    return (reader.all(id) as TurnRow[]).map(({ external, images, attachments, steers, reasoning, contextUsage, gitBranch, changesBaseCheckpoint, preferred: _, additions: _added, deletions: _removed, ...row }) => ({
       ...row,
       ...(gitBranch ? { gitBranch } : {}),
       ...(changesBaseCheckpoint ? { changesBaseCheckpoint } : {}),
@@ -283,6 +288,7 @@ export class Store {
       ...(attachments !== "[]" ? { attachments: JSON.parse(attachments) as FileAttachment[] } : {}),
       ...(steers !== "[]" ? { steers: JSON.parse(steers) as SteeredMessage[] } : {}),
       ...(reasoning ? { reasoning } : {}),
+      ...(contextUsage ? { contextUsage: JSON.parse(contextUsage) as Turn["contextUsage"] } : {}),
     }));
   }
 
@@ -504,7 +510,7 @@ export class Store {
     return new Set(rows.map(({ id }) => id));
   }
 
-  nativeForkPoint(chain: Turn[], profile: string): { id: string; nativeSessionId: string; nativeKey: string } | undefined {
+  latestNativeCodexTurn(chain: Turn[], profile: string): { id: string; nativeSessionId: string; nativeKey: string } | undefined {
     const lookup = this.#db.prepare(`
       SELECT o.turnId AS id, o.sessionId AS nativeSessionId, o.nativeKey
       FROM native_turn_origins o JOIN harness_sessions s ON s.nativeSessionId = o.sessionId
@@ -689,6 +695,11 @@ export class Store {
       .run(turn.answer, JSON.stringify(turn.steers ?? []), turn.id);
   }
 
+  saveContextUsage(id: string, usage: NonNullable<Turn["contextUsage"]>): void {
+    this.#db.prepare("UPDATE turns SET contextUsage = ? WHERE id = ? AND contextUsage IS NULL")
+      .run(JSON.stringify(usage), id);
+  }
+
   finish(turn: Turn, session?: NativeSessionRecord, origin?: { nativeKey?: string }, rerunProjectId?: string): ThreadReadState | undefined {
     this.#db.exec("BEGIN IMMEDIATE");
     try {
@@ -696,11 +707,12 @@ export class Store {
         && this.#db.prepare("SELECT status FROM turns WHERE id = ?").get(turn.id)?.status === "running";
       this.#db.prepare(`
         UPDATE turns SET answer = ?, reasoning = ?, steers = ?, activities = ?, changes = ?, additions = ?, deletions = ?,
-          status = ?, error = ?, completedAt = ?, afterCheckpoint = ?, gitBranch = ?, changesBaseCheckpoint = ? WHERE id = ?
+          status = ?, error = ?, completedAt = ?, afterCheckpoint = ?, gitBranch = ?, changesBaseCheckpoint = ?, contextUsage = ? WHERE id = ?
       `).run(turn.answer, turn.reasoning ?? "", JSON.stringify(turn.steers ?? []), JSON.stringify(turn.activities), JSON.stringify(turn.changes),
         turn.changes.reduce((sum, change) => sum + change.additions, 0),
         turn.changes.reduce((sum, change) => sum + change.deletions, 0), turn.status,
-        turn.error, turn.completedAt, turn.afterCheckpoint ?? null, turn.gitBranch ?? null, turn.changesBaseCheckpoint ?? null, turn.id);
+        turn.error, turn.completedAt, turn.afterCheckpoint ?? null, turn.gitBranch ?? null, turn.changesBaseCheckpoint ?? null,
+        turn.contextUsage ? JSON.stringify(turn.contextUsage) : null, turn.id);
       this.#db.prepare("UPDATE threads SET lastActivityAt = ? WHERE id = ?").run(turn.completedAt ?? Date.now(), turn.threadId);
       if (rerunProjectId) {
         if (turn.status === "completed") this.#activate(turn.threadId, turn.id);

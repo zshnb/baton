@@ -137,6 +137,7 @@ const command = [process.execPath, "--input-type=module", "-e", `
       update({ sessionUpdate: "tool_call_update", toolCallId: "tool-1", status: "completed" });
       update({ sessionUpdate: "agent_message_chunk", messageId: "b", content: { type: "text", text: "# Answer" } });
       update({ sessionUpdate: "agent_thought_chunk", messageId: "b", content: { type: "text", text: "After write" } });
+      update({ sessionUpdate: "usage_update", used: 32_000, size: 128_000 });
       reply(promptId, { stopReason: "end_turn" });
     } else if (method === "session/cancel") {
       reply(promptId, { stopReason: "cancelled" });
@@ -184,7 +185,8 @@ test("DeepSeek discovers per-model effort, exchanges ACP events, and restores se
       }
     }
     assert.deepEqual(events.map(({ kind }) => kind),
-      ["assistant_text", "assistant_text", "reasoning", "command", "file_change", "approval", "assistant_text", "reasoning", "done"]);
+      ["assistant_text", "assistant_text", "reasoning", "command", "file_change", "approval", "assistant_text", "reasoning", "context_usage", "done"]);
+    assert.deepEqual(events.at(-2), { kind: "context_usage", usage: { usedTokens: 32_000, contextWindow: 128_000 } });
     assert.equal(events.flatMap((event) => event.kind === "assistant_text" ? [event.text] : []).join(""), "First message\n\n# Answer");
     assert.equal(events.flatMap((event) => event.kind === "reasoning" ? [event.text] : []).join(""), "Before write\n\nAfter write");
     assert.deepEqual(events.at(-1), { kind: "done", status: "completed" });

@@ -26,8 +26,10 @@ test("Claude Code probes models, streams text once, brokers permissions, and res
         }}});
       send({type: "stream_event", event: {type: "message_start"}});
       send({type: "stream_event", event: {type: "content_block_delta", delta: { type: "text_delta", text: value }}});
-      send({type: "assistant", message: {content: [{type: "text", text: value}]}});
-      send({type: "result", subtype: "success", result: value});
+      send({type: "assistant", message: {model: "claude-sonnet", content: [{type: "text", text: value}],
+        usage: {input_tokens: 2000, output_tokens: 50, cache_creation_input_tokens: 1000, cache_read_input_tokens: 7000}}});
+      send({type: "result", subtype: "success", result: value,
+        modelUsage: {sonnet: {canonicalModel: "claude-sonnet", contextWindow: 200000, inputTokens: 12345}}});
     };
     readline.createInterface({input: process.stdin}).on("line", line => {
       const frame = JSON.parse(line);
@@ -77,7 +79,9 @@ test("Claude Code probes models, streams text once, brokers permissions, and res
   const session = await driver.openSession(process.cwd());
   await session.setModel("sonnet", "high");
   const first = await collect(session, true);
-  assert.deepEqual(first.map(({ kind }) => kind), ["command", "approval", "question", "quota", "assistant_text", "done"]);
+  assert.deepEqual(first.map(({ kind }) => kind), ["command", "approval", "question", "quota", "assistant_text", "context_usage", "done"]);
+  assert.deepEqual(first.find(({ kind }) => kind === "context_usage"),
+    { kind: "context_usage", usage: { usedTokens: 10_000, contextWindow: 200_000 } });
   assert.deepEqual(first.find(({ kind }) => kind === "quota"), { kind: "quota", quota: {
     fiveHour: { remainingPercent: 100, resetsAt: 1796320000 },
     weekly: { remainingPercent: 66, resetsAt: 1796400000 },

@@ -547,6 +547,18 @@ export function createApi(options: {
   async function view(threadId: string, project: Project, leaf?: string): Promise<ThreadView> {
     await upgradeChangeBaselines(threadId, project);
     const result = store.view(threadId, leaf);
+    const latestCodex = result.turns.findLast((turn) => turn.provider === "codex"
+      && (turn.status === "completed" || turn.contextUsage));
+    if (latestCodex && !latestCodex.contextUsage) {
+      const native = store.latestNativeCodexTurn([latestCodex], profileFor("codex"));
+      if (native) {
+        const usage = await driver("codex").readTurnContextUsage?.(native.nativeSessionId, native.nativeKey);
+        if (usage) {
+          store.saveContextUsage(latestCodex.id, usage);
+          latestCodex.contextUsage = usage;
+        }
+      }
+    }
     const abandoned = (turn: Pick<Turn, "status" | "id">) => turn.status === "running" && !active.has(turn.id);
     const normalize = (variant: NonNullable<Turn["variants"]>[number]) => abandoned(variant)
       ? { ...variant, status: "interrupted" as const } : variant;
@@ -807,7 +819,7 @@ export function createApi(options: {
         const harness = driver(input.provider);
         let forked: HarnessSession | undefined;
         if (previous.length && !saved && input.provider === "codex" && harness.forkSession) {
-          const common = store.nativeForkPoint(previous, profile);
+          const common = store.latestNativeCodexTurn(previous, profile);
           if (common) {
             forked = await harness.forkSession(project.path, common.nativeSessionId, common.nativeKey, permissionMode);
             if (forked) {
@@ -918,6 +930,9 @@ export function createApi(options: {
           }
         } else if (event.kind === "quota") {
           observedQuotas.set(input.provider, { ...observedQuotas.get(input.provider), ...event.quota });
+        } else if (event.kind === "context_usage") {
+          turn.contextUsage = event.usage;
+          run.send({ type: "context_usage", usage: event.usage });
         } else if (event.kind === "command_output") {
           commandOutput.append(turn.id, event.commandId, event.text, event.fallback);
           if (event.text && !turn.activities.some(({ commandId }) => commandId === event.commandId)) {

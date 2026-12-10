@@ -1,4 +1,4 @@
-import type { HarnessDriver, Probe, TurnEvent } from "@baton/harness";
+import type { ContextUsage, HarnessDriver, Probe, TurnEvent } from "@baton/harness";
 import type { ImageType } from "./images.ts";
 
 export type Provider = HarnessDriver["kind"];
@@ -70,6 +70,7 @@ export type Turn = {
   images?: ImageAttachment[];
   attachments?: FileAttachment[];
   answer: string;
+  contextUsage?: ContextUsage;
   reasoning?: string;
   steers?: SteeredMessage[];
   activities: Activity[];
@@ -103,6 +104,7 @@ export type StreamMessage =
   | { type: "turn"; turn: Turn }
   | { type: "text"; text: string }
   | { type: "reasoning"; text: string }
+  | { type: "context_usage"; usage: ContextUsage }
   | { type: "preparing"; startedAt: number }
   | { type: "error"; error: string; code?: string }
   | { type: "command"; activity: Activity }

@@ -1,7 +1,7 @@
-import { useEffect, useLayoutEffect, useId, useRef, useState, type ReactNode } from "react";
+import { useEffect, useLayoutEffect, useId, useRef, useState, type CSSProperties, type ReactNode } from "react";
 import type { Model, PermissionMode, Quota, QuotaWindow } from "@baton/harness";
 import { Toolbar } from "@base-ui/react/toolbar";
-import { ArrowUp, Check, ChevronDown, CornerUpRight, FileText, FolderGit2, ListPlus, LoaderCircle, Paperclip, Square, X } from "lucide-react";
+import { ArrowUp, CalendarDays, Check, ChevronDown, Clock, CornerUpRight, FileText, FolderGit2, Layers, ListPlus, LoaderCircle, Paperclip, Square, X, type LucideIcon } from "lucide-react";
 import { Button, IconButton, Select, Tooltip } from "./components/ui/Controls.tsx";
 import { PermissionSelect } from "./components/ui/PermissionSelect.tsx";
 import { Popover } from "./components/ui/Overlays.tsx";
@@ -10,7 +10,7 @@ import { FileSuggestions, useFileSuggestions } from "./FileSuggestions.tsx";
 import { SkillSuggestions, useSkillSuggestions } from "./SkillSuggestions.tsx";
 import { fileImageType, maxImageBytes } from "./images.ts";
 import { activeFileMention, activeSkillMention, insertFileMention, insertSkillMention, isProviderMentionAtCursor, providerMention, replaceProviderMention, routePrompt } from "./mentions.ts";
-import type { Catalog, Project, Provider, Thread } from "./types.ts";
+import type { Catalog, Project, Provider, Thread, Turn } from "./types.ts";
 import { providerIds, providerName } from "./types.ts";
 
 export type ModelSelection = { provider: Provider; model: string; reasoning?: string };
@@ -32,15 +32,34 @@ function effortLabel(effort: string) {
   return effort === "xhigh" ? "Extra high" : effort.charAt(0).toUpperCase() + effort.slice(1);
 }
 
-function QuotaReading({ label, window }: { label: string; window: QuotaWindow }) {
-  const reset = window.resetsAt ? ` · Resets ${new Date(window.resetsAt * 1_000).toLocaleString()}` : "";
-  const remaining = Math.max(0, Math.min(100, window.remainingPercent));
-  return <Tooltip text={`${remaining}% remaining${reset}`}>
-    <span className="quota-reading" data-tone={remaining <= 5 ? "danger" : remaining < 20 ? "warning" : undefined}>
-      {label} {remaining}%<span className="quota-track" aria-hidden="true"><i style={{ width: `${remaining}%` }} /></span>
+function UsageRing({ label, detail, icon: Icon, percent, tone }: {
+  label: string;
+  detail: string;
+  icon: LucideIcon;
+  percent?: number;
+  tone?: "quota" | "warning" | "danger";
+}) {
+  return <Tooltip text={`${label} · ${detail}`}>
+    <span className="composer-usage-ring" tabIndex={0} data-tone={tone}
+      role={percent === undefined ? "img" : "meter"}
+      aria-label={percent === undefined ? `${label} · ${detail}` : label}
+      aria-valuemin={percent === undefined ? undefined : 0}
+      aria-valuemax={percent === undefined ? undefined : 100}
+      aria-valuenow={percent} aria-valuetext={percent === undefined ? undefined : detail}
+      style={percent === undefined ? undefined : { "--usage-progress": `${percent}%` } as CSSProperties}>
+      <Icon size={12} aria-hidden="true" />
     </span>
   </Tooltip>;
 }
+
+function QuotaReading({ label, icon, window }: { label: string; icon: LucideIcon; window: QuotaWindow }) {
+  const reset = window.resetsAt ? ` · Resets ${new Date(window.resetsAt * 1_000).toLocaleString()}` : "";
+  const remaining = Math.max(0, Math.min(100, window.remainingPercent));
+  return <UsageRing label={label} detail={`${remaining}% remaining${reset}`} icon={icon} percent={remaining}
+    tone={remaining <= 5 ? "danger" : remaining < 20 ? "warning" : "quota"} />;
+}
+
+const tokenCount = new Intl.NumberFormat();
 
 function ModelStatus({ provider, catalog, loading }: { provider: Provider; catalog?: Catalog; loading: boolean }) {
   const status = catalog?.[provider];
@@ -71,7 +90,7 @@ function AttachmentPreview({ file, disabled, remove }: { file: File; disabled: b
   </li>;
 }
 
-export function Composer({ projectId, draft, setDraft, files, addFiles, removeFile, selection, setSelection, routedProvider, projectPicker, catalog, quota: providerQuota, loadingModels, queueing, queueBlocked, queue, locked, stopTurn, steerTurn, steerByDefault, steering, submit, permissionMode, permissionSaving, onPermissionChanged }: {
+export function Composer({ projectId, draft, setDraft, files, addFiles, removeFile, selection, setSelection, routedProvider, projectPicker, catalog, quota: providerQuota, contextTurn, loadingModels, queueing, queueBlocked, queue, locked, stopTurn, steerTurn, steerByDefault, steering, submit, permissionMode, permissionSaving, onPermissionChanged }: {
   projectId: Thread["projectId"];
   draft: string;
   setDraft: (value: string) => void;
@@ -84,6 +103,7 @@ export function Composer({ projectId, draft, setDraft, files, addFiles, removeFi
   projectPicker?: { projectId: Thread["projectId"]; projects: Project[]; disabled: boolean; onChange: (id: Thread["projectId"]) => void };
   catalog?: Catalog;
   quota?: Quota;
+  contextTurn?: Pick<Turn, "model" | "contextUsage">;
   loadingModels: boolean;
   queueing: boolean;
   queueBlocked: boolean;
@@ -128,6 +148,11 @@ export function Composer({ projectId, draft, setDraft, files, addFiles, removeFi
   const status = catalog?.[provider];
   const agyGroup = /claude|gpt|codex|opus|sonnet/i.test(effectiveModel?.label ?? "") ? "3p" : "gemini";
   const quota = effectiveSelection.provider === "antigravity" ? providerQuota?.groups?.[agyGroup] : providerQuota;
+  const context = contextTurn?.model === (effectiveModel?.id ?? effectiveSelection.model) ? contextTurn.contextUsage : undefined;
+  const contextPercent = context?.contextWindow ? 100 * context.usedTokens / context.contextWindow : undefined;
+  const contextDetail = contextPercent !== undefined && context?.contextWindow
+    ? `${Math.round(contextPercent)}% used · ${tokenCount.format(context.usedTokens)} / ${tokenCount.format(context.contextWindow)} tokens`
+    : context ? `${tokenCount.format(context.usedTokens)} tokens used · Window size unavailable` : "Usage unavailable";
   const agentModels = agent ? catalog?.[agent].models ?? [] : [];
   const optionCount = agent ? agentModels.length : skillMention ? skills.length : paths.length;
   const initialOption = Math.max(0, agentModels.findIndex(({ id }) => id === effectiveModel?.id));
@@ -355,10 +380,13 @@ export function Composer({ projectId, draft, setDraft, files, addFiles, removeFi
               value: project.id, label: project.name, detail: project.path, icon: <FolderGit2 size={14} aria-hidden="true" />,
             }))]} />}
           <div className="send-controls">
-            {(quota?.fiveHour || quota?.weekly) && <div className="composer-quota" role="group" aria-label={`${providerName[effectiveSelection.provider]} remaining quota`}>
-              {quota.fiveHour && <QuotaReading label="5h" window={quota.fiveHour} />}
-              {quota.weekly && <QuotaReading label="weekly" window={quota.weekly} />}
-            </div>}
+            <div className="composer-usage" role="group" aria-label={`${providerName[provider]} usage`}>
+              <UsageRing label="Context window" detail={contextDetail} icon={Layers}
+                percent={contextPercent === undefined ? undefined : Math.min(100, contextPercent)}
+                tone={contextPercent === undefined ? undefined : contextPercent >= 95 ? "danger" : contextPercent >= 80 ? "warning" : undefined} />
+              {quota?.fiveHour && <QuotaReading label="5-hour quota" icon={Clock} window={quota.fiveHour} />}
+              {quota?.weekly && <QuotaReading label="Weekly quota" icon={CalendarDays} window={quota.weekly} />}
+            </div>
 
             <PermissionSelect compact value={permissionMode} disabled={permissionSaving} onChange={onPermissionChanged} />
             {steerByDefault ? <Button variant="ghost" disabled={draftUnavailable || !permissionMode} onClick={submit}

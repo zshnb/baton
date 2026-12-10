@@ -1,6 +1,11 @@
 import { JsonlRpc, RpcError } from "./rpc.ts";
+import { z } from "zod";
 
 export type Model = { id: string; label: string; isDefault?: boolean; reasoning?: string[]; defaultReasoning?: string };
+export type ContextUsage = { usedTokens: number; contextWindow?: number };
+export const acpContextUsage = z.object({
+  used: z.int().nonnegative(), size: z.int().positive(),
+}).transform(({ used, size }): ContextUsage => ({ usedTokens: used, contextWindow: size }));
 export type QuotaWindow = { remainingPercent: number; resetsAt?: number };
 export type Quota = { fiveHour?: QuotaWindow; weekly?: QuotaWindow; groups?: Record<string, Omit<Quota, "groups">> };
 export type Probe = {
@@ -46,6 +51,7 @@ type Done = {
 export type TurnEvent =
   | { kind: "assistant_text" | "reasoning"; text: string }
   | { kind: "quota"; quota: Quota }
+  | { kind: "context_usage"; usage: ContextUsage }
   | { kind: "command" | "file_change" | "tool" | "plan"; label: string; data: unknown; activityId?: string; commandId?: string; commandFinished?: boolean }
   | { kind: "command_output"; commandId: string; text: string; fallback?: boolean }
   | ((Approval | Ask) & { requestId: string })
@@ -55,6 +61,7 @@ export interface HarnessDriver {
   readonly kind: "codex" | "antigravity" | "claude" | "deepseek" | "pi";
   probe(cwd: string): Promise<Probe>;
   readQuota?(cwd: string): Promise<Quota>;
+  readTurnContextUsage?(nativeSessionId: string, nativeTurnId: string): Promise<ContextUsage | undefined>;
   signIn?(cwd: string, options: LoginOptions): Promise<void>;
   deleteNativeSession?(cwd: string, nativeSessionId: string): Promise<void>;
   openSession(cwd: string, resumeNativeId?: string, permissionMode?: PermissionMode, options?: SessionOpenOptions): Promise<HarnessSession>;

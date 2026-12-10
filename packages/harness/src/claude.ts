@@ -25,6 +25,15 @@ const rateLimitInfo = z.object({
   rateLimitType: z.string().optional(),
   unifiedWindows: z.object({ five_hour: z.unknown(), seven_day: z.unknown() }).optional(),
 });
+const assistantUsage = z.object({
+  input_tokens: z.int().nonnegative(),
+  cache_creation_input_tokens: z.int().nonnegative().nullish(),
+  cache_read_input_tokens: z.int().nonnegative().nullish(),
+});
+const modelUsage = z.record(z.string(), z.object({
+  contextWindow: z.int().positive().optional(),
+  canonicalModel: z.string().optional(),
+}));
 
 function claudeQuota(value: unknown): Quota {
   const event = rateLimitInfo.safeParse(value);
@@ -212,6 +221,7 @@ class ClaudeTurn extends Session {
   #streamed = "";
   #hasText = false;
   #userId = randomUUID();
+  #context?: { model: string; usedTokens: number };
 
   constructor(rpc: JsonlRpc, id: string) {
     super(rpc, id);
@@ -262,8 +272,17 @@ class ClaudeTurn extends Session {
       } else if (delta.type === "thinking_delta" && typeof delta.thinking === "string") {
         this.emit({ kind: "reasoning", text: delta.thinking });
       }
+    } else if (method === "system" && params.subtype === "compact_boundary") {
+      this.#context = undefined;
     } else if (method === "assistant" && !params.error) {
-      const { content } = z.object({ content: z.array(envelope) }).parse(params.message);
+      const { content, model, usage } = z.object({
+        content: z.array(envelope), model: z.string().optional(), usage: z.unknown(),
+      }).parse(params.message);
+      const reading = assistantUsage.safeParse(usage);
+      if (model && reading.success) {
+        const { input_tokens, cache_creation_input_tokens, cache_read_input_tokens } = reading.data;
+        this.#context = { model, usedTokens: input_tokens + (cache_creation_input_tokens ?? 0) + (cache_read_input_tokens ?? 0) };
+      }
       for (const block of content) {
         if (block.type === "text" && typeof block.text === "string") {
           const text = block.text;
@@ -280,6 +299,12 @@ class ClaudeTurn extends Session {
         }
       }
     } else if (method === "result") {
+      if (this.#context) {
+        const { model, usedTokens } = this.#context;
+        const readings = modelUsage.safeParse(params.modelUsage).data;
+        const reading = readings?.[model] ?? Object.values(readings ?? {}).find(({ canonicalModel }) => canonicalModel === model);
+        this.emit({ kind: "context_usage", usage: { usedTokens, contextWindow: reading?.contextWindow } });
+      }
       const completed = params.subtype === "success" && params.is_error !== true;
       if (completed && !this.#hasText && typeof params.result === "string") this.#text(params.result);
       const error = typeof params.result === "string" ? params.result

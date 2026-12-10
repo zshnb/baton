@@ -3,7 +3,7 @@ import { homedir, tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { z } from "zod";
 import { JsonlRpc, RpcError, type Command, type Params } from "./rpc.ts";
-import { formatTurnPrompt, NativeSessionUnavailableError, Session, type HarnessDriver, type HarnessSession, type PermissionMode, type Probe, type SessionOpenOptions, type TurnInput } from "./session.ts";
+import { acpContextUsage, formatTurnPrompt, NativeSessionUnavailableError, Session, type HarnessDriver, type HarnessSession, type PermissionMode, type Probe, type SessionOpenOptions, type TurnInput } from "./session.ts";
 
 const option = z.object({ value: z.string(), name: z.string() });
 const configOption = z.object({
@@ -254,7 +254,10 @@ class DeepSeekSession extends Session {
   #notification(method: string, params: Params): void {
     if (!this.active || method !== "session/update" || params.sessionId !== this.nativeSessionId) return;
     const update = z.looseObject({ sessionUpdate: z.string() }).parse(params.update);
-    if (update.sessionUpdate === "agent_message_chunk" || update.sessionUpdate === "agent_thought_chunk") {
+    if (update.sessionUpdate === "usage_update") {
+      const usage = acpContextUsage.safeParse(update);
+      if (usage.success) this.emit({ kind: "context_usage", usage: usage.data });
+    } else if (update.sessionUpdate === "agent_message_chunk" || update.sessionUpdate === "agent_thought_chunk") {
       const content = z.object({ type: z.string(), text: z.string().optional() }).parse(update.content);
       if (content.type === "text" && content.text) {
         const kind = update.sessionUpdate === "agent_message_chunk" ? "assistant_text" : "reasoning";

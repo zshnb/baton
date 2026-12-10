@@ -9,7 +9,7 @@ import { AntigravityDriver, ClaudeDriver, CodexDriver, DeepSeekDriver, PiDriver 
 import { createApi } from "../server/api.ts";
 import { Store } from "../server/store.ts";
 import { turnReplySections } from "../src/turn-reply.ts";
-import type { CommandOutputFrame, Opened, StreamMessage, Turn } from "../src/types.ts";
+import type { CommandOutputFrame, Opened, StreamMessage, ThreadView, Turn } from "../src/types.ts";
 
 async function* messages<T>(response: Response): AsyncGenerator<T> {
   assert.equal(response.status, 200);
@@ -28,16 +28,19 @@ async function* messages<T>(response: Response): AsyncGenerator<T> {
 
 test("streams Codex message boundaries, thinking and command output and steers the active native turn", { timeout: 10_000 }, async (t) => {
   const directory = await mkdtemp(join(tmpdir(), "baton-live-turn-"));
+  const nativeSessionId = "019bc000-0000-7000-8000-000000000001";
+  const codexHome = join(directory, "codex");
   const codex = new CodexDriver([process.execPath, "-e", `
     const assert = require("node:assert/strict");
     const send = (frame) => console.log(JSON.stringify(frame));
-    const notify = (method, params) => send({ method, params: { threadId: "thread", turnId: "turn", ...params } });
+    const threadId = ${JSON.stringify(nativeSessionId)};
+    const notify = (method, params) => send({ method, params: { threadId, turnId: "turn", ...params } });
     const command = { type: "commandExecution", id: "command", command: "printf test" };
     const tool = { type: "mcpToolCall", id: "tool", tool: "Lookup" };
     require("node:readline").createInterface({ input: process.stdin }).on("line", (line) => {
       const { id, method, params } = JSON.parse(line);
       if (method === "initialized") return;
-      if (method === "thread/start") return send({ id, result: { thread: { id: "thread" } } });
+      if (method === "thread/start") return send({ id, result: { thread: { id: threadId } } });
       if (method === "project/list") return send({ id, result: { data: [] } });
       if (method === "initialize") return send({ id, result: {} });
       if (method === "turn/start") {
@@ -58,7 +61,7 @@ test("streams Codex message boundaries, thinking and command output and steers t
         return;
       }
       assert.equal(method, "turn/steer");
-      assert.equal(params.threadId, "thread");
+      assert.equal(params.threadId, threadId);
       assert.equal(params.expectedTurnId, "turn");
       assert.equal(params.input[0].type, "text");
       if (params.input[0].text === "Reject this") {
@@ -80,9 +83,15 @@ test("streams Codex message boundaries, thinking and command output and steers t
       notify("item/completed", { item: { ...tool, id: "other-tool", status: "completed" } });
       notify("item/reasoning/summaryTextDelta", { itemId: "thought", summaryIndex: 1, delta: "Second thought." });
       notify("item/agentMessage/delta", { itemId: "answer", delta: "Done.\\n\\n- Verified" });
+      notify("thread/tokenUsage/updated", { tokenUsage: {
+        last: { totalTokens: 45_000 }, total: { totalTokens: 320_000 }, modelContextWindow: 200_000,
+      } });
+      notify("thread/tokenUsage/updated", { turnId: "old-turn", tokenUsage: {
+        last: { totalTokens: 9_000 }, modelContextWindow: 200_000,
+      } });
       notify("turn/completed", { turn: { id: "turn", status: "completed" } });
     });
-  `]);
+  `], codexHome);
   const service = createApi({ directory, drivers: {
     codex, antigravity: new AntigravityDriver(), claude: new ClaudeDriver(), deepseek: new DeepSeekDriver([join(directory, "unused-dsh")]), pi: new PiDriver([join(directory, "unused-pi")]),
   } });
@@ -148,6 +157,9 @@ test("streams Codex message boundaries, thinking and command output and steers t
       if (event.type === "finished") finished = event.turn;
     }
     assert.ok(finished);
+    assert.deepEqual(finished.contextUsage, { usedTokens: 45_000, contextWindow: 200_000 });
+    assert.deepEqual(tailEvents.filter(({ type }) => type === "context_usage"),
+      [{ type: "context_usage", usage: finished.contextUsage }]);
     assert.ok(finished.completedAt && finished.completedAt >= startedAt);
     assert.equal(streamedAnswer, "I will investigate.\n\nFound it.\n\nDone.\n\n- Verified");
     assert.equal(finished.answer, streamedAnswer);
@@ -179,8 +191,27 @@ test("streams Codex message boundaries, thinking and command output and steers t
       const legacyActivities = finished.activities.flatMap(({ activityId, ...activity }) => activityId
         ? [{ ...activity, detail: JSON.stringify({ phase: "started", id: activityId }) }, activity]
         : [activity]);
-      store.finish({ ...finished, activities: legacyActivities });
+      store.finish({ ...finished, activities: legacyActivities, contextUsage: undefined });
       assert.deepEqual(store.turn(finished.id)?.activities, finished.activities.map(({ activityId: _, ...activity }) => activity));
+      const archived = join(codexHome, "archived_sessions");
+      await mkdir(archived, { recursive: true });
+      const usage = (used: number) => ({
+        type: "token_count",
+        info: { last_token_usage: { total_tokens: used }, model_context_window: 200_000 },
+      });
+      await writeFile(join(archived, `rollout-2026-12-10T03-14-27-${nativeSessionId}.jsonl`), [
+        { type: "task_started", turn_id: "turn" },
+        usage(38_000),
+        usage(45_000),
+        { type: "task_complete", turn_id: "turn" },
+        { type: "task_started", turn_id: "later-native-turn" },
+        usage(50_000),
+      ].map((payload) => JSON.stringify({ type: "event_msg", payload })).join("\n"));
+      const response = await fetch(url + `/threads/${thread.id}`, { headers: { "X-Baton": "1" } });
+      assert.equal(response.status, 200);
+      const view = await response.json() as ThreadView;
+      assert.deepEqual(view.turns[0].contextUsage, finished.contextUsage);
+      assert.deepEqual(store.turn(finished.id)?.contextUsage, finished.contextUsage);
     } finally {
       store.close();
     }
