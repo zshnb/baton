@@ -15,14 +15,15 @@ const headerBytes = 8_192;
 
 const projectRoots: Record<Provider, string[]> = {
   codex: [".codex/skills"], claude: [".claude/skills"],
-  antigravity: [".agent/skills"], deepseek: [".dsh/skills"],
+  antigravity: [".agent/skills"], deepseek: [".dsh/skills"], pi: [".pi/skills"],
 };
 const nativeRoots: Record<Provider, string[]> = {
   codex: [".codex/skills"], claude: [".claude/skills"], deepseek: [".dsh/skills"],
   antigravity: [".gemini/config/skills", ".gemini/skills", ".gemini/antigravity/skills"],
+  pi: [".pi/agent/skills"],
 };
 const nativeHomeVariable: Partial<Record<Provider, string>> = {
-  codex: "CODEX_HOME", claude: "CLAUDE_CONFIG_DIR", deepseek: "DSH_HOME",
+  codex: "CODEX_HOME", claude: "CLAUDE_CONFIG_DIR", deepseek: "DSH_HOME", pi: "PI_CODING_AGENT_DIR",
 };
 
 async function readSkill(path: string, directoryName: string): Promise<Pick<Skill, "name" | "description"> | undefined> {

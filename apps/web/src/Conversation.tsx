@@ -2,7 +2,7 @@ import { Fragment, lazy, memo, Suspense, useCallback, useEffect, useDeferredValu
 import { Component, createContext, useContext, type ReactNode } from "react";
 import Markdown from "react-markdown";
 import type { Components } from "react-markdown";
-import { ArrowDown, Check, ChevronDown, ChevronUp, X, CircleHelp, Copy, FileCode2, GitCompareArrows, ListChecks, LoaderCircle, ShieldAlert, Terminal, Wrench } from "lucide-react";
+import { ArrowDown, Check, ChevronDown, ChevronUp, X, CircleHelp, Copy, FileCode2, GitCompareArrows, ListChecks, LoaderCircle, Pi, ShieldAlert, Terminal, Wrench } from "lucide-react";
 import { Button, IconButton, Input, RadioChoices, Select } from "./components/ui/Controls.tsx";
 import { DesktopLink } from "./components/ui/DesktopLink.ts";
 import { ChangedFileRow, FileAttachmentCard, FileChip, type FileLocation } from "./components/ui/FilePresentation.tsx";
@@ -27,6 +27,7 @@ export function ProviderMark({ provider, small = false, labelled = false }: { pr
   return <span role={labelled ? "img" : undefined} aria-label={name} aria-hidden={labelled ? undefined : true}
     title={name} className={`provider-mark ${provider}${small ? " small" : ""}`}>
     {provider === "claude" && <Terminal size={small ? 13 : 16} aria-hidden="true" />}
+    {provider === "pi" && <Pi size={small ? 14 : 17} aria-hidden="true" />}
   </span>;
 }
 

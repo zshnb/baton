@@ -1,14 +1,14 @@
 import type { Provider } from "./types.ts";
 
-export const providerMention = { codex: "codex", antigravity: "agy", claude: "claude", deepseek: "deepseek" } satisfies Record<Provider, string>;
-const providerRoute = /^@(codex|agy|claude|deepseek)(?=\s|$)/i;
+export const providerMention = { codex: "codex", antigravity: "agy", claude: "claude", deepseek: "deepseek", pi: "pi" } satisfies Record<Provider, string>;
+const providerRoute = /^@(codex|agy|claude|deepseek|pi)(?=\s|$)/i;
 export const fileSearchQueryLimit = 256;
 export const skillSearchQueryLimit = 128;
 
 export function routePrompt(text: string): { prompt: string; provider?: Provider } {
   const prefix = providerRoute.exec(text);
   if (!prefix) return { prompt: text };
-  const name = prefix[1].toLowerCase() as "codex" | "agy" | "claude" | "deepseek";
+  const name = prefix[1].toLowerCase() as "codex" | "agy" | "claude" | "deepseek" | "pi";
   return { prompt: text.slice(prefix[0].length).trim(), provider: name === "agy" ? "antigravity" : name };
 }
 

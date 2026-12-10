@@ -63,12 +63,15 @@ test("replaces only the mention at the caret and keeps provider routing distinct
   assert.equal(activeFileMention("me@example", 10), undefined);
   assert.equal(activeFileMention(" @codex", 7), undefined);
   assert.deepEqual(routePrompt("@agy Review @src/Composer.tsx"), { provider: "antigravity", prompt: "Review @src/Composer.tsx" });
+  assert.deepEqual(routePrompt("@pi Inspect @src/App.tsx"), { provider: "pi", prompt: "Inspect @src/App.tsx" });
   assert.equal(routePrompt(insertFileMention("@", { start: 0, end: 1, query: "" }, "codex").draft).provider, undefined);
   assert.equal(isProviderMentionAtCursor(" @claude ", 9), true);
+  assert.equal(isProviderMentionAtCursor("@pi ", 4), true);
   assert.equal(isProviderMentionAtCursor("@agy check this", 5), true);
   assert.equal(isProviderMentionAtCursor("@agy check this", 6), false);
   assert.equal(isProviderMentionAtCursor("@codex.md", 6), false);
   assert.equal(isProviderMentionAtCursor("Ask @codex", 10), false);
   assert.equal(replaceProviderMention("  @Codex\nReview @notes.md", "antigravity"), "  @agy\nReview @notes.md");
+  assert.equal(replaceProviderMention("@codex review", "pi"), "@pi review");
   assert.equal(replaceProviderMention("@codex.md", "antigravity"), "@codex.md");
 });

@@ -5,7 +5,7 @@ import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
-import { AntigravityDriver, ClaudeDriver, CodexDriver, DeepSeekDriver } from "@baton/harness";
+import { AntigravityDriver, ClaudeDriver, CodexDriver, DeepSeekDriver, PiDriver } from "@baton/harness";
 import { createApi } from "../server/api.ts";
 import { Store } from "../server/store.ts";
 import { turnReplySections } from "../src/turn-reply.ts";
@@ -84,7 +84,7 @@ test("streams Codex message boundaries, thinking and command output and steers t
     });
   `]);
   const service = createApi({ directory, drivers: {
-    codex, antigravity: new AntigravityDriver(), claude: new ClaudeDriver(), deepseek: new DeepSeekDriver([join(directory, "unused-dsh")]),
+    codex, antigravity: new AntigravityDriver(), claude: new ClaudeDriver(), deepseek: new DeepSeekDriver([join(directory, "unused-dsh")]), pi: new PiDriver([join(directory, "unused-pi")]),
   } });
   const server = createServer((req, res) => service.handle(req, res, () => res.writeHead(404).end()));
   server.listen(0, "127.0.0.1");
@@ -184,6 +184,108 @@ test("streams Codex message boundaries, thinking and command output and steers t
     } finally {
       store.close();
     }
+  } finally {
+    await service.close();
+    server.closeAllConnections();
+    await new Promise((resolve) => server.close(resolve));
+    await rm(directory, { recursive: true, force: true });
+  }
+});
+
+test("streams Pi thinking, bash output and steers the active Pi turn", { timeout: 10_000 }, async (t) => {
+  const directory = await mkdtemp(join(tmpdir(), "baton-pi-live-turn-"));
+  const pi = new PiDriver([process.execPath, "--input-type=module", "-e", `
+    import { createInterface } from "node:readline";
+    import { writeFile } from "node:fs/promises";
+    import { join } from "node:path";
+    const args = process.argv.slice(1);
+    const sessionDir = args[args.indexOf("--session-dir") + 1];
+    const sessionFile = join(sessionDir, "live-pi.jsonl");
+    const send = (frame) => process.stdout.write(JSON.stringify(frame) + "\\n");
+    const ok = (id, command, data) => send({ id, type: "response", command, success: true, ...(data === undefined ? {} : { data }) });
+    for await (const line of createInterface({ input: process.stdin })) {
+      const frame = JSON.parse(line);
+      if (frame.type === "get_state") {
+        ok(frame.id, frame.type, {
+          model: { id: "claude-sonnet-4", name: "Claude Sonnet 4", provider: "anthropic", reasoning: true, input: ["text", "image"] },
+          thinkingLevel: "high", isStreaming: false, isCompacting: false, sessionFile, sessionId: "live-pi", pendingMessageCount: 0,
+        });
+      } else if (frame.type === "set_model") {
+        ok(frame.id, frame.type, { id: frame.modelId, name: "Claude Sonnet 4", provider: frame.provider, reasoning: true, input: ["text", "image"] });
+      } else if (frame.type === "prompt") {
+        await writeFile(sessionFile, '{"type":"session","id":"live-pi"}\\n');
+        ok(frame.id, frame.type, { disposition: "started" });
+        send({ type: "agent_start" });
+        send({ type: "message_start", message: { role: "assistant", content: [] } });
+        send({ type: "message_update", assistantMessageEvent: { type: "thinking_delta", contentIndex: 0, delta: "Checking files." } });
+        send({ type: "message_update", assistantMessageEvent: { type: "text_delta", contentIndex: 1, delta: "Running command." } });
+        send({ type: "tool_execution_start", toolCallId: "cmd-1", toolName: "bash", args: { command: "npm test" } });
+        send({ type: "tool_execution_update", toolCallId: "cmd-1", toolName: "bash", args: { command: "npm test" }, partialResult: { content: [{ type: "text", text: "step 1\\n" }] } });
+      } else if (frame.type === "steer") {
+        ok(frame.id, frame.type, { disposition: "queued" });
+        send({ type: "tool_execution_update", toolCallId: "cmd-1", toolName: "bash", args: { command: "npm test" }, partialResult: { content: [{ type: "text", text: "step 1\\nstep 2\\n" }] } });
+        send({ type: "tool_execution_end", toolCallId: "cmd-1", toolName: "bash", result: { content: [{ type: "text", text: "step 1\\nstep 2\\n" }] }, isError: false });
+        send({ type: "message_start", message: { role: "assistant", content: [] } });
+        send({ type: "message_update", assistantMessageEvent: { type: "text_delta", contentIndex: 0, delta: "Steered done." } });
+        send({ type: "message_end", message: { role: "assistant", stopReason: "stop", content: [{ type: "text", text: "Steered done." }] } });
+        send({ type: "agent_end", messages: [], willRetry: false });
+        send({ type: "agent_settled", aborted: false });
+      }
+    }
+  `, "--"], join(directory, "provider-data", "pi"));
+  const service = createApi({ directory, drivers: {
+    codex: new CodexDriver([join(directory, "unused-codex")]),
+    antigravity: new AntigravityDriver([join(directory, "unused-agy")]),
+    claude: new ClaudeDriver([join(directory, "unused-claude")]),
+    deepseek: new DeepSeekDriver([join(directory, "unused-dsh")]),
+    pi,
+  } });
+  const server = createServer((req, res) => service.handle(req, res, () => res.writeHead(404).end()));
+  server.listen(0, "127.0.0.1");
+  await once(server, "listening");
+  const address = server.address();
+  assert.ok(address && typeof address !== "string");
+  const url = `http://127.0.0.1:${address.port}/api`;
+  const post = (path: string, body: unknown) => fetch(url + path, {
+    method: "POST", headers: { "Content-Type": "application/json", "X-Baton": "1" }, body: JSON.stringify(body),
+  });
+  try {
+    const { project, thread } = await (await post("/scratch", {})).json() as Opened;
+    t.after(() => rm(project.path, { recursive: true, force: true }));
+    const turnStream = await post("/turns", {
+      threadId: thread.id, provider: "pi", model: JSON.stringify(["anthropic", "claude-sonnet-4"]),
+      modelLabel: "Claude Sonnet 4", prompt: "Run tests",
+    });
+    const events = messages<StreamMessage>(turnStream);
+    let turnId = "";
+    let commandId = "";
+    for (let next = await events.next(); !next.done; next = await events.next()) {
+      const event = next.value;
+      if (event.type === "turn") turnId = event.turn.id;
+      if (event.type === "command" && event.activity.commandId) {
+        commandId = event.activity.commandId;
+        break;
+      }
+    }
+    assert.ok(turnId && commandId);
+    const output = messages<CommandOutputFrame>(await fetch(`${url}/turns/${turnId}/command-output?command=${commandId}`, {
+      headers: { "X-Baton": "1" },
+    }));
+    const firstChunk = (await output.next()).value;
+    assert.ok(firstChunk && firstChunk.text.includes("step 1\n") && !firstChunk.finished);
+    assert.equal((await post(`/turns/${turnId}/steer`, { prompt: "Wrap up" })).status, 200);
+    let finished: Turn | undefined;
+    for await (const event of events) {
+      if (event.type === "finished") finished = event.turn;
+    }
+    assert.ok(finished);
+    assert.equal(finished.status, "completed");
+    assert.equal(finished.answer, "Running command.\n\nSteered done.");
+    assert.equal(finished.reasoning, "Checking files.");
+    assert.equal(finished.steers?.[0]?.prompt, "Wrap up");
+    let combined = firstChunk.text;
+    for await (const frame of output) combined = frame.mode === "replace" ? frame.text : combined + frame.text;
+    assert.equal(combined, "step 1\nstep 2\n");
   } finally {
     await service.close();
     server.closeAllConnections();

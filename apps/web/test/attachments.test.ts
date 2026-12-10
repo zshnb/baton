@@ -38,7 +38,7 @@ test("sends arbitrary files to the agent, saves downloads, and reuses attachment
     },
   });
   const options = { directory, drivers: {
-    codex: driver("codex"), antigravity: driver("antigravity"), claude: driver("claude"), deepseek: driver("deepseek"),
+    codex: driver("codex"), antigravity: driver("antigravity"), claude: driver("claude"), deepseek: driver("deepseek"), pi: driver("pi"),
   } };
   let service = createApi(options);
   const server = createServer((req, res) => service.handle(req, res, () => res.writeHead(404).end()));

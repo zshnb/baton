@@ -61,7 +61,7 @@ test("M3 reruns at the original base, previews without writing, and applies the 
     },
   });
   const service = createApi({ directory, drivers: {
-    codex: driver("codex"), antigravity: driver("antigravity"), claude: driver("claude"), deepseek: driver("deepseek"),
+    codex: driver("codex"), antigravity: driver("antigravity"), claude: driver("claude"), deepseek: driver("deepseek"), pi: driver("pi"),
   } });
   const server = createServer((req, res) => service.handle(req, res, () => res.writeHead(404).end()));
   server.listen(0, "127.0.0.1");
@@ -271,7 +271,7 @@ test("Changes uses the thread's Git branch and retains edits committed after che
     },
   });
   const service = createApi({ directory, drivers: {
-    codex: driver("codex"), antigravity: driver("antigravity"), claude: driver("claude"), deepseek: driver("deepseek"),
+    codex: driver("codex"), antigravity: driver("antigravity"), claude: driver("claude"), deepseek: driver("deepseek"), pi: driver("pi"),
   } });
   const server = createServer((req, res) => service.handle(req, res, () => res.writeHead(404).end()));
   server.listen(0, "127.0.0.1");

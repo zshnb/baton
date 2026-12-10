@@ -52,7 +52,7 @@ export type TurnEvent =
   | Done;
 
 export interface HarnessDriver {
-  readonly kind: "codex" | "antigravity" | "claude" | "deepseek";
+  readonly kind: "codex" | "antigravity" | "claude" | "deepseek" | "pi";
   probe(cwd: string): Promise<Probe>;
   readQuota?(cwd: string): Promise<Quota>;
   signIn?(cwd: string, options: LoginOptions): Promise<void>;

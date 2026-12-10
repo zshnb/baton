@@ -844,8 +844,8 @@ export function createApi(options: {
           nativeSessionId: session.nativeSessionId, throughTurnId: null, branchAnchorId: turn.branchAnchorId,
         } };
         warm.set(key, entry);
-        // Claude preselects its ID and creates the native session during the turn.
-        if (!saved && !rerun && input.provider !== "claude") store.saveNativeSession(entry.record);
+        // Claude and Pi preselect their IDs and create the native session during the turn.
+        if (!saved && !rerun && input.provider !== "claude" && input.provider !== "pi") store.saveNativeSession(entry.record);
       }
       run.session = entry.session;
       run.signal.signal.throwIfAborted();

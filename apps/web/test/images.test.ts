@@ -5,7 +5,7 @@ import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
-import { AntigravityDriver, ClaudeDriver, CodexDriver, DeepSeekDriver } from "@baton/harness";
+import { AntigravityDriver, ClaudeDriver, CodexDriver, DeepSeekDriver, PiDriver } from "@baton/harness";
 import { createApi } from "../server/api.ts";
 import { Store } from "../server/store.ts";
 import type { Opened, StreamMessage, Turn } from "../src/types.ts";
@@ -113,6 +113,7 @@ for (const provider of ["codex", "antigravity", "deepseek"] as const) {
         codex: new CodexDriver(command), antigravity: new AntigravityDriver(command),
         claude: new ClaudeDriver([join(storage, "unused-claude")]),
         deepseek: new DeepSeekDriver(provider === "deepseek" ? command : [join(storage, "unused-dsh")], storage),
+        pi: new PiDriver([join(storage, "unused-pi")], storage),
       },
     });
     const server = createServer((req, res) => service.handle(req, res, () => res.writeHead(404).end()));

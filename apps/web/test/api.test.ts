@@ -98,7 +98,7 @@ test("streams edits and resumes provider sessions after restarting Baton without
     },
   });
   const options = { directory: storage, openUrl: (value: string) => { openedUrls.push(value); }, drivers: {
-    codex: driver("codex"), antigravity: driver("antigravity"), claude: driver("claude"), deepseek: driver("deepseek"),
+    codex: driver("codex"), antigravity: driver("antigravity"), claude: driver("claude"), deepseek: driver("deepseek"), pi: driver("pi"),
   } };
   let service = createApi(options);
   const server = createServer((request, response) => service.handle(request, response, () => { response.writeHead(404).end(); }));
@@ -137,7 +137,7 @@ test("streams edits and resumes provider sessions after restarting Baton without
     assert.deepEqual(await (await fetch(files, { headers: { "X-Baton": "1" } })).json(), ["example.txt"]);
     const initial = await (await fetch(url + "/api/providers")).json() as ProvidersResponse;
     assert.equal(initial.codex.settings.enabled, true);
-    for (const provider of ["codex", "antigravity", "claude", "deepseek"] as const) {
+    for (const provider of ["codex", "antigravity", "claude", "deepseek", "pi"] as const) {
       assert.equal(initial[provider].profileDirectory, join(storage, "provider-data", provider));
     }
     const disabled: ProviderSettings = { ...initial.codex.settings, enabled: false };
@@ -174,6 +174,7 @@ test("streams edits and resumes provider sessions after restarting Baton without
     assert.deepEqual(await quota("codex"), { weekly: { remainingPercent: 79 } });
     assert.deepEqual(await quota("codex"), { weekly: { remainingPercent: 79 } });
     assert.deepEqual(await quota("deepseek"), {});
+    assert.deepEqual(await quota("pi"), {});
 
     let completions = 0;
     async function run(provider: Provider): Promise<Turn> {
@@ -440,6 +441,16 @@ test("streams edits and resumes provider sessions after restarting Baton without
     assert.deepEqual(sessions.at(-1), { provider: "deepseek", requested: deepseekId, id: deepseekId, permissionMode: "auto" });
     assert.equal((await request(`/api/threads/${deepseekThread.id}/delete`, {})).status, 200);
     assert.ok(!deletedSessions.includes(deepseekId));
+
+    const piThread = await (await request("/api/threads", { projectId: alternate.project.id })).json() as Thread;
+    const sendPi = () => request("/api/turns", { ...handoffPrompt, threadId: piThread.id, provider: "pi" });
+    assert.match(await (await sendPi()).text(), /"status":"completed"/);
+    const piId = sessions.at(-1)!.id;
+    const piLinks = await (await request(`/api/threads/${piThread.id}/native-sessions`, {})).json() as NativeSessionLink[];
+    assert.equal(piLinks[0].provider, "pi");
+    assert.ok(piLinks[0].resumeCommand.includes(`pi --session '${join(storage, "provider-data", "pi", "sessions", piId)}'`));
+    assert.equal((await request(`/api/threads/${piThread.id}/delete`, {})).status, 200);
+    assert.ok(deletedSessions.includes(piId));
 
     const createdStandalone = await request("/api/threads", {});
     assert.equal(createdStandalone.status, 200);

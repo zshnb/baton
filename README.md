@@ -15,7 +15,7 @@
 <h3 align="center">在一条对话里，让多个 AI 编码助手接力协作。</h3>
 
 <p align="center">
-  面向 macOS 的本地 AI 编码桌面端。直连本机已登录的 Codex、Antigravity、Claude Code 与 DeepSeek Harness，<br />
+  面向 macOS 的本地 AI 编码桌面端。直连本机已登录的 Codex、Antigravity、Claude Code、DeepSeek Harness 与 Pi，<br />
   不转卖 Token，按每条消息自由切换模型，任意历史节点无损重跑并三方对比 Diff。
 </p>
 
@@ -36,7 +36,7 @@ Baton 用一套克制、轻量的原生桌面界面驱动你本机已安装并�
 ## 为什么选择 Baton
 
 - **复用你的现有订阅。** 不转卖 Token、不经第三方中转，直接通过本机官方 CLI 调用你已登录的账号与模型。
-- **同一会话，按消息换模型。** 不必在多个终端和客户端之间来回复制上下文；左下角切换或直接输入 `@codex`、`@agy`、`@claude`、`@deepseek`，前序对话与代码改动自动移交。
+- **同一会话，按消息换模型。** 不必在多个终端和客户端之间来回复制上下文；左下角切换或直接输入 `@codex`、`@agy`、`@claude`、`@deepseek`、`@pi`，前序对话与代码改动自动移交。
 - **无侵入 Git 检查点。** 每个本地轮次自动记录隐藏 Git 快照（`refs/baton/checkpoints/`），绝不污染你的提交历史与暂存区。
 - **先对比，再落地。** 在任意历史轮次重跑多个候选方案，先只读预览回复与改动、三方对比 Diff，确认满意后再点击 **Apply to workspace**。
 - **手改代码安全网。** 切换或回退分支前若检测到你在编辑器里手动改过代码，自动创建安全备份并提供一键恢复命令；重跑失败或中断自动回滚，不在工作区留下半成品。
@@ -52,7 +52,8 @@ Baton 用一套克制、轻量的原生桌面界面驱动你本机已安装并�
   <a href="https://developers.openai.com/codex/cli"><kbd><picture><source media="(prefers-color-scheme: dark)" srcset="docs/assets/icons/codex-dark.png" /><img src="docs/assets/icons/codex-light.png" alt="Codex" width="16" valign="middle" /></picture> Codex</kbd></a> &nbsp;
   <a href="https://antigravity.google/docs/getting-started?tab=cli"><kbd><img src="docs/assets/icons/antigravity.png" alt="Antigravity" width="16" valign="middle" /> Antigravity</kbd></a> &nbsp;
   <a href="https://docs.anthropic.com/en/docs/claude-code/overview"><kbd><img src="docs/assets/icons/claude.svg" alt="Claude Code" width="16" valign="middle" /> Claude Code</kbd></a> &nbsp;
-  <a href="https://github.com/deepseek-ai/deepseek-harness/blob/master/docs/user/guide/index.md"><kbd><img src="docs/assets/icons/deepseek.png" alt="DeepSeek Harness" width="16" valign="middle" /> DeepSeek Harness</kbd></a>
+  <a href="https://github.com/deepseek-ai/deepseek-harness/blob/master/docs/user/guide/index.md"><kbd><img src="docs/assets/icons/deepseek.png" alt="DeepSeek Harness" width="16" valign="middle" /> DeepSeek Harness</kbd></a> &nbsp;
+  <a href="https://pi.dev"><kbd><img src="docs/assets/icons/pi.svg" alt="Pi" width="16" valign="middle" /> Pi</kbd></a>
 </p>
 
 ---
@@ -65,7 +66,7 @@ Baton 用一套克制、轻量的原生桌面界面驱动你本机已安装并�
 
 ### 单会话跨模型接力
 
-在同一条对话里，每条消息都可以自由指定不同的 Provider、模型与推理强度，或直接用 `@codex`、`@agy`、`@claude`、`@deepseek` 快捷路由。切换模型时，Baton 自动移交前序对话与代码变更上下文。
+在同一条对话里，每条消息都可以自由指定不同的 Provider、模型与推理强度，或直接用 `@codex`、`@agy`、`@claude`、`@deepseek`、`@pi` 快捷路由。切换模型时，Baton 自动移交前序对话与代码变更上下文。
 
 </td>
 <td width="52%">
@@ -101,7 +102,7 @@ Baton 用一套克制、轻量的原生桌面界面驱动你本机已安装并�
 
 ### 透明执行、内联审批与实时介入
 
-流式查看思考过程（**Thinking**）、工具步骤与命令输出，权限审批与追问直接呈现在对话流中。运行中支持 **Steer**（向正在运行的 Codex 轮次即时补充指令），以及可配置的跟进排队模式（**Queue** / **Prefer Steer** / **Off**）。
+流式查看思考过程（**Thinking**）、工具步骤与命令输出，权限审批与追问直接呈现在对话流中。运行中支持 **Steer**（向正在运行的 Codex 或 Pi 轮次即时补充指令），以及可配置的跟进排队模式（**Queue** / **Prefer Steer** / **Off**）。
 
 </td>
 <td width="52%">
@@ -113,7 +114,7 @@ Baton 用一套克制、轻量的原生桌面界面驱动你本机已安装并�
 
 ### 本地 CLI 统一管理与隔离会话
 
-在 **Settings → Providers** 一站式启用、登录、检测连接与配置自定义 CLI 路径。四个编码助手都使用 Baton 专用目录保存会话。
+在 **Settings → Providers** 一站式启用、登录、检测连接与配置自定义 CLI 路径。各编码助手都使用 Baton 专用目录隔离会话。
 
 </td>
 <td width="52%">
@@ -162,6 +163,7 @@ Baton 用一套克制、轻量的原生桌面界面驱动你本机已安装并�
 | **Antigravity** | `agy` | 在 Baton **Settings → Providers → Antigravity** 中登录（支持个人 Google / Gemini Enterprise） | `@agy` |
 | **Claude Code** | `claude` | 使用本机 `claude` 登录状态，支持自定义 `~/.claude` 目录 | `@claude` |
 | **DeepSeek Harness** | `dsh` | 见下方安装与 API Key 配置 | `@deepseek` |
+| **Pi** | `pi` | 复用 `~/.pi/agent` 登录态与模型配置，见下方说明 | `@pi` |
 
 <details>
 <summary><strong>DeepSeek Harness 安装与配置说明</strong></summary>
@@ -178,12 +180,27 @@ npm install -g @deepseek-ai/dsh
 
 </details>
 
+<details>
+<summary><strong>Pi 安装与配置说明</strong></summary>
+
+使用 Node.js 安装官方 CLI：
+
+```sh
+npm install -g @earendil-works/pi-coding-agent
+```
+
+Pi 默认复用你本机 `~/.pi/agent` 中的认证（`pi auth login`）、自定义模型（`models.json`）、扩展与技能，同时将 Baton 对话会话隔离保存在 `~/.baton/provider-data/pi/sessions`。如需仅通过环境变量提供 API Key，也可在 `~/.baton/provider-data/pi/.env` 中配置后点击检查连接。
+
+如桌面端提示找不到 CLI，在终端运行 `command -v pi`，将输出的绝对路径填入 **Pi → CLI & Directories → CLI executable**。
+
+</details>
+
 ### 三步上手
 
 1. **连接你的编码助手**：点击侧栏左下角设置按钮（`⌘,`）进入 **Settings → Providers**，启用并连接你要使用的 Provider；如需指定路径可在 **CLI & Directories** 中自定义。
 2. **新建会话**：点击 **New thread**（`⌘N`）。发送第一条消息前，可以在输入框下方选择 **No project** 或已打开的项目。需要添加仓库时，点击 **Open project**（`⌘O`），也可以用 **Create scratch repo** 创建临时仓库。
 3. **接力、重跑与对比**：
-   - 发送消息前可以在左下角切换 Provider、模型与推理强度，也可以在消息开头输入 `@codex`、`@agy`、`@claude` 或 `@deepseek`，从输入框上方的列表选择模型。
+   - 发送消息前可以在左下角切换 Provider、模型与推理强度，也可以在消息开头输入 `@codex`、`@agy`、`@claude`、`@deepseek` 或 `@pi`，从输入框上方的列表选择模型。
    - 在项目会话的输入框里键入 `@` 和文件名或路径的片段，按 `↑` / `↓` 浏览建议，按 `Enter` 或 `Tab` 插入相对路径。
    - 点击每条回复旁的变更统计查看单轮 Diff，点击顶栏 **Changes** 查看整条活跃分支的累计改动。
    - 想换个思路试试？在任意历史轮次点 **Rerun**，完成后点 **Compare** 对比分歧，确认后一键 **Apply to workspace**。
@@ -209,7 +226,7 @@ npm install -g @deepseek-ai/dsh
 - **本地数据库**：项目、对话树与偏好设置保存在 `~/.baton/baton-m3.sqlite`（可通过环境变量 `BATON_DATA_DIR` 指定其他目录），各账号凭据仍由对应官方 CLI 自行管理。
 - **无侵入 Git 检查点**：快照保存于仓库隐藏引用 `refs/baton/checkpoints/`，不修改你的分支提交历史，切换时保留 Git 暂存区与 `.gitignore` 目录，遇到可能覆盖忽略文件的路径会自动停止。
 - **自动安全备份**：工作区存在未记录的手改内容时，切换分支前会自动备份至 `refs/baton/safety/`，通过提示里的恢复命令可将备份完整导出到新的临时目录。
-- **隔离会话目录**：Codex、Antigravity、Claude Code 和 DeepSeek 各自使用 Baton 专用目录。首次使用专用配置时可能需要在 **Settings → Providers** 重新登录或配置 API Key。升级后，原有 Baton 对话仍可查看和继续，旧的共享原生会话留在原来的目录。
+- **隔离会话目录**：Codex、Antigravity、Claude Code 和 DeepSeek 使用独立配置与会话目录；Pi 默认复用本机 `~/.pi/agent` 的登录态与模型配置，并将 Baton 会话隔离保存在 `~/.baton/provider-data/pi/sessions`。首次使用专用配置时可能需要在 **Settings → Providers** 重新登录或配置 API Key。升级后，原有 Baton 对话仍可查看和继续，旧的共享原生会话留在原来的目录。
 
 <details>
 <summary><strong>清理隔离会话目录</strong></summary>
@@ -220,6 +237,7 @@ npm install -g @deepseek-ai/dsh
 - Antigravity：`~/.baton/provider-data/antigravity`
 - Claude Code：`~/.baton/provider-data/claude`
 - DeepSeek：`~/.baton/provider-data/deepseek`
+- Pi：`~/.baton/provider-data/pi`
 
 如设置了 `BATON_DATA_DIR`，请在对应目录下查找 `provider-data`。移走整个目录会清除其中的设置和凭据，之后可能需要重新登录。Baton 自己的聊天记录保存在单独的 SQLite 数据库中，可以在应用内逐条删除。
 

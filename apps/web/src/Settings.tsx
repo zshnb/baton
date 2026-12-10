@@ -6,7 +6,7 @@ import { ArrowUpRight, Check, Download, Keyboard, Monitor, Plug, RefreshCw, X } 
 import { api } from "./client.ts";
 import { BatonMark, ProviderMark } from "./Conversation.tsx";
 const DesktopUpdates = lazy(() => import("./DesktopUpdates.tsx").then(({ DesktopUpdates }) => ({ default: DesktopUpdates })));
-import { Button, IconButton, RadioChoices, Select, Switch } from "./components/ui/Controls.tsx";
+import { Button, IconButton, Input, RadioChoices, Select, Switch } from "./components/ui/Controls.tsx";
 import { DesktopLink } from "./components/ui/DesktopLink.ts";
 import { Collapsible, Dialog, DialogClose } from "./components/ui/Overlays.tsx";
 import { useNotify } from "./components/ui/Feedback.tsx";
@@ -18,7 +18,7 @@ import { providerExecutable, providerIds as providers, providerName } from "./ty
 
 const queueOptions = [
   { value: "queue", label: "Queue", detail: "Send follow-ups in order after the current turn succeeds." },
-  { value: "steer", label: "Prefer Steer", detail: "Steer the running Codex turn when possible. Queue other follow-ups." },
+  { value: "steer", label: "Prefer Steer", detail: "Steer the running turn when supported. Queue other follow-ups." },
   { value: "off", label: "Off", detail: "Keep new follow-ups in the composer while a turn is running." },
 ] as const;
 const widthOptions = [
@@ -28,6 +28,7 @@ const widthOptions = [
 ] as const;
 const authNames: Record<string, string> = { chatgpt: "ChatGPT account", "claude.ai": "Claude account", apiKey: "API key",
   deepseekAccount: "DeepSeek account", deepseekLocal: "DeepSeek Harness configuration",
+  piLocal: "Pi local configuration",
   amazonBedrock: "Amazon Bedrock", gcp: "Google Cloud", local: "Local Antigravity account" };
 const accountTypes = [
   { value: "oauth-personal", label: "Personal Google Account" },
@@ -42,7 +43,7 @@ const sections = [
   { id: "updates", label: "Updates", Icon: Download },
 ] as const;
 type Section = typeof sections[number]["id"];
-const providerCli = { codex: "Codex app-server", antigravity: "Antigravity ACP", claude: "Claude Code CLI", deepseek: "DeepSeek Harness ACP" };
+const providerCli: Record<Provider, string> = { codex: "Codex app-server", antigravity: "Antigravity ACP", claude: "Claude Code CLI", deepseek: "DeepSeek Harness ACP", pi: "Pi Coding Agent RPC" };
 
 function connection(provider: Provider, settings?: ProviderSettings, status?: ProviderStatus, checking?: boolean, failure?: string) {
   if (!settings) return { label: "Loading settings", tone: "checking" };
@@ -52,7 +53,7 @@ function connection(provider: Provider, settings?: ProviderSettings, status?: Pr
   if (!status) return { label: "Not checked", tone: "checking" };
   if (!status.available) return { label: "CLI not found", tone: "error" };
   if (status.signedIn) return { label: "Connected", tone: "connected" };
-  return { label: provider === "deepseek" ? "API key not detected" : "Not signed in", tone: "warning" };
+  return { label: provider === "deepseek" ? "API key not detected" : provider === "pi" ? "No configured models" : "Not signed in", tone: "warning" };
 }
 
 function Shortcuts({ modifier }: { modifier: string }) {
@@ -94,11 +95,12 @@ export function Settings({ initialSection, close, onChanged, projectId, onModelV
   activeRuns: boolean;
 }) {
   const notify = useNotify();
-  const probeIds = useRef({ codex: 0, antigravity: 0, claude: 0, deepseek: 0 });
+  const probeIds = useRef<Record<Provider, number>>({ codex: 0, antigravity: 0, claude: 0, deepseek: 0, pi: 0 });
   const operation = useRef(false);
   const [section, setSection] = useState<Section>(initialSection);
   const [version, setVersion] = useState("");
   const [selectedProvider, setSelectedProvider] = useState<Provider>("codex");
+  const [modelFilter, setModelFilter] = useState("");
   const [data, setData] = useState<ProvidersResponse>();
   const [loadError, setLoadError] = useState("");
   const [drafts, setDrafts] = useState<Partial<Record<Provider, string>>>({});
@@ -369,7 +371,7 @@ export function Settings({ initialSection, close, onChanged, projectId, onModelV
           {providers.map((kind) => {
             const state = connection(kind, data?.[kind].settings, statuses[kind], checking[kind], probeErrors[kind]);
             return <button type="button" key={kind} data-provider={kind} aria-pressed={provider === kind}
-              aria-label={`${providerName[kind]}, ${state.label}`} disabled={!!pending} onClick={() => setSelectedProvider(kind)}>
+              aria-label={`${providerName[kind]}, ${state.label}`} disabled={!!pending} onClick={() => { setSelectedProvider(kind); setModelFilter(""); }}>
               <ProviderMark provider={kind} />{providerName[kind]}<i className="provider-dot" data-tone={state.tone} aria-hidden="true" />
               <small>{state.label}</small>
             </button>;
@@ -398,6 +400,7 @@ export function Settings({ initialSection, close, onChanged, projectId, onModelV
             <p className="settings-help">{connected && status?.authentication
               ? `${authNames[status.authentication.type] ?? status.authentication.type}${status.authentication.plan ? " · " + status.authentication.plan : ""}`
               : provider === "deepseek" ? "Set DEEPSEEK_API_KEY in the .env file in the session directory shown below."
+              : provider === "pi" ? "Run pi auth login, configure ~/.pi/agent/models.json, or add API keys to the .env file in the session directory shown below."
               : "Sign in to the separate profile Baton uses for this provider."}</p>
             {(probeErrors[provider] || status?.error) && <p className="provider-error" role="alert">{probeErrors[provider] || status?.error}</p>}
             {provider === "antigravity" && <div className="settings-account">
@@ -406,7 +409,7 @@ export function Settings({ initialSection, close, onChanged, projectId, onModelV
                 value={saved.googleMethod} options={accountTypes} disabled={blocked}
                 onChange={(googleMethod) => void persist({ googleMethod }, "instant")} />
             </div>}
-            {provider !== "deepseek" && (login?.status === "waiting" ? <div className="provider-waiting">
+            {provider !== "deepseek" && provider !== "pi" && (login?.status === "waiting" ? <div className="provider-waiting">
               <p role="status"><span className="working-dot" /> Finish sign-in in your browser.</p>
               <div className="provider-actions">
                 {login.url && <DesktopLink className="button primary" href={login.url}>Continue in browser <ArrowUpRight size={14} /></DesktopLink>}
@@ -424,20 +427,37 @@ export function Settings({ initialSection, close, onChanged, projectId, onModelV
           <section className="settings-card" aria-labelledby="conversation-models-heading">
             <div className="settings-card-head">
               <h3 id="conversation-models-heading">Conversation models</h3>
-              {!!hiddenModelIds.length && <Button variant="ghost" disabled={!!pending} onClick={() => void changeModelVisibility([])}>Show all</Button>}
+              <div className="settings-model-actions">
+                {!!status?.models.length && hiddenModelIds.length < status.models.length && status.models.length > 8 && (
+                  <Button variant="ghost" disabled={!!pending} onClick={() => void changeModelVisibility(status.models.map(({ id }) => id))}>Hide all</Button>
+                )}
+                {!!hiddenModelIds.length && <Button variant="ghost" disabled={!!pending} onClick={() => void changeModelVisibility([])}>Show all</Button>}
+              </div>
             </div>
             <p className="settings-help">Choose which models appear in the conversation. If none are shown, Baton uses the CLI’s default model.</p>
             {checking[provider] ? <p className="settings-help" role="status">Loading models…</p>
-              : status?.models.length ? <div className="settings-models" role="group" aria-labelledby="conversation-models-heading">
-                {status.models.map(({ id, label }) => <label key={id} className="settings-model">
-                  <input type="checkbox" checked={!hiddenModelIds.includes(id)} disabled={!!pending}
-                    onChange={(event) => void changeModelVisibility(event.currentTarget.checked
-                      ? hiddenModelIds.filter((hidden) => hidden !== id) : [...hiddenModelIds, id])} />
-                  <span>{label}</span>
-                </label>)}
-              </div> : <p className="settings-help">{saved.enabled ? "No models reported by the CLI." : "Enable this provider to load models."}</p>}
+              : status?.models.length ? (() => {
+                const query = modelFilter.trim().toLowerCase();
+                const filtered = query
+                  ? status.models.filter(({ id, label }) => label.toLowerCase().includes(query) || id.toLowerCase().includes(query))
+                  : status.models;
+                return <>
+                  {status.models.length > 8 && (
+                    <Input className="settings-model-filter" type="search" value={modelFilter} placeholder="Filter models…"
+                      aria-label="Filter models" onChange={(event) => setModelFilter(event.currentTarget.value)} />
+                  )}
+                  <div className="settings-models" role="group" aria-labelledby="conversation-models-heading">
+                    {filtered.length ? filtered.map(({ id, label }) => <label key={id} className="settings-model">
+                      <input type="checkbox" checked={!hiddenModelIds.includes(id)} disabled={!!pending}
+                        onChange={(event) => void changeModelVisibility(event.currentTarget.checked
+                          ? hiddenModelIds.filter((hidden) => hidden !== id) : [...hiddenModelIds, id])} />
+                      <span>{label}</span>
+                    </label>) : <p className="settings-help">No models match “{modelFilter.trim()}”.</p>}
+                  </div>
+                </>;
+              })() : <p className="settings-help">{saved.enabled ? "No models reported by the CLI." : "Enable this provider to load models."}</p>}
           </section>
-          <Collapsible className="settings-card settings-advanced" defaultOpen={!!saved.executable || dirty || (provider === "deepseek" && !connected)}
+          <Collapsible className="settings-card settings-advanced" defaultOpen={!!saved.executable || dirty || ((provider === "deepseek" || provider === "pi") && !connected)}
             label={<><strong>CLI &amp; Directories</strong><span>{draft ? "Custom executable" : "Using defaults"}</span></>}>
             <div className="settings-fields">
               <PathInput label="CLI executable" value={draft} placeholder={`Use ${providerExecutable[provider]} from PATH`}

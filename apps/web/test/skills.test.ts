@@ -55,6 +55,8 @@ test("scans provider-specific roots with symlinks, scope precedence, frontmatter
   await writeSkill(join(home, ".claude/skills"), "claude-only", "name: claude-only");
   await writeSkill(join(home, ".gemini/config/skills"), "agy-only", "name: agy-only");
   await writeSkill(join(home, ".dsh/skills"), "dsh-only", "name: dsh-only");
+  await writeSkill(join(home, ".pi/agent/skills"), "pi-only", "name: pi-only");
+  await writeSkill(join(project, ".pi/skills"), "pi-project", "name: pi-project");
   await writeSkill(join(home, ".agents/skills"), "shared", "name: shared");
   await symlink(dirname(selected), join(projectSkills, "linked"), "dir");
   await symlink(projectSkills, join(projectSkills, "loop"), "dir");
@@ -67,11 +69,12 @@ test("scans provider-specific roots with symlinks, scope precedence, frontmatter
   assert.equal((await search.search("codex", project, "scan code"))[0]?.name, "review-code");
   assert.equal((await search.search("codex", project, "system-skill"))[0]?.scope, "system");
   assert.deepEqual(await search.search("codex", project, "hidden"), []);
-  for (const [provider, name] of [["claude", "claude-only"], ["antigravity", "agy-only"], ["deepseek", "dsh-only"]] as const) {
+  for (const [provider, name] of [["claude", "claude-only"], ["antigravity", "agy-only"], ["deepseek", "dsh-only"], ["pi", "pi-only"]] as const) {
     assert.equal((await search.search(provider, undefined, name))[0]?.scope, "native");
     assert.equal((await search.search(provider, undefined, "shared"))[0]?.scope, "user");
     assert.deepEqual(await search.search(provider, undefined, "review-code"), []);
   }
+  assert.equal((await search.search("pi", project, "pi-project"))[0]?.scope, "project");
   await writeSkill(projectSkills, "new", "name: newly-added");
   assert.deepEqual(await search.search("codex", project, "newly-added"), []);
   search.invalidate(project);
@@ -99,7 +102,7 @@ test("serves skills to the local app, then resolves requests server-side and pre
     };
   }
   const service = createApi({ directory, drivers: {
-    codex: driver("codex"), claude: driver("claude"), antigravity: driver("antigravity"), deepseek: driver("deepseek"),
+    codex: driver("codex"), claude: driver("claude"), antigravity: driver("antigravity"), deepseek: driver("deepseek"), pi: driver("pi"),
   } });
   const server = createServer((req, res) => service.handle(req, res, () => res.writeHead(404).end()));
   server.listen(0, "127.0.0.1");

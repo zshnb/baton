@@ -1,7 +1,7 @@
 import { mkdirSync } from "node:fs";
 import { homedir } from "node:os";
 import { isAbsolute, join, resolve } from "node:path";
-import { AntigravityDriver, ClaudeDriver, CodexDriver, DeepSeekDriver, type HarnessDriver } from "@baton/harness";
+import { AntigravityDriver, ClaudeDriver, CodexDriver, DeepSeekDriver, PiDriver, type HarnessDriver } from "@baton/harness";
 import { z } from "zod";
 import { shellWord } from "../src/shell.ts";
 import type { NativeSessionLink, NativeSessionRecord, Provider, ProviderSettings } from "../src/types.ts";
@@ -41,6 +41,7 @@ export function configuredDriver(provider: Provider, settings: ProviderSettings,
   }
   if (provider === "claude") return new ClaudeDriver([settings.executable || "claude"], home);
   if (provider === "deepseek") return new DeepSeekDriver([settings.executable || "dsh", "--profile", "acp"], home);
+  if (provider === "pi") return new PiDriver([settings.executable || "pi", "--mode", "rpc"], home);
   if (!appDataDir) throw new Error("The Antigravity profile has no app data directory.");
   return new AntigravityDriver([
     settings.executable || "agy", "acp",
@@ -51,12 +52,14 @@ export function configuredDriver(provider: Provider, settings: ProviderSettings,
 
 export function nativeLink(session: NativeSessionRecord, settings: ProviderSettings, cwd: string): NativeSessionLink | undefined {
   const { nativeSessionId, provider } = session;
-  if (provider !== "claude" && provider !== "deepseek") return undefined;
+  if (provider !== "claude" && provider !== "deepseek" && provider !== "pi") return undefined;
   const { home } = savedLocation.parse(JSON.parse(session.profile));
   const executable = settings.executable ? shellWord(settings.executable) : providerExecutable[provider];
   const invoke = provider === "claude" ? `CLAUDE_CONFIG_DIR=${shellWord(home)} ${executable} --resume ${shellWord(nativeSessionId)}`
+    : provider === "pi" ? `${executable} --session ${shellWord(join(home, "sessions", nativeSessionId))}`
     : `DSH_HOME=${shellWord(home)} ${executable} --profile headless --session-id ${shellWord(nativeSessionId)} --permission-mode workspace-write -`;
   const profileNote = provider === "claude" ? "This command uses Baton’s Claude Code profile. CLI messages stay in the native transcript."
+    : provider === "pi" ? "This command opens Baton’s isolated Pi session. CLI messages stay in the native transcript."
     : "This command uses Baton’s DeepSeek profile. Enter a task and press Ctrl+D. CLI messages stay in the native transcript.";
   return {
     nativeSessionId, provider, resumeCommand: `cd ${shellWord(cwd)} && ${invoke}`,

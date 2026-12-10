@@ -26,7 +26,7 @@ process.env.PATH = [...new Set([
   ...versionBins(join(process.env.NVM_DIR || join(home, ".nvm"), "versions/node"), "bin"),
   ...versionBins(join(process.env.FNM_DIR || join(home, "Library/Application Support/fnm"), "node-versions"), "installation", "bin"),
   ...versionBins(join(home, ".local/share/fnm/node-versions"), "installation", "bin"),
-  join(home, ".local/bin"), join(home, "bin"), "/opt/homebrew/bin", "/usr/local/bin",
+  join(home, ".bun/bin"), join(home, ".local/bin"), join(home, "bin"), "/opt/homebrew/bin", "/usr/local/bin",
   "/usr/bin", "/bin", "/usr/sbin", "/sbin",
 ].filter(isAbsolute))].join(delimiter);
 

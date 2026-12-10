@@ -672,7 +672,7 @@ export function App() {
         if (cancelled) return;
         setCatalog((previous) => {
           const fallback = { enabled: true, models: [], available: false, signedIn: false };
-          return { ...(previous ?? { codex: fallback, antigravity: fallback, deepseek: fallback, claude: fallback }), [provider]: status };
+          return { ...(previous ?? { codex: fallback, antigravity: fallback, claude: fallback, deepseek: fallback, pi: fallback }), [provider]: status };
         });
         setLoadedProviders((previous) => ({ ...previous, [provider]: true }));
       }

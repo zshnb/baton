@@ -48,7 +48,9 @@ function ModelStatus({ provider, catalog, loading }: { provider: Provider; catal
   if (status?.enabled === false) return <p>Enable this provider in Settings.</p>;
   if (status?.enabled && (!status.available || !status.signedIn)) {
     return <p>{status.error || (status.available
-      ? provider === "deepseek" ? "Configure an API key in DeepSeek Harness." : "Sign in to the local CLI to load models."
+      ? provider === "deepseek" ? "Configure an API key in DeepSeek Harness."
+        : provider === "pi" ? "Configure a provider or API key in Pi."
+        : "Sign in to the local CLI to load models."
       : "The local CLI was unavailable.")}</p>;
   }
   return !status?.models.length ? <p>Uses the default model configured in the CLI.</p> : null;
@@ -362,7 +364,7 @@ export function Composer({ projectId, draft, setDraft, files, addFiles, removeFi
             {steerByDefault ? <Button variant="ghost" disabled={draftUnavailable || !permissionMode} onClick={submit}
               title="Queue this message for a new turn">Queue</Button>
               : steerTurn && <Button variant="ghost" disabled={draftUnavailable} onClick={steerTurn}
-                title="Send to the running Codex turn">Steer</Button>}
+                title="Send to the running turn">Steer</Button>}
             {stopTurn && <IconButton className="stop-turn" label="Stop turn" shortcut={<kbd>Esc</kbd>} aria-keyshortcuts="Escape"
               onClick={stopTurn}><Square size={12} fill="currentColor" /></IconButton>}
             <Tooltip text={queueBlocked ? "Queueing is unavailable" : sendLabel}><button className="send-button" type="submit"
