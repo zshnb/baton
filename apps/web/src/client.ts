@@ -19,6 +19,12 @@ export function apiUrl(path: string): string {
   return new URL(`api${path}`, document.baseURI).href;
 }
 
+export function threadImageUrl(threadId: string, src: string, turnId?: string): string {
+  const params = new URLSearchParams({ src });
+  if (turnId && !turnId.startsWith("pending:")) params.set("turnId", turnId);
+  return apiUrl(`/threads/${threadId}/image?${params}`);
+}
+
 async function request(path: string, options: RequestInit): Promise<Response> {
   const result = await fetch(apiUrl(path), options);
   if (result.ok) return result;

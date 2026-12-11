@@ -24,3 +24,36 @@ export function relativeProjectPath(path: string, workspacePath?: string): strin
   const prefix = workspacePath && workspacePath.replace(/\/$/, "") + "/";
   return prefix && path.startsWith(prefix) ? path.slice(prefix.length) : path.replace(/^(?:\.\/)+/, "");
 }
+
+export function isHttpsImageUrl(src: string): boolean {
+  const trimmed = src.trim();
+  if (!trimmed) return false;
+  try {
+    const url = new URL(trimmed.startsWith("//") ? `https:${trimmed}` : trimmed);
+    return url.protocol === "https:" && !url.username && !url.password && !!url.hostname;
+  } catch {
+    return false;
+  }
+}
+
+export function isHttpUrl(src: string): boolean {
+  const trimmed = src.trim();
+  if (!trimmed) return false;
+  try {
+    const url = new URL(trimmed.startsWith("//") ? `https:${trimmed}` : trimmed);
+    return (url.protocol === "http:" || url.protocol === "https:") && !url.username && !url.password && !!url.hostname;
+  } catch {
+    return false;
+  }
+}
+
+export function isWorkspaceFilePath(path: string, workspacePath?: string): boolean {
+  if (!path) return false;
+  if (!path.startsWith("/")) {
+    const normalized = path.replace(/^(?:\.\/)+/, "");
+    return normalized !== ".." && !normalized.startsWith("../");
+  }
+  if (!workspacePath) return false;
+  const prefix = workspacePath.replace(/\/$/, "") + "/";
+  return path.startsWith(prefix);
+}

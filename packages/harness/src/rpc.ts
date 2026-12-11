@@ -9,7 +9,7 @@ const reply = z.union([
   z.object({ id: wireId, error: z.object({ code: z.number(), message: z.string() }) }),
   z.object({ id: wireId, result: z.unknown().refine((value) => value !== undefined) }),
 ]);
-const maxFrameBytes = 16 * 1024 * 1024;
+const maxFrameBytes = 32 * 1024 * 1024;
 
 export type Params = z.infer<typeof record>;
 export type Command = readonly [executable: string, ...args: string[]];

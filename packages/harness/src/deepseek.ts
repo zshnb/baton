@@ -3,7 +3,7 @@ import { homedir, tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { z } from "zod";
 import { JsonlRpc, RpcError, type Command, type Params } from "./rpc.ts";
-import { acpContextUsage, formatTurnPrompt, NativeSessionUnavailableError, Session, type HarnessDriver, type HarnessSession, type PermissionMode, type Probe, type SessionOpenOptions, type TurnInput } from "./session.ts";
+import { acpContextUsage, extractImageBlocks, formatTurnPrompt, NativeSessionUnavailableError, Session, type HarnessDriver, type HarnessSession, type PermissionMode, type Probe, type SessionOpenOptions, type TurnInput } from "./session.ts";
 
 const option = z.object({ value: z.string(), name: z.string() });
 const configOption = z.object({
@@ -258,13 +258,17 @@ class DeepSeekSession extends Session {
       const usage = acpContextUsage.safeParse(update);
       if (usage.success) this.emit({ kind: "context_usage", usage: usage.data });
     } else if (update.sessionUpdate === "agent_message_chunk" || update.sessionUpdate === "agent_thought_chunk") {
-      const content = z.object({ type: z.string(), text: z.string().optional() }).parse(update.content);
+      const content = z.looseObject({ type: z.string(), text: z.string().optional() }).parse(update.content);
       if (content.type === "text" && content.text) {
         const kind = update.sessionUpdate === "agent_message_chunk" ? "assistant_text" : "reasoning";
         const id = typeof update.messageId === "string" ? update.messageId : undefined;
         const previous = this.#messageIds[kind];
         this.#messageIds[kind] = id;
         this.emit({ kind, text: id && previous && id !== previous ? "\n\n" + content.text : content.text });
+      } else if (update.sessionUpdate === "agent_message_chunk" && content.type === "image") {
+        for (const image of extractImageBlocks(content)) {
+          this.emit({ kind: "assistant_image", ...image, name: "generated-image" });
+        }
       }
     } else if (update.sessionUpdate === "tool_call" && typeof update.toolCallId === "string") {
       const title = typeof update.title === "string" ? update.title : undefined;
@@ -272,9 +276,13 @@ class DeepSeekSession extends Session {
       const kind = update.kind === "execute" || /^(bash|pwsh|powershell)$/i.test(title ?? "") ? "command"
         : update.kind === "edit" || /^(write|edit|apply_patch)$/i.test(title ?? "") ? "file_change" : "tool";
       this.emit({ kind, label: title || "DeepSeek tool", data: update.rawInput, activityId: update.toolCallId });
-    } else if (update.sessionUpdate === "tool_call_update" && typeof update.toolCallId === "string" &&
-      (update.status === "completed" || update.status === "failed")) {
-      this.#tools.delete(update.toolCallId);
+    } else if (update.sessionUpdate === "tool_call_update" && typeof update.toolCallId === "string") {
+      for (const image of extractImageBlocks(update.content)) {
+        this.emit({ kind: "assistant_image", ...image, name: "tool-image", activityId: update.toolCallId });
+      }
+      if (update.status === "completed" || update.status === "failed") {
+        this.#tools.delete(update.toolCallId);
+      }
     }
   }
 

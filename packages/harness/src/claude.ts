@@ -4,7 +4,7 @@ import { promisify } from "node:util";
 import { z } from "zod";
 import { JsonlRpc, type Command, type Params } from "./rpc.ts";
 import {
-  formatTurnPrompt, Session, type ApprovalDecision, type HarnessDriver, type HarnessSession,
+  extractImageBlocks, formatTurnPrompt, Session, type ApprovalDecision, type HarnessDriver, type HarnessSession,
   type LoginOptions, type PermissionMode, type Probe, type Quota, type TurnInput,
 } from "./session.ts";
 
@@ -291,11 +291,26 @@ class ClaudeTurn extends Session {
             if (text.startsWith(this.#streamed)) this.#text(text.slice(this.#streamed.length));
             this.#streamed = "";
           }
+        } else if (block.type === "image") {
+          for (const image of extractImageBlocks(block)) {
+            this.emit({ kind: "assistant_image", ...image, name: "generated-image" });
+          }
         } else if (block.type === "tool_use" && typeof block.name === "string") {
           const kind = block.name === "Bash" ? "command"
             : ["Edit", "Write", "NotebookEdit"].includes(block.name) ? "file_change" : "tool";
           const activityId = typeof block.id === "string" ? block.id : undefined;
           this.emit({ kind, label: block.name, data: block.input, activityId });
+        }
+      }
+    } else if (method === "user" && !params.error) {
+      const message = z.object({ content: z.array(envelope) }).safeParse(params.message);
+      if (message.success) {
+        for (const block of message.data.content) {
+          if (block.type !== "tool_result") continue;
+          const activityId = typeof block.tool_use_id === "string" ? block.tool_use_id : undefined;
+          for (const image of extractImageBlocks(block.content)) {
+            this.emit({ kind: "assistant_image", ...image, name: "tool-image", activityId });
+          }
         }
       }
     } else if (method === "result") {

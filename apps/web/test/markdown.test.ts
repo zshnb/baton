@@ -44,3 +44,36 @@ test("conversation Markdown renders project files and web links while filtering 
   assert.match(html, /<span>Unsafe<\/span>/);
   assert.doesNotMatch(html, /href="javascript:/);
 });
+
+test("conversation Markdown preserves local and https image sources while keeping replyMarkdown text-only", () => {
+  const sources: string[] = [];
+  const sample = [
+    "![Local](docs/shot.png)",
+    "![File](file:///tmp/my%20shot.png)",
+    "![Abs](/tmp/diagram.svg)",
+    "![Remote](https://example.com/banner.webp)",
+    "![Data](data:image/png;base64,AAAA)",
+    "![Script](javascript:alert(1))",
+  ].join("\n\n");
+  renderToStaticMarkup(createElement(Markdown, {
+    ...conversationMarkdown,
+    components: {
+      ...conversationMarkdown.components,
+      img: ({ src }) => {
+        sources.push(src ?? "");
+        return createElement("span");
+      },
+    },
+  }, sample));
+  assert.deepEqual(sources, [
+    "docs/shot.png",
+    "file:///tmp/my%20shot.png",
+    "/tmp/diagram.svg",
+    "https://example.com/banner.webp",
+    "",
+    "",
+  ]);
+
+  const releaseHtml = renderToStaticMarkup(createElement(Markdown, replyMarkdown, "![Preview](https://example.com/a.png)"));
+  assert.equal(releaseHtml, "<p><span>Preview</span></p>");
+});

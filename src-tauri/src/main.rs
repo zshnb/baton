@@ -201,6 +201,7 @@ fn setup(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
     }
     let prefix = format!("/{}/", endpoint.secret);
     let attachment_prefix = format!("{prefix}api/attachments/");
+    let image_prefix = format!("{prefix}api/images/");
     let page = format!("http://127.0.0.1:{}{}", endpoint.port, prefix).parse()?;
     let port = endpoint.port;
     let capability = CapabilityBuilder::new("desktop-workspace")
@@ -254,12 +255,12 @@ fn setup(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
         })
         .on_download(move |_, event| match event {
             DownloadEvent::Requested { url, .. } => {
+                let is_uuid = |id: &str| id.len() == 36 && id.bytes().all(|byte| byte.is_ascii_hexdigit() || byte == b'-');
                 url.scheme() == "http"
                     && url.host_str() == Some("127.0.0.1")
                     && url.port() == Some(port)
-                    && url.path().strip_prefix(&attachment_prefix).is_some_and(|id| {
-                        id.len() == 36 && id.bytes().all(|byte| byte.is_ascii_hexdigit() || byte == b'-')
-                    })
+                    && (url.path().strip_prefix(&attachment_prefix).is_some_and(is_uuid)
+                        || url.path().strip_prefix(&image_prefix).is_some_and(is_uuid))
             }
             _ => true,
         })

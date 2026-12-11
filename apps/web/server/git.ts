@@ -18,6 +18,54 @@ function git(cwd: string, args: string[], env = gitEnv, maxBuffer = 512 * 1024):
     .then(({ stdout }) => stdout);
 }
 
+function gitBuffer(cwd: string, args: string[], maxBuffer: number): Promise<Buffer> {
+  return exec("git", ["-c", "core.hooksPath=/dev/null", ...args], {
+    cwd, env: gitEnv, maxBuffer, timeout: 30_000, encoding: "buffer",
+  }).then(({ stdout }) => stdout);
+}
+
+export type CheckpointFileResult =
+  | { status: "ok"; data: Buffer }
+  | { status: "missing" | "symlink" | "too_large" };
+
+export async function readCheckpointFile(
+  cwd: string,
+  ref: string,
+  relPath: string,
+  maxBytes: number,
+): Promise<CheckpointFileResult> {
+  if (!relPath || relPath.startsWith("/") || relPath.includes("\0")) return { status: "missing" };
+  let listing: string;
+  try {
+    listing = await git(cwd, ["--literal-pathspecs", "ls-tree", "-z", ref, "--", relPath]);
+  } catch {
+    return { status: "missing" };
+  }
+  const entry = listing.split("\0").find(Boolean);
+  if (!entry) return { status: "missing" };
+  const match = /^(\d{6}) (\w+) ([0-9a-f]{40,64})\t([\s\S]+)$/.exec(entry);
+  if (!match || match[4] !== relPath) return { status: "missing" };
+  const [, mode, type, oid] = match;
+  if (mode === "120000") return { status: "symlink" };
+  if (type !== "blob" || (mode !== "100644" && mode !== "100755")) return { status: "missing" };
+  const size = Number((await git(cwd, ["cat-file", "-s", oid])).trim());
+  if (!Number.isFinite(size) || size > maxBytes) return { status: "too_large" };
+  const data = await gitBuffer(cwd, ["cat-file", "blob", oid], maxBytes + 1024);
+  return data.length > maxBytes ? { status: "too_large" } : { status: "ok", data };
+}
+
+export async function isIgnoredPath(cwd: string, relPath: string): Promise<boolean> {
+  if (!relPath || relPath.startsWith("/") || relPath.includes("\0")) return false;
+  try {
+    await exec("git", ["-c", "core.hooksPath=/dev/null", "--literal-pathspecs", "check-ignore", "-q", "--", relPath], {
+      cwd, env: gitEnv, timeout: 5_000,
+    });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 export async function locateProject(input: string) {
   let path: string;
   try {

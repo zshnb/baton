@@ -5,7 +5,7 @@ import { isAbsolute, join } from "node:path";
 import { createInterface } from "node:readline";
 import { z } from "zod";
 import { JsonlRpc, RpcError, type Command, type Params } from "./rpc.ts";
-import { formatTurnPrompt, NativeSessionActiveWriterError, NativeSessionReferencedError, NativeSessionUnavailableError, Session, type ContextUsage, type HarnessDriver, type HarnessSession, type HistoryItem, type LoginOptions, type Model, type PermissionMode, type Probe, type Quota, type SessionOpenOptions, type SkillReference, type TurnInput } from "./session.ts";
+import { decodeBase64Image, extractImageBlocks, formatTurnPrompt, NativeSessionActiveWriterError, NativeSessionReferencedError, NativeSessionUnavailableError, Session, stripImagePayloads, type ContextUsage, type HarnessDriver, type HarnessSession, type HistoryItem, type LoginOptions, type Model, type PermissionMode, type Probe, type Quota, type SessionOpenOptions, type SkillReference, type TurnInput } from "./session.ts";
 
 const thread = z.object({ thread: z.object({ id: z.string().min(1) }) });
 const status = z.object({
@@ -485,7 +485,28 @@ class HarnessSessionCodex extends Session {
         this.emit({ kind, label, commandId: item.id, commandFinished: method === "item/completed", data: { phase: method.split("/")[1], ...metadata } });
       } else {
         const activityId = typeof item.id === "string" ? item.id : undefined;
-        this.emit({ kind, label, data: { phase: method.split("/")[1], ...item }, activityId });
+        if (method === "item/completed") {
+          if (item.type === "imageGeneration" && typeof item.result === "string") {
+            const decoded = decodeBase64Image(item.result);
+            if (decoded) {
+              this.emit({
+                kind: "assistant_image",
+                data: decoded.data,
+                mimeType: decoded.mimeType,
+                name: "generated-image",
+                alt: typeof item.revisedPrompt === "string" ? item.revisedPrompt : undefined,
+                activityId,
+              });
+            }
+          } else if (item.result && typeof item.result === "object") {
+            const result = item.result as Record<string, unknown>;
+            for (const image of extractImageBlocks(result.content)) {
+              this.emit({ kind: "assistant_image", ...image, name: "tool-image", activityId });
+            }
+          }
+        }
+        const sanitized = stripImagePayloads(item) as Record<string, unknown>;
+        this.emit({ kind, label, data: { phase: method.split("/")[1], ...sanitized }, activityId });
       }
     }
   }

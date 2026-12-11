@@ -24,6 +24,83 @@ export class NativeSessionUnavailableError extends Error {}
 export class NativeSessionActiveWriterError extends Error {}
 export class NativeSessionReferencedError extends Error {}
 export type PromptImage = { mimeType: string; data: Uint8Array };
+export type AssistantImageData = { data: Uint8Array; mimeType?: string; name?: string; alt?: string };
+
+const maxEncodedOutputImageChars = 22 * 1024 * 1024;
+const maxDecodedOutputImageBytes = 15 * 1024 * 1024;
+
+export function decodeBase64Image(input: string): { data: Uint8Array; mimeType?: string } | undefined {
+  let raw = input.trim();
+  if (!raw || raw.length > maxEncodedOutputImageChars) return undefined;
+  let mimeType: string | undefined;
+  if (raw.startsWith("data:")) {
+    const match = /^data:([^;,]+);base64,([\s\S]+)$/i.exec(raw);
+    if (!match) return undefined;
+    mimeType = match[1].trim().toLowerCase();
+    raw = match[2];
+  }
+  const normalized = raw.replace(/\s+/g, "").replace(/-/g, "+").replace(/_/g, "/");
+  if (!normalized || normalized.length > maxEncodedOutputImageChars || !/^[A-Za-z0-9+/]+={0,2}$/.test(normalized)) {
+    return undefined;
+  }
+  const data = Buffer.from(normalized, "base64");
+  if (!data.length || data.length > maxDecodedOutputImageBytes) return undefined;
+  return { data, mimeType };
+}
+
+export function extractImageBlocks(content: unknown): AssistantImageData[] {
+  const list = Array.isArray(content) ? content : content && typeof content === "object" ? [content] : [];
+  const images: AssistantImageData[] = [];
+  for (const raw of list) {
+    if (!raw || typeof raw !== "object") continue;
+    const entry = raw as Record<string, unknown>;
+    const block = entry.type === "content" && entry.content && typeof entry.content === "object"
+      ? entry.content as Record<string, unknown>
+      : entry;
+    if (block.type !== "image") continue;
+    let encoded: string | undefined;
+    let mimeType: string | undefined;
+    if (typeof block.data === "string") {
+      encoded = block.data;
+      mimeType = typeof block.mimeType === "string" ? block.mimeType : typeof block.media_type === "string" ? block.media_type : undefined;
+    } else if (block.source && typeof block.source === "object") {
+      const source = block.source as Record<string, unknown>;
+      if (source.type === "base64" && typeof source.data === "string") {
+        encoded = source.data;
+        mimeType = typeof source.media_type === "string" ? source.media_type : typeof source.mimeType === "string" ? source.mimeType : undefined;
+      }
+    }
+    if (!encoded) continue;
+    const decoded = decodeBase64Image(encoded);
+    if (!decoded) continue;
+    images.push({
+      data: decoded.data,
+      mimeType: mimeType ?? decoded.mimeType,
+      alt: typeof block.alt === "string" ? block.alt : undefined,
+    });
+  }
+  return images;
+}
+
+export function stripImagePayloads(value: unknown, depth = 0): unknown {
+  if (depth > 6 || !value || typeof value !== "object") return value;
+  if (Array.isArray(value)) return value.map((item) => stripImagePayloads(item, depth + 1));
+  const record = value as Record<string, unknown>;
+  const out: Record<string, unknown> = {};
+  const isImageBlock = record.type === "image";
+  const isBase64Source = record.type === "base64";
+  const isImageGen = record.type === "imageGeneration";
+  for (const [key, entry] of Object.entries(record)) {
+    if ((isImageBlock || isBase64Source) && key === "data" && typeof entry === "string" && entry.length > 0) {
+      out[key] = "[image data omitted]";
+    } else if (isImageGen && key === "result" && typeof entry === "string" && entry.length > 0) {
+      out[key] = "[image data omitted]";
+    } else {
+      out[key] = stripImagePayloads(entry, depth + 1);
+    }
+  }
+  return out;
+}
 export type SkillReference = { name: string; path: string };
 export type TurnInput = { prompt: string; inlineContext?: string; images?: PromptImage[]; skills?: SkillReference[] };
 export function formatTurnPrompt({ prompt, inlineContext, images }: TurnInput): string {
@@ -50,6 +127,7 @@ type Done = {
 };
 export type TurnEvent =
   | { kind: "assistant_text" | "reasoning"; text: string }
+  | ({ kind: "assistant_image"; activityId?: string } & AssistantImageData)
   | { kind: "quota"; quota: Quota }
   | { kind: "context_usage"; usage: ContextUsage }
   | { kind: "command" | "file_change" | "tool" | "plan"; label: string; data: unknown; activityId?: string; commandId?: string; commandFinished?: boolean }

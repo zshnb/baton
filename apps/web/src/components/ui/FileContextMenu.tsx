@@ -1,18 +1,20 @@
 import { ContextMenu } from "@base-ui/react/context-menu";
 import { isTauri } from "@tauri-apps/api/core";
-import { Copy, ExternalLink, FolderOpen, GitCompareArrows } from "lucide-react";
+import { Copy, ExternalLink, Eye, FolderOpen, GitCompareArrows } from "lucide-react";
 import { useState, type ReactElement } from "react";
 import { api } from "../../client.ts";
 import { projectFileHref, projectFileLocation, relativeProjectPath } from "../../links.ts";
 import { Tooltip } from "./Controls.tsx";
 import { useCopy, useNotify } from "./Feedback.tsx";
 
-export function FileContextMenu({ threadId, file, workspacePath, tooltip, deleted, viewDiff, findViewDiff, children }: {
+export function FileContextMenu({ threadId, file, workspacePath, tooltip, deleted, inProject = true, previewImage, viewDiff, findViewDiff, children }: {
   threadId: string;
   file: { path: string } | { href: string };
   workspacePath?: string;
   tooltip?: string;
   deleted?: boolean;
+  inProject?: boolean;
+  previewImage?: () => void;
   viewDiff?: () => void;
   findViewDiff?: () => (() => void) | undefined;
   children: ReactElement;
@@ -43,10 +45,13 @@ export function FileContextMenu({ threadId, file, workspacePath, tooltip, delete
     <ContextMenu.Portal>
       <ContextMenu.Positioner className="ui-positioner file-menu-positioner" sideOffset={3} collisionPadding={8}>
         <ContextMenu.Popup className="ui-floating file-menu" aria-label="File actions">
-          {desktop && !deleted && <ContextMenu.Item className="file-menu-item" onClick={() => run("open")}>
+          {previewImage && !deleted && <ContextMenu.Item className="file-menu-item" onClick={previewImage}>
+            <Eye size={15} aria-hidden="true" /> Preview image
+          </ContextMenu.Item>}
+          {desktop && inProject && !deleted && <ContextMenu.Item className="file-menu-item" onClick={() => run("open")}>
             <ExternalLink size={15} aria-hidden="true" /> Open file
           </ContextMenu.Item>}
-          {finder && !deleted && <ContextMenu.Item className="file-menu-item" onClick={() => run("reveal")}>
+          {finder && inProject && !deleted && <ContextMenu.Item className="file-menu-item" onClick={() => run("reveal")}>
             <FolderOpen size={15} aria-hidden="true" /> Show in Finder
           </ContextMenu.Item>}
           <ContextMenu.Item className="file-menu-item" onClick={() => void copy(copyPath, "Path copied")}>

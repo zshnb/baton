@@ -1,5 +1,5 @@
 import type { ContextUsage, HarnessDriver, Probe, TurnEvent } from "@baton/harness";
-import type { ImageType } from "./images.ts";
+import type { DisplayImageType, ImageType } from "./images.ts";
 
 export type Provider = HarnessDriver["kind"];
 export const providerIds = ["codex", "antigravity", "claude", "deepseek", "pi"] as const satisfies readonly Provider[];
@@ -41,6 +41,7 @@ export const maxCommandTail = 16_384;
 export type SteeredMessage = { id: string; prompt: string; createdAt: number; answerOffset?: number };
 export type Interaction = Extract<TurnEvent, { kind: "approval" | "question" }>;
 export type ImageAttachment = { id: string; name: string; mimeType: ImageType };
+export type AssistantImage = { id: string; name: string; mimeType: DisplayImageType; alt?: string };
 export type FileAttachment = { id: string; name: string };
 export type TurnVariantSummary = Pick<Turn, "id" | "provider" | "modelLabel" | "status"> & {
   additions: number; deletions: number; applied: boolean; canApply: boolean; canCompare: boolean;
@@ -68,6 +69,7 @@ export type Turn = {
   modelLabel: string;
   prompt: string;
   images?: ImageAttachment[];
+  assistantImages?: AssistantImage[];
   attachments?: FileAttachment[];
   answer: string;
   contextUsage?: ContextUsage;
@@ -103,6 +105,7 @@ export type StreamMessage =
   | { type: "history"; turns: Turn[] }
   | { type: "turn"; turn: Turn }
   | { type: "text"; text: string }
+  | { type: "assistant_image"; image: AssistantImage }
   | { type: "reasoning"; text: string }
   | { type: "context_usage"; usage: ContextUsage }
   | { type: "preparing"; startedAt: number }

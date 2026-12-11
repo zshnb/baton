@@ -20,5 +20,5 @@ export const replyMarkdown = {
 
 export const conversationMarkdown = {
   ...replyMarkdown,
-  urlTransform: (url, key) => key === "href" && isProjectFileLink(url) ? url : defaultUrlTransform(url),
+  urlTransform: (url, key) => (key === "href" || key === "src") && isProjectFileLink(url) ? url : defaultUrlTransform(url),
 } satisfies Options;

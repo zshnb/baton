@@ -4,7 +4,7 @@ import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "nod
 import { z } from "zod";
 import { JsonlRpc, type Command, type Params } from "./rpc.ts";
 import {
-  formatTurnPrompt, NativeSessionUnavailableError, Session,
+  extractImageBlocks, formatTurnPrompt, NativeSessionUnavailableError, Session,
   type HarnessDriver, type HarnessSession, type Model, type PermissionMode, type Probe, type TurnInput,
 } from "./session.ts";
 
@@ -556,6 +556,9 @@ class PiSession extends Session {
         const thinking = extractThinkingText(parsed.data.content);
         if (thinking) this.emit({ kind: "reasoning", text: thinking });
       }
+      for (const image of extractImageBlocks(parsed.data.content)) {
+        this.emit({ kind: "assistant_image", ...image, name: "generated-image" });
+      }
       return;
     }
     if (method === "tool_execution_start") {
@@ -605,6 +608,9 @@ class PiSession extends Session {
       }).safeParse(params);
       if (!parsed.success) return;
       const { toolCallId, toolName, result, isError } = parsed.data;
+      for (const image of extractImageBlocks(result?.content)) {
+        this.emit({ kind: "assistant_image", ...image, name: "tool-image", activityId: toolCallId });
+      }
       if (toolName === "bash" || toolName === "powershell") {
         const finalText = extractContentText(result?.content);
         const previous = this.#toolOutput.get(toolCallId) ?? "";

@@ -7,7 +7,7 @@ import { gt, parse as parseVersion } from "semver";
 import { z } from "zod";
 import { NativeSessionActiveWriterError, NativeSessionReferencedError, NativeSessionUnavailableError, type HarnessDriver, type HarnessSession, type HistoryItem, type PermissionMode, type Quota } from "@baton/harness";
 import { maxAttachmentBytes, maxAttachments } from "../src/attachments.ts";
-import { imageTypes, maxImageBytes, maxImages, type ImageType } from "../src/images.ts";
+import { imageTypes, maxImageBytes, maxImages, maxPreviewImageBytes, type DisplayImageType, type ImageType } from "../src/images.ts";
 import { isProjectFileLink } from "../src/links.ts";
 import { fileSearchQueryLimit, skillSearchQueryLimit } from "../src/mentions.ts";
 import type { Catalog, Interaction, LoginState, NativeSessionRecord, Project, ProjectDeletion, Provider, ProviderStatus, PublicRelease, StreamMessage, Thread, ThreadView, Turn, WorkspaceChange } from "../src/types.ts";
@@ -17,6 +17,7 @@ import { CommandOutputHub } from "./command-output.ts";
 import { attachmentName, stageAttachments } from "./attachments.ts";
 import { ProjectFileSearch } from "./file-search.ts";
 import { currentBranch, changesBetween, checkpointTree, deleteCheckpoints, deleteThreadCheckpoints, gitCheckouts, locateProject, restoreCheckpoint, saveCheckpoint, saveSafetyCheckpoint, scratchProject, snapshot } from "./git.ts";
+import { loadThreadImage, sendImageResponse, sniffDisplayImageType } from "./images.ts";
 import { externalLink, openProjectFile, openProjectFolder, resolveProjectFile, resolveWorkspaceFile, revealProjectFile } from "./links.ts";
 import { configuredDriver, defaultProviderSettings, modelVisibility, nativeLink, providerConfig, providerConnection, providerDirectory, providerId, providerProfile } from "./providers.ts";
 import { SkillSearch } from "./skills.ts";
@@ -61,6 +62,7 @@ type Active = {
   projectId: string;
   threadId: string;
   provider: Provider;
+  turn: Turn;
   session?: HarnessSession;
   steer?: (prompt: string) => Promise<void>;
   steering?: Promise<void>;
@@ -216,17 +218,30 @@ function errorMessage(error: unknown): string {
   return (error instanceof Error ? error.message : String(error)).slice(0, 1_000);
 }
 
+const displayImageExtensionByMime: Record<DisplayImageType, string> = {
+  "image/png": "png",
+  "image/jpeg": "jpg",
+  "image/webp": "webp",
+  "image/gif": "gif",
+  "image/avif": "avif",
+  "image/bmp": "bmp",
+  "image/x-icon": "ico",
+  "image/svg+xml": "svg",
+};
+
 function historyItems(turns: Turn[], fullReplyId?: string): HistoryItem[] {
   return turns.slice(-12).flatMap((turn) => {
     const files = turn.changes.slice(0, 12).map((change) =>
       `${change.path} (+${change.additions}/-${change.deletions})`);
     const steers = turn.steers?.map(({ prompt }) => prompt).join("\n").slice(-4_000);
     const reply = turn.id === fullReplyId ? turn.answer : turn.answer.slice(-4_000);
+    const assistantText = [reply, turn.assistantImages?.length ? "[Images were generated in this turn.]" : ""]
+      .filter(Boolean).join("\n");
     return [
       { role: "user", text: turn.prompt.slice(0, 4_000) + (turn.images?.length ? "\n[Images were attached to this message.]" : "")
         + (turn.attachments?.length ? "\n[Files attached to this message: " + turn.attachments.map(({ name }) => name).join(", ") + ".]" : "")
         + (steers ? `\nAdditional instructions sent during the turn:\n${steers}` : "") },
-      { role: "assistant", text: reply || "Turn completed." },
+      { role: "assistant", text: assistantText || "Turn completed." },
       ...(files.length ? [{ role: "user" as const, text: `Git changes from that turn: ${files.join(", ")}` }] : []),
     ];
   });
@@ -730,7 +745,7 @@ export function createApi(options: {
       createdAt: Date.now(), completedAt: null,
     };
     const run: Active = {
-      projectId: project.id, threadId: thread.id, provider: input.provider, signal: new AbortController(),
+      projectId: project.id, threadId: thread.id, provider: input.provider, turn, signal: new AbortController(),
       pending: new Map(), done: Promise.withResolvers(),
       send(event) {
         if (!res.destroyed && !res.writableEnded) res.write(JSON.stringify(event) + "\n");
@@ -922,6 +937,21 @@ export function createApi(options: {
             turn.answer += text;
             run.send({ type: "text", text });
           }
+        } else if (event.kind === "assistant_image") {
+          const count = turn.assistantImages?.length ?? 0;
+          if (count < 16 && event.data.byteLength <= maxPreviewImageBytes) {
+            const mimeType = sniffDisplayImageType(event.data);
+            if (mimeType) {
+              const ext = displayImageExtensionByMime[mimeType];
+              const base = attachmentName(event.name || "generated-image");
+              const name = /\.[a-z0-9]+$/i.test(base) ? base : `${base}-${count + 1}.${ext}`;
+              const alt = event.alt?.trim().slice(0, 2_000) || undefined;
+              const image = { id: randomUUID(), name, mimeType, ...(alt ? { alt } : {}) };
+              store.saveAssistantImage(turn.id, { ...image, data: event.data });
+              (turn.assistantImages ??= []).push(image);
+              run.send({ type: "assistant_image", image });
+            }
+          }
         } else if (event.kind === "reasoning") {
           const text = event.text.slice(0, 64_000 - (turn.reasoning?.length ?? 0));
           if (text) {
@@ -1051,6 +1081,12 @@ export function createApi(options: {
     const url = new URL(req.url!, `http://${host}`);
     const path = url.pathname.split("/").filter(Boolean);
     const localRequest = req.headers["x-baton"] === "1" && (!req.headers.origin || req.headers.origin === `http://${host}`);
+    const assertSameOriginImageRequest = () => {
+      const site = req.headers["sec-fetch-site"];
+      if (typeof site === "string" && site !== "same-origin" && site !== "none") {
+        throw new HttpError(403, "Cross-site image requests are not allowed.");
+      }
+    };
     if (req.method === "GET") {
       if (url.pathname === "/api/skills") {
         if (!localRequest) throw new HttpError(403, "This request must come from the local Baton app.");
@@ -1147,13 +1183,24 @@ export function createApi(options: {
       if (url.pathname === "/api/queue-mode") return json(res, { queueMode: store.queueMode() });
       if (url.pathname === "/api/conversation-width") return json(res, { conversationWidth: store.conversationWidth() });
       if (path[1] === "images" && path.length === 3) {
+        assertSameOriginImageRequest();
         const image = store.image(z.uuid().parse(path[2]));
         if (!image) throw new HttpError(404, "Image not found.");
-        res.writeHead(200, {
-          "Content-Type": image.mimeType, "Content-Length": image.data.length, "Cache-Control": "private, max-age=31536000, immutable",
-          "X-Content-Type-Options": "nosniff", "Cross-Origin-Resource-Policy": "same-origin",
+        const download = url.searchParams.get("download") === "1";
+        sendImageResponse(res, image.data, image.mimeType, {
+          immutable: !download,
+          ...(download ? { downloadName: image.name } : {}),
         });
-        res.end(image.data);
+        return;
+      }
+      if (path[1] === "attachments" && path.length === 4 && path[3] === "preview") {
+        assertSameOriginImageRequest();
+        const file = store.attachment(z.uuid().parse(path[2]));
+        if (!file) throw new HttpError(404, "Attachment not found.");
+        if (file.data.length > maxPreviewImageBytes) throw new HttpError(413, "Image is too large to preview.");
+        const mimeType = sniffDisplayImageType(file.data);
+        if (!mimeType) throw new HttpError(415, "Attachment is not a supported image.");
+        sendImageResponse(res, file.data, mimeType, { immutable: true });
         return;
       }
       if (path[1] === "attachments" && path.length === 3) {
@@ -1186,6 +1233,48 @@ export function createApi(options: {
         }
         if (path.length === 4 && path[3] === "quota") return json(res, await providerQuota(provider));
         if (path[3] === "login") return json(res, login(provider));
+      }
+      if (path[1] === "threads" && path.length === 4 && path[3] === "image") {
+        assertSameOriginImageRequest();
+        const threadId = z.uuid().parse(path[2]);
+        const { src, turnId } = z.object({
+          src: z.string().min(1).max(4096),
+          turnId: z.uuid().optional(),
+        }).parse({
+          src: url.searchParams.get("src") ?? "",
+          turnId: url.searchParams.get("turnId") ?? undefined,
+        });
+        const { project } = projectsThread(threadId);
+        let turn: Turn | undefined;
+        let turnOnActiveBranch: boolean | undefined;
+        if (turnId) {
+          const running = active.get(turnId);
+          if (running && running.threadId === threadId) {
+            turn = running.turn;
+            turnOnActiveBranch = true;
+          } else {
+            const saved = store.turn(turnId);
+            if (!saved || saved.threadId !== threadId) throw new HttpError(404, "Turn not found in this thread.");
+            turn = saved;
+            turnOnActiveBranch = store.turns(threadId).some(({ id }) => id === saved.id);
+          }
+        }
+        const activeTurns = [...active.values()].filter((run) => run.threadId === threadId).map((run) => run.turn);
+        const referenceTurns = turn ? [turn] : [...activeTurns, ...store.turns(threadId)];
+        const result = await loadThreadImage({
+          projectPath: project.path,
+          src,
+          turn,
+          turnOnActiveBranch,
+          referenceTurns,
+        });
+        if (result.status !== "ok") {
+          if (result.status === "too_large") throw new HttpError(413, "Image is too large to display.");
+          if (result.status === "unsupported") throw new HttpError(415, "File is not a supported image.");
+          throw new HttpError(404, "Image not found.");
+        }
+        sendImageResponse(res, result.data, result.mimeType, { immutable: result.immutable });
+        return;
       }
       if (path[1] === "threads" && path[2]) {
         const { thread, project } = projectsThread(path[2]);

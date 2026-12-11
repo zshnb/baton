@@ -1,19 +1,22 @@
-import { Fragment, lazy, memo, Suspense, useCallback, useEffect, useDeferredValue, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { Fragment, lazy, memo, Suspense, useCallback, useEffect, useDeferredValue, useId, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { Component, createContext, useContext, type ReactNode } from "react";
 import Markdown from "react-markdown";
 import type { Components } from "react-markdown";
-import { ArrowDown, Check, ChevronDown, ChevronUp, X, CircleHelp, Copy, FileCode2, GitCompareArrows, ListChecks, LoaderCircle, Pi, ShieldAlert, Terminal, Wrench } from "lucide-react";
+import { ArrowDown, Check, ChevronDown, ChevronUp, X, CircleHelp, Copy, FileCode2, GitCompareArrows, ImageOff, ListChecks, LoaderCircle, Pi, RotateCw, ShieldAlert, Terminal, Wrench } from "lucide-react";
 import { Button, IconButton, Input, RadioChoices, Select } from "./components/ui/Controls.tsx";
 import { DesktopLink } from "./components/ui/DesktopLink.ts";
+import { FileContextMenu } from "./components/ui/FileContextMenu.tsx";
 import { ChangedFileRow, FileAttachmentCard, FileChip, type FileLocation } from "./components/ui/FilePresentation.tsx";
-import { Collapsible, Dialog, DialogClose } from "./components/ui/Overlays.tsx";
+import { ImageViewer, type ViewerImage } from "./components/ui/ImageViewer.tsx";
+import { Collapsible } from "./components/ui/Overlays.tsx";
 import { useCopy } from "./components/ui/Feedback.tsx";
-import { apiUrl, streamCommandOutput } from "./client.ts";
+import { apiUrl, streamCommandOutput, threadImageUrl } from "./client.ts";
 import type { CommandOutput, Interaction, Provider, Turn } from "./types.ts";
 import { providerIds, providerName } from "./types.ts";
 import { Stat, totals } from "./diff-stats.tsx";
+import { imageMimeTypeForName, isDisplayImagePath } from "./images.ts";
 import { conversationMarkdown } from "./markdown.ts";
-import { isProjectFileLink, projectFileHref, projectFileLocation, relativeProjectPath } from "./links.ts";
+import { isHttpUrl, isHttpsImageUrl, isProjectFileLink, isWorkspaceFilePath, projectFileHref, projectFileLocation, relativeProjectPath } from "./links.ts";
 import { messageFileMentions, providerMention } from "./mentions.ts";
 import { stepFilePaths } from "./activity-files.ts";
 import { turnReplySections } from "./turn-reply.ts";
@@ -104,6 +107,50 @@ const activityIcon = { tool: Wrench, command: Terminal, file_change: FileCode2, 
 const clock = new Intl.DateTimeFormat(undefined, { hour: "numeric", minute: "2-digit" });
 
 const StreamingMarkdown = createContext(false);
+const InsideLink = createContext(false);
+
+type HastNode = { type?: string; tagName?: string; children?: unknown[] };
+function hasImageChild(node?: HastNode): boolean {
+  if (!node?.children) return false;
+  for (const child of node.children) {
+    if (!child || typeof child !== "object") continue;
+    const element = child as HastNode;
+    if (element.type === "element" && element.tagName === "img") return true;
+    if (hasImageChild(element)) return true;
+  }
+  return false;
+}
+
+function remoteImageName(url: string): string {
+  try {
+    const segment = new URL(url).pathname.split("/").filter(Boolean).at(-1);
+    return segment ? decodeURIComponent(segment) : "Image";
+  } catch {
+    return "Image";
+  }
+}
+
+function buildLocalViewerImage(options: {
+  src: string;
+  path: string;
+  threadId: string;
+  turnId: string;
+  workspacePath?: string;
+  alt?: string;
+  title?: string;
+}): ViewerImage {
+  const inProject = isWorkspaceFilePath(options.path, options.workspacePath);
+  const displayPath = inProject ? relativeProjectPath(options.path, options.workspacePath) : options.path;
+  const name = displayPath.split("/").at(-1) || options.alt || "Image";
+  return {
+    src: threadImageUrl(options.threadId, options.src, options.turnId),
+    name,
+    alt: options.alt || options.title,
+    mimeType: imageMimeTypeForName(displayPath),
+    copyPath: displayPath,
+    ...(inProject ? { projectFile: { threadId: options.threadId, path: displayPath } } : {}),
+  };
+}
 
 const ParsedMarkdown = memo(function ParsedMarkdown({ text, components, prefix }: { text: string; components: Components; prefix: string }) {
   return <Markdown {...conversationMarkdown} components={components} remarkRehypeOptions={{ clobberPrefix: prefix }}>{text}</Markdown>;
@@ -176,17 +223,179 @@ function CodeCard({ source, language, children }: { source: string; language: st
   </div>;
 }
 
-function ImageAttachment({ src, name, loading }: { src: string; name: string; loading?: "lazy" }) {
-  const [open, setOpen] = useState(false);
-  return <>
-    <button type="button" className="attachment-preview" onClick={() => setOpen(true)} aria-label={`Preview ${name}`}>
-      <img src={src} alt={name} loading={loading} />
+function ImageThumbnail({ src, name, loading, onOpen, onError }: {
+  src: string; name: string; loading?: "lazy"; onOpen: () => void; onError?: () => void;
+}) {
+  return (
+    <button type="button" className="attachment-preview" onClick={onOpen} aria-label={`Preview ${name}`}>
+      <img src={src} alt={name} loading={loading} onError={onError} />
     </button>
-    {open && <Dialog className="image-dialog" title={name} close={() => setOpen(false)}>
-      <DialogClose render={<IconButton label="Close image preview"><X size={18} /></IconButton>} />
-      <img src={src} alt={name} />
-    </Dialog>}
-  </>;
+  );
+}
+
+function MarkdownImage({ src, alt, title, threadId, turnId, workspacePath, registerImage, openGallery, findViewDiff }: {
+  src?: string;
+  alt?: string;
+  title?: string;
+  threadId: string;
+  turnId: string;
+  workspacePath?: string;
+  registerImage: (key: string, image: ViewerImage | null) => void;
+  openGallery: (key: string, fallback: ViewerImage) => void;
+  findViewDiff: (path: string) => (() => void) | undefined;
+}) {
+  const streaming = useContext(StreamingMarkdown);
+  const insideLink = useContext(InsideLink);
+  const galleryKey = useId();
+  const [status, setStatus] = useState<"loading" | "loaded" | "error">("loading");
+  const [retry, setRetry] = useState(0);
+  const imageRef = useRef<HTMLImageElement>(null);
+  const wasStreaming = useRef(streaming);
+
+  const trimmed = src?.trim() ?? "";
+  const isRemote = isHttpsImageUrl(trimmed);
+  const isLocal = !isRemote && isProjectFileLink(trimmed);
+  const isPlainHttp = !isRemote && !isLocal && isHttpUrl(trimmed);
+
+  const resolved = useMemo(() => {
+    if (isRemote) {
+      const url = trimmed.startsWith("//") ? `https:${trimmed}` : trimmed;
+      const name = remoteImageName(url);
+      const viewer: ViewerImage = { src: url, name, alt: alt || title, externalUrl: url };
+      return { kind: "remote" as const, url, name, viewer, deferLoad: false, inProject: false, displayPath: url };
+    }
+    if (isLocal) {
+      const { path } = projectFileLocation(trimmed);
+      if (!path) return null;
+      const inProject = isWorkspaceFilePath(path, workspacePath);
+      const displayPath = inProject ? relativeProjectPath(path, workspacePath) : path;
+      const viewer = buildLocalViewerImage({ src: trimmed, path, threadId, turnId, workspacePath, alt, title });
+      const deferLoad = streaming && !isDisplayImagePath(path);
+      return { kind: "local" as const, url: viewer.src, name: viewer.name, viewer, deferLoad, inProject, displayPath };
+    }
+    return null;
+  }, [alt, isLocal, isRemote, streaming, threadId, title, trimmed, turnId, workspacePath]);
+
+  const url = resolved?.url ?? "";
+  useEffect(() => {
+    setStatus("loading");
+    setRetry(0);
+  }, [url]);
+
+  useEffect(() => {
+    const finishedStreaming = wasStreaming.current && !streaming;
+    wasStreaming.current = streaming;
+    if (finishedStreaming && status === "error") {
+      setStatus("loading");
+      setRetry((value) => value + 1);
+    }
+  }, [streaming, status]);
+
+  useLayoutEffect(() => {
+    const element = imageRef.current;
+    if (!element || !element.complete) return;
+    if (element.naturalWidth > 0) setStatus("loaded");
+  }, [url, retry]);
+
+  useEffect(() => {
+    if (!resolved || insideLink || status !== "loaded") {
+      registerImage(galleryKey, null);
+      return;
+    }
+    registerImage(galleryKey, resolved.viewer);
+    return () => registerImage(galleryKey, null);
+  }, [galleryKey, insideLink, registerImage, resolved, status]);
+
+  if (isPlainHttp) {
+    if (insideLink) return <span>{alt || trimmed}</span>;
+    return <span className="markdown-image">
+      <span className="markdown-image-fallback">
+        <ImageOff size={14} aria-hidden="true" />
+        <DesktopLink href={trimmed} threadId={threadId}>{alt || trimmed}</DesktopLink>
+      </span>
+    </span>;
+  }
+
+  if (!resolved) return <span>{alt || "Image"}</span>;
+
+  const { name, viewer, deferLoad, inProject, displayPath, kind } = resolved;
+  const label = alt || name;
+
+  if (insideLink) {
+    if (deferLoad || (status === "error" && !streaming)) return <span>{label}</span>;
+    return <img
+      key={`${url}#${retry}`}
+      ref={imageRef}
+      className="markdown-image-inline"
+      src={url}
+      alt={label}
+      title={title}
+      referrerPolicy={kind === "remote" ? "no-referrer" : undefined}
+      loading="lazy"
+      onLoad={() => setStatus("loaded")}
+      onError={() => setStatus("error")}
+    />;
+  }
+
+  if (deferLoad || (status === "error" && streaming)) {
+    return <span className="markdown-image">
+      <span className="markdown-image-placeholder" role="status">
+        <LoaderCircle size={13} className="spin" aria-hidden="true" />
+        <span>{label}</span>
+      </span>
+    </span>;
+  }
+
+  if (status === "error") {
+    const fallback = <span className="markdown-image-fallback">
+      <ImageOff size={14} aria-hidden="true" />
+      <span className="markdown-image-fallback-text">{alt && alt !== name ? `${alt} (${name})` : name}</span>
+      {kind === "remote" && <DesktopLink href={url} threadId={threadId}>Open</DesktopLink>}
+      <Button variant="ghost" className="markdown-image-retry" onClick={() => { setStatus("loading"); setRetry((value) => value + 1); }}>
+        <RotateCw size={12} aria-hidden="true" /> Retry
+      </Button>
+    </span>;
+    return <span className="markdown-image">
+      {kind === "local"
+        ? <FileContextMenu threadId={threadId} workspacePath={workspacePath} inProject={inProject}
+          file={{ path: displayPath }} findViewDiff={inProject ? () => findViewDiff(displayPath) : undefined}>
+          {fallback}
+        </FileContextMenu>
+        : fallback}
+    </span>;
+  }
+
+  const trigger = <button type="button" className={status === "loading" ? "markdown-image-trigger loading" : "markdown-image-trigger"}
+    onClick={() => openGallery(galleryKey, viewer)} aria-label={`Preview ${label}`}>
+    <img
+      key={`${url}#${retry}`}
+      ref={imageRef}
+      className="markdown-image-img"
+      src={url}
+      alt={label}
+      title={title}
+      referrerPolicy={kind === "remote" ? "no-referrer" : undefined}
+      loading="lazy"
+      onLoad={() => setStatus("loaded")}
+      onError={() => setStatus("error")}
+    />
+  </button>;
+
+  const caption = title || (alt && alt !== name ? alt : undefined);
+  return <span className="markdown-image">
+    {status === "loading" && <span className="markdown-image-placeholder" role="status">
+      <LoaderCircle size={13} className="spin" aria-hidden="true" />
+      <span>{label}</span>
+    </span>}
+    {kind === "local"
+      ? <FileContextMenu threadId={threadId} workspacePath={workspacePath} inProject={inProject}
+        file={{ path: displayPath }} previewImage={() => openGallery(galleryKey, viewer)}
+        findViewDiff={inProject ? () => findViewDiff(displayPath) : undefined}>
+        {trigger}
+      </FileContextMenu>
+      : trigger}
+    {status === "loaded" && caption && <span className="markdown-image-caption">{caption}</span>}
+  </span>;
 }
 
 function TurnTime({ start, end, running }: { start: number; end: number | null; running: boolean }) {
@@ -455,37 +664,131 @@ const TurnItem = memo(function TurnItem({ turn, pending, diffSelected, matched, 
   const activeLabel = interactions?.activity;
   const trackedActivity = turn.activities.findLast((activity) => activity.label === activeLabel);
   const { id, threadId, gitBranch, changes } = turn;
-  const renderFile = useCallback<RenderFile>((file, href, showDirectory) => {
-    const path = relativeProjectPath(file.path, workspacePath);
+  const [viewer, setViewer] = useState<{ items: ViewerImage[]; index: number } | null>(null);
+  const [failedAttachments, setFailedAttachments] = useState<Set<string>>(() => new Set());
+  const markdownGallery = useRef(new Map<string, ViewerImage>());
+  const registerMarkdownImage = useCallback((key: string, image: ViewerImage | null) => {
+    if (image) markdownGallery.current.set(key, image);
+    else markdownGallery.current.delete(key);
+  }, []);
+  const openMarkdownGallery = useCallback((key: string, fallback: ViewerImage) => {
+    const entries = [...markdownGallery.current.entries()];
+    const index = entries.findIndex(([entryKey]) => entryKey === key);
+    if (index >= 0) setViewer({ items: entries.map(([, image]) => image), index });
+    else setViewer({ items: [fallback], index: 0 });
+  }, []);
+  const findDiffForPath = useCallback((path: string) => {
     const changed = changes.find((change) => change.path === path);
+    if (changed) return () => showDiff(id, path);
+    const target = findChangedTurn(path, gitBranch);
+    return target ? () => showDiff(target, path) : undefined;
+  }, [changes, findChangedTurn, gitBranch, id, showDiff]);
+
+  const attachmentImages = useMemo(() => {
+    const list: { key: string; src: string; name: string; loading?: "lazy"; attachmentId?: string; viewer: ViewerImage }[] = [];
+    for (const { id: imageId, name, mimeType } of turn.images ?? []) {
+      const src = apiUrl(`/images/${imageId}`);
+      list.push({
+        key: `img:${imageId}`, src, name, loading: "lazy",
+        viewer: { src, name, mimeType, downloadHref: apiUrl(`/images/${imageId}?download=1`) },
+      });
+    }
+    for (const { id: attachmentId, name } of turn.attachments ?? []) {
+      if (!isDisplayImagePath(name) || failedAttachments.has(attachmentId)) continue;
+      const src = apiUrl(`/attachments/${attachmentId}/preview`);
+      list.push({
+        key: `att:${attachmentId}`, src, name, loading: "lazy", attachmentId,
+        viewer: { src, name, mimeType: imageMimeTypeForName(name), downloadHref: apiUrl(`/attachments/${attachmentId}`) },
+      });
+    }
+    for (const [index, { name, src }] of (pending?.filePreviews ?? []).entries()) {
+      const previewKey = `pending:${index}:${src}`;
+      if (!src || failedAttachments.has(previewKey)) continue;
+      list.push({
+        key: previewKey, src, name, attachmentId: previewKey,
+        viewer: { src, name, mimeType: imageMimeTypeForName(name) },
+      });
+    }
+    return list;
+  }, [failedAttachments, pending?.filePreviews, turn.attachments, turn.images]);
+
+  const assistantViewerImages = useMemo<ViewerImage[]>(() => (turn.assistantImages ?? []).map(({ id: imageId, name, mimeType, alt }) => ({
+    src: apiUrl(`/images/${imageId}`),
+    name,
+    mimeType,
+    alt,
+    downloadHref: apiUrl(`/images/${imageId}?download=1`),
+  })), [turn.assistantImages]);
+
+  const attachmentFiles = useMemo(() => {
+    const list: { key: string; name: string; href?: string }[] = [];
+    for (const { id: attachmentId, name } of turn.attachments ?? []) {
+      if (isDisplayImagePath(name) && !failedAttachments.has(attachmentId)) continue;
+      list.push({ key: `att:${attachmentId}`, name, href: apiUrl(`/attachments/${attachmentId}`) });
+    }
+    for (const [index, { name, src }] of (pending?.filePreviews ?? []).entries()) {
+      const previewKey = `pending:${index}:${src}`;
+      if (src && !failedAttachments.has(previewKey)) continue;
+      list.push({ key: `pending-file:${index}`, name });
+    }
+    return list;
+  }, [failedAttachments, pending?.filePreviews, turn.attachments]);
+
+  const renderFile = useCallback<RenderFile>((file, href, showDirectory) => {
+    const inProject = isWorkspaceFilePath(file.path, workspacePath);
+    const path = inProject ? relativeProjectPath(file.path, workspacePath) : file.path;
+    const changed = inProject ? changes.find((change) => change.path === path) : undefined;
+    const deleted = changed?.status === "D";
     const name = path.split("/").at(-1);
-    const sameName = name && changes.some(({ path: other }) => other !== path && other.split("/").at(-1) === name);
-    return <FileChip file={file} href={href} threadId={threadId} workspacePath={workspacePath} deleted={changed?.status === "D"}
-      showDirectory={showDirectory || !!sameName}
+    const sameName = inProject && name && changes.some(({ path: other }) => other !== path && other.split("/").at(-1) === name);
+    const previewImage = !deleted && isDisplayImagePath(file.path)
+      ? () => setViewer({
+        items: [buildLocalViewerImage({ src: file.path, path: file.path, threadId, turnId: id, workspacePath })],
+        index: 0,
+      })
+      : undefined;
+    return <FileChip file={file} href={href} threadId={threadId} workspacePath={workspacePath} deleted={deleted}
+      inProject={inProject} showDirectory={showDirectory || !!sameName} previewImage={previewImage}
       viewDiff={changed ? () => showDiff(id, path) : undefined}
-      findViewDiff={() => {
+      findViewDiff={inProject ? () => {
         const target = findChangedTurn(path, gitBranch);
         return target ? () => showDiff(target, path) : undefined;
-      }} />;
+      } : undefined} />;
   }, [changes, findChangedTurn, gitBranch, id, showDiff, threadId, workspacePath]);
   const replyComponents = useMemo<Components>(() => ({
     ...markdownComponents,
-    a: ({ node: _node, ...props }) => {
+    a: ({ node, ...props }) => {
       const file = props.href && isProjectFileLink(props.href) ? projectFileLocation(props.href) : undefined;
+      if (hasImageChild(node as HastNode | undefined)) {
+        if (file?.path && isDisplayImagePath(file.path)) {
+          const item = buildLocalViewerImage({ src: file.path, path: file.path, threadId, turnId: id, workspacePath });
+          return <button type="button" className="markdown-image-trigger" onClick={() => setViewer({ items: [item], index: 0 })}>
+            <InsideLink.Provider value={true}>{props.children}</InsideLink.Provider>
+          </button>;
+        }
+        return <DesktopLink {...props} threadId={threadId}>
+          <InsideLink.Provider value={true}>{props.children}</InsideLink.Provider>
+        </DesktopLink>;
+      }
       return file?.path ? renderFile(file, props.href) : <DesktopLink {...props} threadId={threadId} />;
     },
-  }), [renderFile, threadId]);
+    img: ({ node: _node, src, alt, title }) => (
+      <MarkdownImage src={src} alt={alt} title={title} threadId={threadId} turnId={id} workspacePath={workspacePath}
+        registerImage={registerMarkdownImage} openGallery={openMarkdownGallery} findViewDiff={findDiffForPath} />
+    ),
+  }), [findDiffForPath, id, openMarkdownGallery, registerMarkdownImage, renderFile, threadId, workspacePath]);
 
   return (
     <article className="turn" data-turn-id={turn.id} data-search-match={matched || undefined} aria-label={`${providerName[turn.provider]} turn`}>
       <div className="message-user">
-        {(!!turn.images?.length || !!turn.attachments?.length || (!!pending?.filePreviews.length)) &&
+        {(!!attachmentImages.length || !!attachmentFiles.length) &&
           <div className="message-attachments" role="group" aria-label="Attachments">
-            {turn.images?.map(({ id, name }) => <ImageAttachment key={id} src={apiUrl(`/images/${id}`)} name={name} loading="lazy" />)}
-            {turn.attachments?.map(({ id, name }) => <FileAttachmentCard key={id} name={name} href={apiUrl(`/attachments/${id}`)} />)}
-            {pending?.filePreviews.map(({ name, src }, index) => src
-              ? <ImageAttachment key={src} src={src} name={name} />
-              : <FileAttachmentCard key={index} name={name} />)}
+            {attachmentImages.map(({ key, src, name, loading, attachmentId }, index) => (
+              <ImageThumbnail key={key} src={src} name={name} loading={loading}
+                onOpen={() => setViewer({ items: attachmentImages.map((entry) => entry.viewer), index })}
+                onError={attachmentId ? () => setFailedAttachments((previous) => new Set(previous).add(attachmentId)) : undefined} />
+            ))}
+            {attachmentFiles.map(({ key, name, href }) => <FileAttachmentCard key={key} name={name} href={href} />)}
           </div>}
         {turn.prompt && <div className="bubble"><PromptWithFiles text={turn.prompt} renderFile={renderFile} /></div>}
         <div className="user-meta"><time dateTime={new Date(turn.createdAt).toISOString()}>{clock.format(turn.createdAt)}</time>
@@ -551,6 +854,18 @@ const TurnItem = memo(function TurnItem({ turn, pending, diffSelected, matched, 
               </div>
             </div>}
           </Fragment>)}
+          {!!assistantViewerImages.length && (
+            <div className={assistantViewerImages.length > 1 ? "assistant-images assistant-images-grid" : "assistant-images"}
+              role="group" aria-label="Generated images">
+              {assistantViewerImages.map((image, index) => (
+                <button key={image.src} type="button" className="assistant-image-card"
+                  onClick={() => setViewer({ items: assistantViewerImages, index })}
+                  aria-label={`Preview ${image.alt || image.name}`}>
+                  <img src={image.src} alt={image.alt || image.name} loading="lazy" />
+                </button>
+              ))}
+            </div>
+          )}
           {turn.status === "running" && <div className="turn-state" role="status">
             <span className="working-dot" aria-hidden="true" />
             <span className="turn-state-label">
@@ -577,6 +892,7 @@ const TurnItem = memo(function TurnItem({ turn, pending, diffSelected, matched, 
           </div>}
         </div>
       </div>
+      {viewer && <ImageViewer items={viewer.items} initialIndex={viewer.index} close={() => setViewer(null)} />}
     </article>
   );
 });

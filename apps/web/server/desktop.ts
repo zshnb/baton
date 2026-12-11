@@ -44,7 +44,7 @@ const mime: Record<string, string> = {
 const csp = [
   "default-src 'none'", "script-src 'self'", "style-src 'self' 'unsafe-inline'", "worker-src 'self' blob:",
   "connect-src 'self' ipc: http://ipc.localhost",
-  "img-src 'self' blob:", "font-src 'self'", "base-uri 'none'", "frame-ancestors 'none'", "form-action 'self'",
+  "img-src 'self' blob: https:", "font-src 'self'", "base-uri 'none'", "frame-ancestors 'none'", "form-action 'self'",
 ].join("; ");
 
 const server = createServer((request, response) => {

@@ -7,7 +7,7 @@ import { setTimeout as delay } from "node:timers/promises";
 import { DatabaseSync } from "node:sqlite";
 import { z } from "zod";
 import { JsonlRpc, RpcError, type Command, type Params } from "./rpc.ts";
-import { acpContextUsage, formatTurnPrompt, NativeSessionUnavailableError, Session, type HarnessDriver, type HarnessSession, type LoginOptions, type PermissionMode, type Probe, type Quota, type TurnInput } from "./session.ts";
+import { acpContextUsage, extractImageBlocks, formatTurnPrompt, NativeSessionUnavailableError, Session, stripImagePayloads, type HarnessDriver, type HarnessSession, type LoginOptions, type PermissionMode, type Probe, type Quota, type TurnInput } from "./session.ts";
 
 const quotaBucket = z.object({
   remaining_fraction: z.number().min(0).max(1),
@@ -325,16 +325,24 @@ class AntigravitySession extends Session {
       }
       case "agent_message_chunk":
       case "agent_thought_chunk": {
-        const content = z.object({ type: z.string(), text: z.string().optional() }).parse(update.content);
+        const content = z.looseObject({ type: z.string(), text: z.string().optional() }).parse(update.content);
         if (content.type === "text" && content.text) {
           this.emit({ kind: update.sessionUpdate === "agent_message_chunk" ? "assistant_text" : "reasoning", text: content.text });
+        } else if (update.sessionUpdate === "agent_message_chunk" && content.type === "image") {
+          for (const image of extractImageBlocks(content)) {
+            this.emit({ kind: "assistant_image", ...image, name: "generated-image" });
+          }
         }
         break;
       }
       case "tool_call":
       case "tool_call_update": {
         const activityId = typeof update.toolCallId === "string" ? update.toolCallId : undefined;
-        const data = activityId ? { ...this.#tools.get(activityId), ...update } : update;
+        for (const image of extractImageBlocks(update.content)) {
+          this.emit({ kind: "assistant_image", ...image, name: "tool-image", activityId });
+        }
+        const sanitized = stripImagePayloads(update) as Record<string, unknown>;
+        const data = activityId ? { ...this.#tools.get(activityId), ...sanitized } : sanitized;
         if (activityId) this.#tools.set(activityId, data);
         const kind = data.kind === "execute" ? "command" : data.kind === "edit" ? "file_change" : "tool";
         this.emit({ kind, label: typeof data.title === "string" ? data.title : "Tool update", data, activityId });

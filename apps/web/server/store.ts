@@ -3,9 +3,12 @@ import { chmodSync, mkdirSync } from "node:fs";
 import { join } from "node:path";
 import { DatabaseSync, type StatementSync } from "node:sqlite";
 import type { PermissionMode } from "@baton/harness";
-import type { Activity, Change, ConversationWidth, FileAttachment, ImageAttachment, NativeSessionRecord, Opened, Project, Provider, ProviderSettings, QueueMode, SteeredMessage, Thread, ThreadReadState, ThreadView, Turn, Workspace } from "../src/types.ts";
+import type { DisplayImageType } from "../src/images.ts";
+import type { Activity, AssistantImage, Change, ConversationWidth, FileAttachment, ImageAttachment, NativeSessionRecord, Opened, Project, Provider, ProviderSettings, QueueMode, SteeredMessage, Thread, ThreadReadState, ThreadView, Turn, Workspace } from "../src/types.ts";
 
 export type StoredImage = ImageAttachment & { data: Uint8Array };
+export type StoredAssistantImage = AssistantImage & { data: Uint8Array };
+export type StoredDisplayImage = { id: string; name: string; mimeType: DisplayImageType; data: Uint8Array };
 export type StoredAttachment = FileAttachment & { data: Uint8Array };
 type ProjectFields = Omit<Project, "id">;
 type ThreadRow = Omit<Thread, "projectId"> & { projectId: string; standalone: number; path: string; customTitle: number };
@@ -15,12 +18,13 @@ const selectThreads = "SELECT threads.*, projects.standalone, projects.path FROM
 function publicThread({ standalone, path, customTitle: _customTitle, ...thread }: ThreadRow): Thread {
   return standalone ? { ...thread, projectId: null, workspacePath: path } : thread;
 }
-type TurnRow = Omit<Turn, "activities" | "changes" | "external" | "images" | "attachments" | "steers" | "variants" | "canRerun" | "contextUsage"> & {
+type TurnRow = Omit<Turn, "activities" | "changes" | "external" | "images" | "assistantImages" | "attachments" | "steers" | "variants" | "canRerun" | "contextUsage"> & {
   activities: string;
   changes: string;
   contextUsage: string | null;
   external: number | null;
   images: string;
+  assistantImages: string;
   attachments: string;
   steers: string;
   preferred: number;
@@ -101,6 +105,11 @@ export class Store {
         mimeType TEXT NOT NULL, data BLOB NOT NULL
       );
       CREATE INDEX IF NOT EXISTS turn_images_turn ON turn_images(turnId);
+      CREATE TABLE IF NOT EXISTS turn_assistant_images (
+        id TEXT PRIMARY KEY, turnId TEXT NOT NULL REFERENCES turns(id) ON DELETE CASCADE, name TEXT NOT NULL,
+        mimeType TEXT NOT NULL, alt TEXT, data BLOB NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS turn_assistant_images_turn ON turn_assistant_images(turnId);
       CREATE TABLE IF NOT EXISTS turn_attachments (
         id TEXT PRIMARY KEY, turnId TEXT NOT NULL REFERENCES turns(id) ON DELETE CASCADE, name TEXT NOT NULL, data BLOB NOT NULL
       );
@@ -270,6 +279,9 @@ export class Store {
         SELECT json_group_array(json_object('id', id, 'name', name, 'mimeType', mimeType))
         FROM (SELECT id, name, mimeType FROM turn_images WHERE turnId = turns.id ORDER BY rowid)
       ) AS images, (
+        SELECT json_group_array(json_object('id', id, 'name', name, 'mimeType', mimeType, 'alt', alt))
+        FROM (SELECT id, name, mimeType, alt FROM turn_assistant_images WHERE turnId = turns.id ORDER BY rowid)
+      ) AS assistantImages, (
         SELECT json_group_array(json_object('id', id, 'name', name))
         FROM (SELECT id, name FROM turn_attachments WHERE turnId = turns.id ORDER BY rowid)
       ) AS attachments FROM turns
@@ -277,19 +289,27 @@ export class Store {
       WHERE ${selection} ORDER BY turns.rowid
     `);
     this.#turnReaders.set(selection, reader);
-    return (reader.all(id) as TurnRow[]).map(({ external, images, attachments, steers, reasoning, contextUsage, gitBranch, changesBaseCheckpoint, preferred: _, additions: _added, deletions: _removed, ...row }) => ({
-      ...row,
-      ...(gitBranch ? { gitBranch } : {}),
-      ...(changesBaseCheckpoint ? { changesBaseCheckpoint } : {}),
-      activities: readActivities(row.activities, row.provider),
-      changes: (JSON.parse(row.changes) as Change[]).map(({ patch: _, ...change }) => ({ ...change, patch: "" })),
-      ...(external ? { external: true as const } : {}),
-      ...(images !== "[]" ? { images: JSON.parse(images) as ImageAttachment[] } : {}),
-      ...(attachments !== "[]" ? { attachments: JSON.parse(attachments) as FileAttachment[] } : {}),
-      ...(steers !== "[]" ? { steers: JSON.parse(steers) as SteeredMessage[] } : {}),
-      ...(reasoning ? { reasoning } : {}),
-      ...(contextUsage ? { contextUsage: JSON.parse(contextUsage) as Turn["contextUsage"] } : {}),
-    }));
+    return (reader.all(id) as TurnRow[]).map(({ external, images, assistantImages, attachments, steers, reasoning, contextUsage, gitBranch, changesBaseCheckpoint, preferred: _, additions: _added, deletions: _removed, ...row }) => {
+      const parsedAssistantImages = assistantImages !== "[]"
+        ? (JSON.parse(assistantImages) as (AssistantImage & { alt: string | null })[]).map(({ alt, ...item }) => (
+          alt ? { ...item, alt } : item
+        ))
+        : undefined;
+      return {
+        ...row,
+        ...(gitBranch ? { gitBranch } : {}),
+        ...(changesBaseCheckpoint ? { changesBaseCheckpoint } : {}),
+        activities: readActivities(row.activities, row.provider),
+        changes: (JSON.parse(row.changes) as Change[]).map(({ patch: _, ...change }) => ({ ...change, patch: "" })),
+        ...(external ? { external: true as const } : {}),
+        ...(images !== "[]" ? { images: JSON.parse(images) as ImageAttachment[] } : {}),
+        ...(parsedAssistantImages?.length ? { assistantImages: parsedAssistantImages } : {}),
+        ...(attachments !== "[]" ? { attachments: JSON.parse(attachments) as FileAttachment[] } : {}),
+        ...(steers !== "[]" ? { steers: JSON.parse(steers) as SteeredMessage[] } : {}),
+        ...(reasoning ? { reasoning } : {}),
+        ...(contextUsage ? { contextUsage: JSON.parse(contextUsage) as Turn["contextUsage"] } : {}),
+      };
+    });
   }
 
   turn(id: string): Turn | undefined {
@@ -467,8 +487,16 @@ export class Store {
     }
   }
 
-  image(id: string): StoredImage | undefined {
-    return this.#db.prepare("SELECT id, name, mimeType, data FROM turn_images WHERE id = ?").get(id) as StoredImage | undefined;
+  image(id: string): StoredDisplayImage | undefined {
+    return (
+      this.#db.prepare("SELECT id, name, mimeType, data FROM turn_images WHERE id = ?").get(id)
+      ?? this.#db.prepare("SELECT id, name, mimeType, data FROM turn_assistant_images WHERE id = ?").get(id)
+    ) as StoredDisplayImage | undefined;
+  }
+
+  saveAssistantImage(turnId: string, { id, name, mimeType, alt, data }: StoredAssistantImage): void {
+    this.#db.prepare("INSERT INTO turn_assistant_images (id, turnId, name, mimeType, alt, data) VALUES (?, ?, ?, ?, ?, ?)")
+      .run(id, turnId, name, mimeType, alt ?? null, data);
   }
 
   turnImages(turnId: string): StoredImage[] {

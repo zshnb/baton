@@ -15,7 +15,7 @@ import { Button, IconButton, Input, Tooltip } from "./components/ui/Controls.tsx
 import { Dialog, DialogClose } from "./components/ui/Overlays.tsx";
 import { useCopy, useNotify } from "./components/ui/Feedback.tsx";
 import { encodeAttachment, maxAttachmentBytes, maxAttachments } from "./attachments.ts";
-import { fileImageType, maxImageBytes } from "./images.ts";
+import { fileDisplayImageType, maxPreviewImageBytes } from "./images.ts";
 import { replaceProviderMention, routePrompt } from "./mentions.ts";
 import { shellWord } from "./shell.ts";
 import type { Catalog, Change, ConversationWidth, Interaction, Opened, Project, ProjectDeletion, Provider, QueueMode, Thread, ThreadReadState, ThreadView, Turn, TurnVariantSummary, Workspace, WorkspaceChange } from "./types.ts";
@@ -1048,7 +1048,7 @@ export function App() {
     const { threadId, provider, model, modelLabel, prompt, retryTurnId } = input;
     const filePreviews = files.map((file) => ({
       name: file.name,
-      src: fileImageType(file) && file.size > 0 && file.size <= maxImageBytes ? URL.createObjectURL(file) : undefined,
+      src: fileDisplayImageType(file) && file.size > 0 && file.size <= maxPreviewImageBytes ? URL.createObjectURL(file) : undefined,
     }));
     const pending: PendingTurn = {
       id: `pending:${threadId}`, parentId: null, threadId, provider, model, modelLabel, prompt, filePreviews,
@@ -1106,6 +1106,9 @@ export function App() {
           case "text":
             answerDelta += event.text;
             frame ??= requestAnimationFrame(flushText);
+            break;
+          case "assistant_image":
+            updateTurn((turn) => ({ ...turn, assistantImages: [...(turn.assistantImages ?? []), event.image] }));
             break;
           case "reasoning":
             reasoningDelta += event.text;

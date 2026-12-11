@@ -5,10 +5,11 @@ import { ArrowUp, CalendarDays, Check, ChevronDown, Clock, CornerUpRight, FileTe
 import { Button, IconButton, Select, Tooltip } from "./components/ui/Controls.tsx";
 import { PermissionSelect } from "./components/ui/PermissionSelect.tsx";
 import { Popover } from "./components/ui/Overlays.tsx";
+import { ImageViewer, type ViewerImage } from "./components/ui/ImageViewer.tsx";
 import { ProviderMark } from "./Conversation.tsx";
 import { FileSuggestions, useFileSuggestions } from "./FileSuggestions.tsx";
 import { SkillSuggestions, useSkillSuggestions } from "./SkillSuggestions.tsx";
-import { fileImageType, maxImageBytes } from "./images.ts";
+import { fileDisplayImageType, maxPreviewImageBytes } from "./images.ts";
 import { activeFileMention, activeSkillMention, insertFileMention, insertSkillMention, isProviderMentionAtCursor, providerMention, replaceProviderMention, routePrompt } from "./mentions.ts";
 import type { Catalog, Project, Provider, Thread, Turn } from "./types.ts";
 import { providerIds, providerName } from "./types.ts";
@@ -75,17 +76,14 @@ function ModelStatus({ provider, catalog, loading }: { provider: Provider; catal
   return !status?.models.length ? <p>Uses the default model configured in the CLI.</p> : null;
 }
 
-function AttachmentPreview({ file, disabled, remove }: { file: File; disabled: boolean; remove: () => void }) {
-  const [src, setSrc] = useState<string>();
-  useEffect(() => {
-    if (!fileImageType(file) || file.size === 0 || file.size > maxImageBytes) return;
-    const url = URL.createObjectURL(file);
-    setSrc(url);
-    return () => URL.revokeObjectURL(url);
-  }, [file]);
+function AttachmentPreview({ file, src, disabled, remove, preview, onError }: {
+  file: File; src?: string; disabled: boolean; remove: () => void; preview?: () => void; onError?: () => void;
+}) {
   const name = file.name || "Attachment";
   return <li className={src ? "draft-image" : "file-attachment"} title={name}>
-    {src ? <img src={src} alt={name} /> : <><FileText size={16} aria-hidden="true" /><span>{name}</span></>}
+    {src ? <button type="button" className="draft-image-trigger" onClick={preview} aria-label={`Preview ${name}`}>
+      <img src={src} alt={name} onError={onError} />
+    </button> : <><FileText size={16} aria-hidden="true" /><span>{name}</span></>}
     <IconButton label={"Remove " + name} disabled={disabled} onClick={remove}><X size={13} /></IconButton>
   </li>;
 }
@@ -120,7 +118,30 @@ export function Composer({ projectId, draft, setDraft, files, addFiles, removeFi
 }) {
   const [open, setOpen] = useState(false);
   const [dropping, setDropping] = useState(false);
+  const [draftUrls, setDraftUrls] = useState<(string | undefined)[]>([]);
+  const [failedUrls, setFailedUrls] = useState<Set<string>>(() => new Set());
+  const [previewSrc, setPreviewSrc] = useState<string | null>(null);
   const picker = useRef<HTMLInputElement>(null);
+  useEffect(() => {
+    const urls = files.map((file) => (
+      fileDisplayImageType(file) && file.size > 0 && file.size <= maxPreviewImageBytes
+        ? URL.createObjectURL(file)
+        : undefined
+    ));
+    setDraftUrls(urls);
+    setFailedUrls(new Set());
+    setPreviewSrc(null);
+    return () => {
+      for (const url of urls) if (url) URL.revokeObjectURL(url);
+    };
+  }, [files]);
+  const draftViewerItems: ViewerImage[] = files.flatMap((file, index) => {
+    const src = draftUrls[index];
+    if (!src || failedUrls.has(src)) return [];
+    const mimeType = fileDisplayImageType(file);
+    return [{ src, name: file.name || "Attachment", mimeType }];
+  });
+  const previewIndex = previewSrc ? draftViewerItems.findIndex((item) => item.src === previewSrc) : -1;
   const editor = useRef<HTMLTextAreaElement>(null);
   const suggestionsId = useId();
   const [cursor, setCursor] = useState<number | null>(null);
@@ -251,9 +272,16 @@ export function Composer({ projectId, draft, setDraft, files, addFiles, removeFi
           if (!locked) addFiles(Array.from(event.dataTransfer.files));
         }}>
         {!!files.length && <ul className="draft-attachments" aria-label="Attachments">
-          {files.map((file, index) => <AttachmentPreview key={`${file.name}-${file.lastModified}-${index}`}
-            file={file} disabled={locked} remove={() => removeFile(index)} />)}
+          {files.map((file, index) => {
+            const candidate = draftUrls[index];
+            const src = candidate && !failedUrls.has(candidate) ? candidate : undefined;
+            return <AttachmentPreview key={`${file.name}-${file.lastModified}-${index}`}
+              file={file} src={src} disabled={locked} remove={() => removeFile(index)}
+              preview={src ? () => setPreviewSrc(src) : undefined}
+              onError={candidate ? () => setFailedUrls((previous) => new Set(previous).add(candidate)) : undefined} />;
+          })}
         </ul>}
+        {previewIndex >= 0 && <ImageViewer items={draftViewerItems} initialIndex={previewIndex} close={() => setPreviewSrc(null)} />}
         <textarea ref={editor} rows={2} value={draft} maxLength={25_000} onChange={(event) => {
           setDraft(event.currentTarget.value);
           trackCursor(event.currentTarget);

@@ -94,6 +94,7 @@ test("the desktop service gates requests, checks updates, persists appearance an
       assert.equal(page.status, 200);
       assert.match(page.headers.get("content-security-policy") ?? "", /frame-ancestors 'none'/);
       assert.match(page.headers.get("content-security-policy") ?? "", /script-src 'self'; style-src 'self' 'unsafe-inline'; worker-src 'self' blob:/);
+      assert.match(page.headers.get("content-security-policy") ?? "", /img-src 'self' blob: https:/);
       assert.match(await page.text(), /content="light dark" data-desktop/);
       const asset = await fetch(`${prefix}/assets/sample.js`);
       assert.match(asset.headers.get("content-type") ?? "", /javascript/);
