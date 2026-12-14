@@ -10,16 +10,9 @@
     "send": [{"result":{"thread":{"id":"codex-thread"}}}]
   },
   {
-    "expect": {"method":"thread/inject_items","params":{"threadId":"codex-thread","items":[
-      {"type":"message","role":"user","content":[{"type":"input_text"}]},
-      {"type":"message","role":"assistant","content":[{"type":"output_text","text":"violet pine"}]},
-      {"type":"message","role":"user","content":[{"type":"input_text","text":"Git numstat after the preceding turn:\n1\t0\tbaton-poc.txt"}]}
-    ]}},
-    "send": [{"result":{}}]
-  },
-  {
     "expect": {"method":"turn/start","params":{"threadId":"codex-thread","model":"codex-test"}},
-    "includes": ["reviewer=codex"],
+    "includes": ["reviewer=codex", "baton_history"],
+    "history": {"turn": 1, "answer": "violet pine"},
     "excludes": ["violet pine", "Prior turns"],
     "send": [
       {"result":{"turn":{"id":"turn-codex","status":"inProgress"}}},

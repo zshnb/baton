@@ -1,4 +1,7 @@
-import type { HarnessDriver, HarnessSession, HistoryItem, TurnEvent } from "@baton/harness";
+import { randomUUID } from "node:crypto";
+import type { HarnessDriver, HarnessSession, TurnEvent } from "@baton/harness";
+import { buildHandoffNotice, HistoryMcpServer, type HistoryLease } from "../../web/server/history-mcp.ts";
+import type { Change, Turn } from "../../web/src/types.ts";
 
 type Kind = "codex" | "antigravity";
 type Step = { kind: Kind; prompt: string };
@@ -8,7 +11,7 @@ type Options = {
   models?: Partial<Record<Kind, string>>;
   signal?: AbortSignal;
   onEvent: (event: TurnEvent, session: HarnessSession, step: Step) => void | Promise<void>;
-  checkpoint: (index: number) => Promise<string>;
+  checkpoint: (index: number) => Promise<{ changes: Change[]; baseCheckpoint?: string; afterCheckpoint?: string }>;
 };
 
 export const steps: readonly Step[] = [
@@ -27,8 +30,10 @@ export const steps: readonly Step[] = [
 ];
 
 export async function runHandoff({ cwd, drivers, models, signal, onEvent, checkpoint }: Options): Promise<void> {
-  const sessions = new Map<Kind, { session: HarnessSession; seen: number }>();
-  const history: HistoryItem[][] = [];
+  const sessions = new Map<Kind, { session: HarnessSession; history: HistoryLease; seen: number }>();
+  const server = new HistoryMcpServer({ attachment: () => undefined, image: () => undefined });
+  const history: Turn[] = [];
+  const threadId = randomUUID();
   const phrases = ["violet pine", "violet pine", "silver fern"];
   const abort = () => {
     for (const { session } of sessions.values()) void session.close();
@@ -39,48 +44,60 @@ export async function runHandoff({ cwd, drivers, models, signal, onEvent, checkp
       signal?.throwIfAborted();
       let entry = sessions.get(step.kind);
       if (!entry) {
-        entry = { session: await drivers[step.kind].openSession(cwd), seen: 0 };
+        const history = await server.issue();
+        try {
+          const session = await drivers[step.kind].openSession(cwd, undefined, undefined, { historyMcp: history.config });
+          entry = { session, history, seen: 0 };
+        } catch (error) {
+          await history.close();
+          throw error;
+        }
         sessions.set(step.kind, entry);
         signal?.throwIfAborted();
         const model = models?.[step.kind];
         if (model) await entry.session.setModel(model);
       }
       const { session } = entry;
-      const delta = history.slice(entry.seen).flat();
-      const inlineContext = delta.length && !session.injectHistory
-        ? `Prior turns from the same conversation (JSON):\n${JSON.stringify(delta)}`
-        : undefined;
-      if (delta.length && session.injectHistory) await session.injectHistory(delta);
+      const unseen = history.slice(entry.seen).map((_, index) => entry.seen + index + 1);
+      const handoffNotice = await buildHandoffNotice(cwd, history, unseen, entry.seen);
       signal?.throwIfAborted();
       let assistant = "";
       let completed = false;
-      for await (const event of session.startTurn({ prompt: step.prompt, inlineContext })) {
-        await onEvent(event, session, step);
-        if (event.kind === "assistant_text") {
-          // shortcut: preserve the last 12k characters for these short proof turns; use an explicit handoff budget for general conversations.
-          assistant = (assistant + event.text).slice(-12_000);
+      const createdAt = Date.now();
+      entry.history.bind({ projectPath: cwd, turns: [...history], unseen });
+      try {
+        for await (const event of session.startTurn({ prompt: step.prompt, handoffNotice })) {
+          await onEvent(event, session, step);
+          if (event.kind === "assistant_text") assistant += event.text;
+          if (event.kind === "done") {
+            if (event.status !== "completed") throw new Error(event.error || `${step.kind} turn ${event.status}`);
+            completed = true;
+          }
         }
-        if (event.kind === "done") {
-          if (event.status !== "completed") throw new Error(event.error || `${step.kind} turn ${event.status}`);
-          completed = true;
-        }
+      } finally {
+        await entry.history.release();
       }
       if (!completed) throw new Error(`${step.kind} ended without a completed turn`);
       signal?.throwIfAborted();
-      const diff = await checkpoint(index);
+      const snapshot = await checkpoint(index);
       if (!assistant.toLowerCase().includes(phrases[index]) ||
         (index === 1 && !assistant.toLowerCase().includes(phrases[2]))) {
         throw new Error(`${step.kind} omitted a handoff phrase from its reply`);
       }
-      history.push([
-        { role: "user", text: step.prompt },
-        { role: "assistant", text: assistant },
-        { role: "user", text: `Git numstat after the preceding turn:\n${diff}` },
-      ]);
+      history.push({
+        ...snapshot, id: randomUUID(), parentId: history.at(-1)?.id ?? null, threadId,
+        provider: step.kind, model: models?.[step.kind] ?? "", modelLabel: models?.[step.kind] ?? "",
+        prompt: step.prompt, answer: assistant, status: "completed", activities: [], error: null,
+        createdAt, completedAt: Date.now(),
+      });
       entry.seen = history.length;
     }
   } finally {
     signal?.removeEventListener("abort", abort);
-    await Promise.all([...sessions.values()].map(({ session }) => session.close()));
+    try {
+      await Promise.all([...sessions.values()].flatMap(({ session, history }) => [session.close(), history.close()]));
+    } finally {
+      await server.close();
+    }
   }
 }

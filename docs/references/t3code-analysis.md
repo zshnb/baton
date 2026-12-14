@@ -155,5 +155,5 @@ T3 Code 把所有编码 Agent 的差异隔离在 `packages/provider-core/src/ser
 
 ## 3. 对 Baton 的核心借鉴与取舍
 
-- **直接吸收**：按线程串行状态机 + SQLite 事务、高频输出内存旁路（`CommandOutputHub`）、隔离 `GIT_INDEX_FILE` + 隐藏 Ref 快照、Codex `thread/inject_items` & `thread/fork` 协议能力、Antigravity `agy acp` 接入与 `interaction_` 坑点规避、迷你 MCP 按需历史回查、`@pierre/diffs` 渲染器。
+- **直接吸收**：按线程串行状态机 + SQLite 事务、高频输出内存旁路（`CommandOutputHub`）、隔离 `GIT_INDEX_FILE` + 隐藏 Ref 快照、Codex `thread/fork` 协议能力、Antigravity `agy acp` 接入与 `interaction_` 坑点规避、迷你 MCP 按需历史回查、`@pierre/diffs` 渲染器。
 - **果断做减法**：砍掉多端三外壳、Relay/DPoP/Peer Link、企业级 Policy、Workflow 集群、全栈 Effect 重度心智负担与 10+ 厂商维护成本。

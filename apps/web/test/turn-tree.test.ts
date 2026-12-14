@@ -9,7 +9,8 @@ import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { test } from "node:test";
 import { NativeSessionActiveWriterError, NativeSessionReferencedError } from "@baton/harness";
-import type { HarnessDriver, HarnessSession } from "@baton/harness";
+import type { HarnessDriver, HarnessSession, HistoryMcpConfig } from "@baton/harness";
+import { historyRequest } from "./history-client.ts";
 import { createApi } from "../server/api.ts";
 import { checkpointTree, changesBetween, gitCheckouts, snapshot } from "../server/git.ts";
 import { providerProfile } from "../server/providers.ts";
@@ -21,19 +22,26 @@ test("M3 reruns at the original base, previews without writing, and applies the 
   const forks: { source: string; turn: string }[] = [];
   const forkSources = new Map<string, string>();
   const externallyOpen = new Set<string>();
-  const starts: { id: string; prompt: string; before: string; context?: string }[] = [];
+  const starts: { id: string; prompt: string; before: string; context?: string; history?: string[] }[] = [];
   const closed = new Set<string>();
   const deleted: string[] = [];
   const held = Promise.withResolvers<void>();
   const release = Promise.withResolvers<void>();
-  function session(cwd: string, id: string = randomUUID()): HarnessSession {
+  function session(cwd: string, id: string = randomUUID(), mcp?: HistoryMcpConfig): HarnessSession {
     return {
       nativeSessionId: id,
       async setModel() {},
-      async *startTurn({ prompt, inlineContext }) {
+      async *startTurn({ prompt, handoffNotice }) {
         const file = join(cwd, "workspace.txt");
         const before = await readFile(file, "utf8").catch(() => "");
-        starts.push({ id, prompt, before, context: inlineContext });
+        let history: string[] | undefined;
+        if (mcp && prompt === "Follow up") {
+          const result = await historyRequest(mcp, "tools/call", {
+            name: "get_turns", arguments: { fields: ["prompt"] },
+          });
+          history = JSON.parse(result.content[0].text).turns.map(({ prompt }: { prompt: string }) => prompt);
+        }
+        starts.push({ id, prompt, before, context: handoffNotice, history });
         if (prompt === "Hold") { held.resolve(); await release.promise; }
         await writeFile(file, before + prompt + "\n");
         if (prompt === "Fail") throw new Error("Fixture failed.");
@@ -45,11 +53,15 @@ test("M3 reruns at the original base, previews without writing, and applies the 
   }
   const driver = (kind: Provider): HarnessDriver => ({
     kind, async probe() { return { available: true, signedIn: true, models: [] }; },
-    async openSession(cwd, id) { return session(cwd, id); },
-    async forkSession(cwd, source, turn) {
+    async openSession(cwd, id, _mode, options) {
+      await historyRequest(options!.historyMcp!, "tools/list");
+      return session(cwd, id, options?.historyMcp);
+    },
+    async forkSession(cwd, source, turn, _mode, options) {
       assert.ok(closed.has(source), "Baton must close its warm source session before forking");
       forks.push({ source, turn });
-      const fork = session(cwd);
+      await historyRequest(options!.historyMcp!, "tools/list");
+      const fork = session(cwd, undefined, options?.historyMcp);
       forkSources.set(fork.nativeSessionId, source);
       return fork;
     },
@@ -109,8 +121,9 @@ test("M3 reruns at the original base, previews without writing, and applies the 
   assert.match(savedDiff[0].patch, /uncommitted user work/);
   const followup = await run("Follow up");
   assert.deepEqual(forks, [{ source: starts[0].id, turn: "native-Prefix" }]);
-  assert.match(starts.at(-1)?.context ?? "", /Variant/);
-  assert.doesNotMatch(starts.at(-1)?.context ?? "", /Original/);
+  assert.match(starts.at(-1)?.context ?? "", /Since your turn #1.*\(#2\)/);
+  assert.doesNotMatch(starts.at(-1)?.context ?? "", /Variant|Original/);
+  assert.deepEqual(starts.at(-1)?.history, ["Prefix", "Variant"]);
   const beforePreview = await contents();
   const preview = await (await fetch(`${url}/turns/${original.turn.id}/branch`)).json() as ThreadView;
   assert.equal(preview.turns.at(-1)?.id, tip.turn.id);

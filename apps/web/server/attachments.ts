@@ -18,7 +18,7 @@ export async function stageAttachments(attachments: StoredAttachment[]) {
       await writeFile(path, data, { flag: "wx", mode: 0o400 });
       entries.push({ name, path });
     }
-    return { directory, context: "The user attached these files. Read them from their local paths as needed for this turn.\n" + JSON.stringify(entries) };
+    return { directory, entries, context: "The user attached these files. Read them from their local paths as needed for this turn.\n" + JSON.stringify(entries) };
   } catch (error) {
     await rm(directory, { recursive: true, force: true });
     throw error;

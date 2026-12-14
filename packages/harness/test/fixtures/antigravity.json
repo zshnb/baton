@@ -4,7 +4,7 @@
     "send": [{"result":{"protocolVersion":1,"agentCapabilities":{"loadSession":true,"promptCapabilities":{"image":true,"audio":false,"embeddedContext":true}}}}]
   },
   {
-    "expect": {"jsonrpc":"2.0","method":"session/new","params":{"mcpServers":[]}},
+    "expect": {"jsonrpc":"2.0","method":"session/new","params":{"mcpServers":[{"name":"baton_history","type":"http"}]}},
     "send": [{"result":{"sessionId":"agy-session","modes":{"currentModeId":"auto","availableModes":[{"id":"default","name":"Default"},{"id":"accept-edits","name":"Accept edits"},{"id":"auto","name":"Auto"},{"id":"plan","name":"Plan"}]}}}]
   },
   {
@@ -33,8 +33,22 @@
   },
   {
     "expect": {"jsonrpc":"2.0","id":5,"method":"session/prompt","params":{"sessionId":"agy-session"}},
-    "includes": ["Prior turns", "reviewer=codex", "silver fern", "Git numstat", "finisher=antigravity"],
-    "excludes": ["producer=antigravity", "irrelevant"],
+    "includes": ["baton_history", "finisher=antigravity"],
+    "excludes": ["reviewer=codex", "silver fern", "Git numstat", "producer=antigravity", "irrelevant"],
+    "history": {"turn": 2, "answer": "violet pine and silver fern"},
+    "send": [
+      {"method":"session/update","params":{"sessionId":"agy-session","update":{"sessionUpdate":"tool_call","kind":"execute","toolCallId":"baton-history","title":"Baton history fixture","name":"call_mcp_tool","rawInput":{"ServerName":"baton_history","ToolName":"get_turns"}}}},
+      {"id":"history-permission","method":"session/request_permission","params":{"sessionId":"agy-session","toolCall":{"toolCallId":"baton-history","title":"Baton history fixture","name":"call_mcp_tool","rawInput":{"ServerName":"baton_history","ToolName":"get_turns"}},"options":[{"optionId":"once","name":"Allow once","kind":"allow_once"}]}}
+    ]
+  },
+  {
+    "expect": {"jsonrpc":"2.0","id":"history-permission","result":{"outcome":{"outcome":"selected","optionId":"once"}}},
+    "send": [
+      {"id":"other-mcp","method":"session/request_permission","params":{"sessionId":"agy-session","toolCall":{"toolCallId":"other","title":"Other MCP server","name":"call_mcp_tool","rawInput":{"ServerName":"other_server","ToolName":"get_turns"}},"options":[{"optionId":"once","name":"Allow once","kind":"allow_once"}]}}
+    ]
+  },
+  {
+    "expect": {"jsonrpc":"2.0","id":"other-mcp","result":{"outcome":{"outcome":"selected","optionId":"once"}}},
     "send": [
       {"id":"question-2","method":"session/request_permission","params":{"sessionId":"agy-session","toolCall":{"toolCallId":"interaction_2","title":"Continue with this choice?"},"options":[{"optionId":"opaque-answer","name":"Continue","kind":"allow_once"}]}}
     ]

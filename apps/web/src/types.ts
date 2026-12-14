@@ -27,12 +27,6 @@ export type NativeSessionRecord = {
   throughTurnId: string | null;
   branchAnchorId?: string;
 };
-export type NativeSessionLink = {
-  provider: Provider;
-  nativeSessionId: string;
-  resumeCommand: string;
-  profileNote?: string;
-};
 export type Change = { path: string; additions: number; deletions: number; patch: string; binary: boolean; status?: "A" | "M" | "D" };
 export type Activity = { label: string; kind: "command" | "file_change" | "tool" | "plan"; detail?: string; files?: string[]; activityId?: string; commandId?: string };
 export type CommandOutput = { text: string; truncated: boolean; finished: boolean };

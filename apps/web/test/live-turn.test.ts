@@ -91,7 +91,7 @@ test("streams Codex message boundaries, thinking and command output and steers t
       } });
       notify("turn/completed", { turn: { id: "turn", status: "completed" } });
     });
-  `], codexHome);
+  `, "--"], codexHome);
   const service = createApi({ directory, drivers: {
     codex, antigravity: new AntigravityDriver(), claude: new ClaudeDriver(), deepseek: new DeepSeekDriver([join(directory, "unused-dsh")]), pi: new PiDriver([join(directory, "unused-pi")]),
   } });

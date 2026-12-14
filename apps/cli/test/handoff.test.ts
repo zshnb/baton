@@ -7,7 +7,7 @@ import { fileURLToPath } from "node:url";
 import { AntigravityDriver, CodexDriver } from "@baton/harness";
 import { runHandoff } from "../src/handoff.ts";
 
-test("replays bidirectional approvals, questions, native injection and the warm-session delta", { timeout: 5_000 }, async (t) => {
+test("replays bidirectional approvals, questions, MCP history pulls on cold and warm sessions", { timeout: 5_000 }, async (t) => {
   const cwd = await mkdtemp(join(tmpdir(), "baton-replay-"));
   t.after(() => rm(cwd, { recursive: true, force: true }));
   const fixture = (name: string) => fileURLToPath(new URL(`../../../packages/harness/test/${name}`, import.meta.url));
@@ -26,7 +26,9 @@ test("replays bidirectional approvals, questions, native injection and the warm-
       if (event.kind === "approval") {
         counts.approvals++;
         assert.ok(event.canAllow);
-        if (session.nativeSessionId === "agy-session") assert.match(event.detail ?? "", /producer=antigravity/);
+        assert.notEqual(event.title, "Baton history fixture");
+        if (event.title === "Other MCP server") assert.match(event.detail ?? "", /other_server/);
+        else if (session.nativeSessionId === "agy-session") assert.match(event.detail ?? "", /producer=antigravity/);
         assert.throws(() => session.respondApproval("stale", "allow"), /no longer pending/);
         session.respondApproval(event.requestId, "allow");
         assert.throws(() => session.respondApproval(event.requestId, "allow"), /no longer pending/);
@@ -39,15 +41,16 @@ test("replays bidirectional approvals, questions, native injection and the warm-
       }
       if (event.kind === "assistant_text") assert.ok(!event.text.includes("irrelevant"));
       if (event.kind === "command_output") commandOutput.push(event.text);
+      if ("label" in event) assert.notEqual(event.label, "Baton history fixture");
       if (event.kind === "file_change") counts.changes++;
       if (event.kind === "done") nativeIds.push(session.nativeSessionId);
     },
     async checkpoint(index) {
       assert.equal(await readFile(join(cwd, "baton-poc.txt"), "utf8"), lines.slice(0, index + 1).join("\n") + "\n");
-      return "1\t0\tbaton-poc.txt";
+      return { changes: [{ path: "baton-poc.txt", additions: 1, deletions: 0, binary: false, patch: "" }] };
     },
   });
   assert.deepEqual(nativeIds, ["agy-session", "codex-thread", "agy-session"]);
-  assert.deepEqual(counts, { approvals: 2, questions: 3, changes: 1 });
+  assert.deepEqual(counts, { approvals: 3, questions: 3, changes: 1 });
   assert.deepEqual(commandOutput, ["done"]);
 });

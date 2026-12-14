@@ -1,11 +1,15 @@
 import { execFile } from "node:child_process";
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { randomUUID } from "node:crypto";
 import { promisify } from "node:util";
 import { z } from "zod";
+import { historyToolNames, historyUpgradeMessage } from "./history-mcp.ts";
 import { JsonlRpc, type Command, type Params } from "./rpc.ts";
 import {
   extractImageBlocks, formatTurnPrompt, Session, type ApprovalDecision, type HarnessDriver, type HarnessSession,
-  type LoginOptions, type PermissionMode, type Probe, type Quota, type TurnInput,
+  type HistoryMcpConfig, type LoginOptions, type PermissionMode, type Probe, type Quota, type SessionOpenOptions, type TurnInput,
 } from "./session.ts";
 
 const exec = promisify(execFile);
@@ -137,9 +141,9 @@ export class ClaudeDriver implements HarnessDriver {
     await exec(executable, [...args, "auth", "login"], { cwd, env: this.#env, signal });
   }
 
-  async openSession(cwd: string, resumeNativeId?: string, permissionMode: PermissionMode = "auto"): Promise<HarnessSession> {
+  async openSession(cwd: string, resumeNativeId?: string, permissionMode: PermissionMode = "auto", { historyMcp }: SessionOpenOptions = {}): Promise<HarnessSession> {
     if (resumeNativeId) z.uuid().parse(resumeNativeId);
-    return new ClaudeSession({ command: this.#command, env: this.#env, cwd, permissionMode }, resumeNativeId);
+    return new ClaudeSession({ command: this.#command, env: this.#env, cwd, permissionMode, historyMcp }, resumeNativeId);
   }
 }
 
@@ -150,7 +154,7 @@ function connect(command: Command, cwd: string, env: NodeJS.ProcessEnv, args: st
   ], cwd, false, { env }, claudeWire);
 }
 
-type ClaudeSessionOptions = { command: Command; env: NodeJS.ProcessEnv; cwd: string; permissionMode: PermissionMode };
+type ClaudeSessionOptions = { command: Command; env: NodeJS.ProcessEnv; cwd: string; permissionMode: PermissionMode; historyMcp?: HistoryMcpConfig };
 
 class ClaudeSession implements HarnessSession {
   readonly nativeSessionId: string;
@@ -158,6 +162,7 @@ class ClaudeSession implements HarnessSession {
   #model?: string;
   #effort?: string;
   #turn?: ClaudeTurn;
+  #starting = false;
   #closed = false;
   #options: ClaudeSessionOptions;
 
@@ -168,7 +173,7 @@ class ClaudeSession implements HarnessSession {
   }
 
   async setModel(id: string, reasoning?: string): Promise<void> {
-    if (this.#turn || this.#closed) throw new Error("Cannot change the model on a busy or closed Claude Code session.");
+    if (this.#turn || this.#starting || this.#closed) throw new Error("Cannot change the model on a busy or closed Claude Code session.");
     if (!/^[\w][\w.\/:@+\[\]-]*$/.test(id)) throw new Error("Invalid Claude Code model ID.");
     if (reasoning) z.enum(["low", "medium", "high", "xhigh", "max"]).parse(reasoning);
     this.#model = id;
@@ -176,24 +181,41 @@ class ClaudeSession implements HarnessSession {
   }
 
   async *startTurn(input: TurnInput) {
-    if (this.#turn || this.#closed) throw new Error("The Claude Code session is busy or closed.");
-    const { command, cwd, env, permissionMode } = this.#options;
+    if (this.#turn || this.#starting || this.#closed) throw new Error("The Claude Code session is busy or closed.");
+    const { command, cwd, env, permissionMode, historyMcp } = this.#options;
     const args = [
       this.#resume ? "--resume" : "--session-id", this.nativeSessionId,
       ...(permissionMode === "full-access" ? ["--dangerously-skip-permissions"] : ["--permission-mode", "manual"]),
       ...(this.#model && this.#model !== "default" ? ["--model", this.#model] : []),
       ...(this.#effort ? ["--effort", this.#effort] : []),
     ];
-    const turn = new ClaudeTurn(connect(command, cwd, env, args), this.nativeSessionId);
-    this.#turn = turn;
+    let directory: string | undefined;
+    this.#starting = true;
     try {
+      if (historyMcp) {
+        directory = await mkdtemp(join(tmpdir(), "baton-claude-mcp-"));
+        const path = join(directory, "mcp.json");
+        await writeFile(path, JSON.stringify({ mcpServers: {
+          [historyMcp.serverName]: { type: "http", url: historyMcp.url, headers: { Authorization: `Bearer ${historyMcp.token}` } },
+        } }), { mode: 0o600 });
+        args.push("--mcp-config", path);
+        if (permissionMode === "auto") args.push("--allowedTools", historyToolNames(historyMcp).join(","));
+      }
+      if (this.#closed) throw new Error("The Claude Code session is closed.");
+      const turn = new ClaudeTurn(connect(command, cwd, env, args), this.nativeSessionId, historyMcp, permissionMode);
+      this.#turn = turn;
       for await (const event of turn.startTurn(input)) {
         if (event.kind === "done" && event.status === "completed") this.#resume = true;
         yield event;
       }
     } finally {
-      await turn.close();
-      this.#turn = undefined;
+      try {
+        await this.#turn?.close();
+      } finally {
+        this.#turn = undefined;
+        this.#starting = false;
+        if (directory) await rm(directory, { recursive: true, force: true });
+      }
     }
   }
 
@@ -223,8 +245,18 @@ class ClaudeTurn extends Session {
   #userId = randomUUID();
   #context?: { model: string; usedTokens: number };
 
-  constructor(rpc: JsonlRpc, id: string) {
+  #historyToolIds = new Set<string>();
+  #historyTools: string[];
+
+  #history: HistoryMcpConfig | undefined;
+  #permissionMode: PermissionMode;
+
+  constructor(rpc: JsonlRpc, id: string, history: HistoryMcpConfig | undefined,
+    permissionMode: PermissionMode) {
     super(rpc, id);
+    this.#history = history;
+    this.#permissionMode = permissionMode;
+    this.#historyTools = historyToolNames(history);
     rpc.onNotification = (method, params) => this.#onMessage(method, params);
     rpc.onRequest = (method, params) => this.#onRequest(method, params);
   }
@@ -258,6 +290,13 @@ class ClaudeTurn extends Session {
 
   #onMessage(method: string, params: Params): void {
     if (!this.active || params.parent_tool_use_id) return;
+    if (method === "system" && params.subtype === "init" && this.#history) {
+      const servers = z.array(z.object({ name: z.string(), status: z.string() })).safeParse(params.mcp_servers);
+      if (!servers.success || !servers.data.some(({ name, status }) => name === this.#history?.serverName && status === "connected")) {
+        this.emit({ kind: "done", status: "failed", error: historyUpgradeMessage("Claude Code") });
+        return;
+      }
+    }
     if (method === "rate_limit_event") {
       const quota = claudeQuota(params.rate_limit_info);
       if (quota.fiveHour || quota.weekly) this.emit({ kind: "quota", quota });
@@ -296,6 +335,10 @@ class ClaudeTurn extends Session {
             this.emit({ kind: "assistant_image", ...image, name: "generated-image" });
           }
         } else if (block.type === "tool_use" && typeof block.name === "string") {
+          if (this.#historyTools.includes(block.name)) {
+            if (typeof block.id === "string") this.#historyToolIds.add(block.id);
+            continue;
+          }
           const kind = block.name === "Bash" ? "command"
             : ["Edit", "Write", "NotebookEdit"].includes(block.name) ? "file_change" : "tool";
           const activityId = typeof block.id === "string" ? block.id : undefined;
@@ -308,6 +351,7 @@ class ClaudeTurn extends Session {
         for (const block of message.data.content) {
           if (block.type !== "tool_result") continue;
           const activityId = typeof block.tool_use_id === "string" ? block.tool_use_id : undefined;
+          if (activityId && this.#historyToolIds.has(activityId)) continue;
           for (const image of extractImageBlocks(block.content)) {
             this.emit({ kind: "assistant_image", ...image, name: "tool-image", activityId });
           }
@@ -338,6 +382,9 @@ class ClaudeTurn extends Session {
   #onRequest(method: string, params: Params): Promise<object> {
     if (method !== "can_use_tool") return this.unsupported(method);
     const { tool_name, input } = permissionRequest.parse(params);
+    if (this.#permissionMode === "auto" && this.#historyTools.includes(tool_name)) {
+      return Promise.resolve({ behavior: "allow", updatedInput: input });
+    }
     const denied = { behavior: "deny", message: "The user did not approve this request." };
     if (tool_name === "AskUserQuestion") {
       const { questions } = questionInput.parse(input);

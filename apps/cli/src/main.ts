@@ -98,9 +98,14 @@ async function main() {
         await git("add", "--", file);
         const numstat = await git("diff", "--cached", "--numstat", "--", file);
         if (!numstat) throw new Error(`Turn ${index + 1} produced no Git changes`);
+        const baseCheckpoint = (await git("rev-parse", "HEAD")).trim();
         await commit(`Baton turn ${index + 1}`);
+        const afterCheckpoint = (await git("rev-parse", "HEAD")).trim();
         console.log(`\nGit + / - / file: ${numstat.trim()}`);
-        return numstat.trim();
+        const [added, removed] = numstat.trim().split("\t");
+        return { baseCheckpoint, afterCheckpoint, changes: [
+          { path: file, additions: Number(added), deletions: Number(removed), binary: false, patch: "" },
+        ] };
       },
     });
     console.log("\nVerified Antigravity → Codex → Antigravity handoff and all three Git changes.");

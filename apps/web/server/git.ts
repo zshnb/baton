@@ -1,4 +1,4 @@
-import { execFile } from "node:child_process";
+import { execFile, spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { constants } from "node:fs";
 import { copyFile, mkdir, mkdtemp, realpath, rm } from "node:fs/promises";
@@ -257,4 +257,29 @@ export async function changesBetween(cwd: string, before: string, after: string,
   }
   await loadPatches(batch);
   return changes;
+}
+
+export async function readPatchPage(cwd: string, before: string, after: string, files: string[], offset: number, limit: number, signal: AbortSignal) {
+  const child = spawn("git", ["-c", "core.hooksPath=/dev/null", "--literal-pathspecs", "diff", "--no-ext-diff", "--no-textconv", "--no-renames",
+    "--no-color", "--submodule=short", "--unified=3", before, after, "--", ...files], {
+    cwd, env: gitEnv, stdio: ["ignore", "pipe", "ignore"], signal: AbortSignal.any([signal, AbortSignal.timeout(30_000)]),
+  });
+  const exit = new Promise<number | null>((resolve, reject) => {
+    child.once("error", reject);
+    child.once("close", resolve);
+  });
+  const read = async () => {
+    let patch = "";
+    let length = 0;
+    for await (const text of child.stdout.setEncoding("utf8") as AsyncIterable<string>) {
+      const start = Math.max(0, offset - length);
+      const end = offset + limit - length;
+      if (end > start) patch += text.slice(start, end);
+      length += text.length;
+    }
+    return { patch, length };
+  };
+  const [code, result] = await Promise.all([exit, read()]);
+  if (code !== 0) throw new Error("Could not read the historical Git patch.");
+  return result;
 }

@@ -36,7 +36,7 @@ Baton 用一套克制、轻量的原生桌面界面驱动你本机已安装并�
 ## 为什么选择 Baton
 
 - **复用你的现有订阅。** 不转卖 Token、不经第三方中转，直接通过本机官方 CLI 调用你已登录的账号与模型。
-- **同一会话，按消息换模型。** 不必在多个终端和客户端之间来回复制上下文；左下角切换或直接输入 `@codex`、`@agy`、`@claude`、`@deepseek`、`@pi`，前序对话与代码改动自动移交。
+- **同一会话，按消息换模型。** 不必在多个终端和客户端之间来回复制上下文；左下角切换或直接输入 `@codex`、`@agy`、`@claude`、`@deepseek`、`@pi`，新模型可以按需查阅前序对话和代码改动。
 - **无侵入 Git 检查点。** 每个本地轮次自动记录隐藏 Git 快照（`refs/baton/checkpoints/`），绝不污染你的提交历史与暂存区。
 - **先对比，再落地。** 在任意历史轮次重跑多个候选方案，先只读预览回复与改动、三方对比 Diff，确认满意后再点击 **Apply to workspace**。
 - **手改代码安全网。** 切换或回退分支前若检测到你在编辑器里手动改过代码，自动创建安全备份并提供一键恢复命令；重跑失败或中断自动回滚，不在工作区留下半成品。
@@ -66,7 +66,7 @@ Baton 用一套克制、轻量的原生桌面界面驱动你本机已安装并�
 
 ### 单会话跨模型接力
 
-在同一条对话里，每条消息都可以自由指定不同的 Provider、模型与推理强度，或直接用 `@codex`、`@agy`、`@claude`、`@deepseek`、`@pi` 快捷路由。切换模型时，Baton 自动移交前序对话与代码变更上下文。
+在同一条对话里，每条消息都可以自由指定不同的 Provider、模型与推理强度，或直接用 `@codex`、`@agy`、`@claude`、`@deepseek`、`@pi` 快捷路由。切换模型时，Baton 提示未读轮次，新模型可按需查询历史消息、代码变更和附件。
 
 </td>
 <td width="52%">
@@ -266,6 +266,10 @@ PATH="$HOME/.cargo/bin:$PATH" npm run desktop:build
 ```
 
 构建产物位于 `src-tauri/target/release/bundle/macos/Baton.app`（指定 Rust 目标三元组时位于对应目标目录下）。
+
+本地运行 `npm run desktop:build` 时，脚本会自动使用钥匙串中唯一可用的 Apple Development 证书，帮助 macOS 在重新构建后保留授权。首次从临时签名切换到开发证书时，可能需要重新授权一次。
+
+如果有多张开发证书，运行 `security find-identity -v -p codesigning` 查看证书，将所选证书的 SHA-1 指纹设为环境变量 `APPLE_SIGNING_IDENTITY`。没有开发证书时默认使用临时签名，也可以显式设置 `APPLE_SIGNING_IDENTITY=-`。CI 构建跳过自动选择。
 
 ### 检查、测试与命令行原型
 

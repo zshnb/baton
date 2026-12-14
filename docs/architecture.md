@@ -28,10 +28,9 @@ flowchart TB
   subgraph Core["Baton 本地编排内核 (TypeScript Sidecar · localhost WS/HTTP)"]
     Orch["Turn Tree Orchestrator (按 Thread 串行锁 + 状态机)"]
     Pool["Warm Session Pool (1 Thread -> N 活跃 Harness 进程, LRU 保活)"]
-    Handoff["Delta Handoff Engine (水位线增量摘要 + Git Diff Stat 注入)"]
     GitCkpt["Git Checkpoint Engine (隔离 GIT_INDEX_FILE + 隐藏 Refs + 三方 Diff)"]
     OutHub["CommandOutputHub (高频终端输出内存旁路 + 100ms 节流)"]
-    MiniMcp["Mini Local MCP Server (仅 2 工具: get_turn_detail / get_turn_diff)"]
+    HistoryMcp["本地历史 MCP（查询轮次、检索、Diff、附件）"]
     DB[("SQLite WAL (projects / threads / turn_nodes / turn_items / sessions)")]
   end
 
@@ -45,11 +44,12 @@ flowchart TB
   UI <-->|按需订阅命令输出| OutHub
   Orch --> DB
   Orch --> GitCkpt
-  Orch --> Handoff --> Pool
+  Orch --> Pool
+  Orch -->|绑定当前轮次的分支范围| HistoryMcp
   Pool <-->|stdio JSON-RPC| Codex
   Pool <-->|stdio ACP JSON-RPC| Agy
   Codex & Agy -->|高频输出旁路| OutHub
-  Codex & Agy -.->|按需回查早期细节| MiniMcp --> DB & GitCkpt
+  Codex & Agy -.->|按需查询历史| HistoryMcp --> DB & GitCkpt
 ```
 
 ---
@@ -115,7 +115,7 @@ CREATE TABLE turn_nodes (
   completed_at          INTEGER
 );
 
--- 归一化时间线条目（用于渲染、搜索与 Delta Handoff 抽样）
+-- 归一化时间线条目（用于渲染与搜索）
 CREATE TABLE turn_items (
   id              TEXT PRIMARY KEY,
   turn_id         TEXT NOT NULL REFERENCES turn_nodes(id),
@@ -149,7 +149,6 @@ CREATE TABLE harness_sessions (
 - **核心 RPC 方法链**：
   - 握手与探测：`initialize` → `initialized` → `account/read` / `model/list`
   - 线程控制：`thread/start`、`thread/resume`、`thread/fork`（支持从指定 Turn 原生分叉）、`thread/revert`
-  - **跨模型上下文原生注入**：**`thread/inject_items`** —— 直接将 Antigravity 产生的增量消息作为结构化 `user`/`assistant` 条目注入 Codex 线程，无需硬拼进用户 Prompt 文本。
   - 执行与流式控制：`turn/start`、`turn/steer`、`turn/interrupt`
   - 服务端下行事件：`item/agentMessage/delta`、`item/reasoning/*`、`item/commandExecution/outputDelta`（走内存旁路 `CommandOutputHub`）、`item/fileChange/patchUpdated`、`turn/completed`
   - 交互审批回调：`item/commandExecution/requestApproval`、`item/fileChange/requestApproval`、`item/tool/requestUserInput`
@@ -164,80 +163,24 @@ CREATE TABLE harness_sessions (
   - 交互审批回调：`session/request_permission`、`elicitation/create`
 - **关键协议坑点（来自 T3 Code 源码验证）**：
   1. Antigravity 的**用户提问（Ask Question）**会复用 `session/request_permission` 通道，需通过 `toolCall.toolCallId.startsWith("interaction_")` 与普通权限审批区分（参考 `/Users/zsh/workbench/github/t3code/apps/server/src/provider/acp/AntigravityProtocol.ts`）。
-  2. ACP 协议不支持原生 `thread/fork` 且单进程单会话；回滚或节点分叉重跑时，通过开启新 ACP Session + 注入截至父节点的上下文实现。
+  2. 回滚或分叉重跑时可开启新的 ACP 会话。历史 MCP 将查询范围限定在当前轮次的祖先链。
 
-### 4.3 极简统一抽象接口（`HarnessDriver`）
+### 4.3 统一驱动接口
 
-```ts
-export interface HarnessCapabilities {
-  readonly supportsNativeFork: boolean;           // Codex: true,  Antigravity: false
-  readonly supportsNativeInjectItems: boolean;    // Codex: true,  Antigravity: false
-  readonly supportsActiveSteer: boolean;          // Codex: true,  Antigravity: false
-  readonly supportsMultiThreadPerProc: boolean;   // Codex: true,  Antigravity: false
-  readonly supportsInSessionModelSwitch: boolean; // Both: true
-}
-
-export interface HarnessDriver {
-  readonly kind: "codex" | "antigravity";
-  readonly capabilities: HarnessCapabilities;
-
-  probe(): Promise<{ available: boolean; signedIn: boolean; models: ModelInfo[] }>;
-  openSession(input: { cwd: string; mcpServerUrl: string; resumeNativeId?: string }): Promise<HarnessSession>;
-}
-
-export interface HarnessSession {
-  readonly nativeSessionId: string;
-  setModel(modelId: string, options?: Record<string, unknown>): Promise<void>;
-  setRuntimeMode(mode: "supervised" | "auto" | "full_access"): Promise<void>;
-  injectHistory?(items: CanonicalHistoryItem[]): Promise<void>; // Codex 原生走 thread/inject_items
-  forkFromTurn?(nativeTurnId: string): Promise<HarnessSession>; // Codex 原生走 thread/fork
-  startTurn(input: { prompt: string; attachments: Attachment[]; inlineContext?: string }): AsyncIterable<NormalizedEvent>;
-  respondApproval(requestId: string, decision: ApprovalDecision): Promise<void>;
-  respondUserInput(requestId: string, answers: Record<string, string[]>): Promise<void>;
-  interrupt(): Promise<void>;
-  close(): Promise<void>;
-}
-```
+[`HarnessDriver` 和 `HarnessSession`](../packages/harness/src/session.ts) 负责打开或恢复会话、执行请求以及处理流式事件。Baton 在打开会话时提供历史 MCP 的地址和凭据。
 
 ---
 
-## 5. 杀手级机制一：热会话池 + 水位线 Delta Handoff
+## 5. 会话复用与按需查询历史
 
-为消除“每条消息换模型”的延迟和上下文割裂，Baton 采用 **1 Thread → N 活跃进程池（LRU 保活 15 分钟）** + **按路径水位线增量交接**：
+Baton 按线程、分支和 Provider 复用会话。切换时，如果该会话落后于当前分支，Baton 在新请求前附上未读轮次范围，并在有变更时附上简短的文件清单。需要正文、附件或改动细节时，模型调用本地只读工具。
 
-```mermaid
-sequenceDiagram
-  participant U as 用户
-  participant O as Baton Orchestrator
-  participant A as Antigravity (agy acp)
-  participant C as Codex (codex app-server)
-  participant G as Git Checkpoint
+- `list_turns` 和 `search_turns` 可浏览或检索当前分支上已完成的轮次。
+- `get_turns` 可分页读取提问、追加指令和回复。
+- `get_diff` 可查看单轮或一段轮次的 Git 变更。
+- `get_attachment` 可读取历史文件和图片。
 
-  U->>O: Turn 1 (选 Antigravity)
-  O->>G: 抓基线 C0
-  O->>A: session/prompt (原生首轮)
-  A-->>O: 流式输出 + 改文件
-  O->>G: 抓快照 C1, 算 diff(C0..C1)
-  Note over A: 保持热连接, lastSeen = T1
-
-  U->>O: Turn 2 (切 Codex)
-  O->>O: 计算 Codex 缺失增量: [T1] + diffStat(C0..C1)
-  O->>C: thread/start + thread/inject_items(T1增量)
-  O->>C: turn/start (用户 Turn 2 指令)
-  C-->>O: 流式输出 + 改文件
-  O->>G: 抓快照 C2, 算 diff(C1..C2)
-  Note over C: 保持热连接, lastSeen = T2
-
-  U->>O: Turn 3 (切回 Antigravity)
-  O->>O: 命中热池! 仅抽增量 (T1..T2] = [T2] + diffStat(C1..C2)
-  O->>A: session/prompt ([Delta Context of T2] + Turn 3 指令)
-  A-->>O: 零冷启动, 带着 T1 原生记忆 + T2 精确变更继续干活
-  O->>G: 抓快照 C3
-```
-
-**两重保底确保上下文又准又省 Token**：
-1. **代码变更实证优先**：Delta 上下文中不仅放对话结论，还放 Git Checkpoint 算出的**精确变更文件与关键 hunk 摘要**——接棒模型不会靠猜，一眼知道上一任改了哪里。
-2. **超预算按需 MCP 召回**：单次交接上下文严格控制在预算内（默认 12k–16k tokens）；被省略的早期 Turn 会列出 `turnId`，并在头部提示模型如有需要可调用本地迷你 MCP 的 `get_turn_detail(turnId)` 或 `get_turn_diff(turnId)` 自取。
+每个原生会话使用独立凭据。Baton 在执行期间把查询范围绑定到当前轮次的祖先链，轮次结束时解绑。Codex、Antigravity、Claude Code、DeepSeek 和 Pi 使用同一套历史查询服务。
 
 ---
 
@@ -256,9 +199,7 @@ sequenceDiagram
 2. **还原起点快照 `C2`**（`Turn 3a.base_checkpoint_ref`）：
    - *Phase 1（原地切换）*：将主工作区原子检出至 `C2`（`git read-tree --reset -u` + 清理未追踪新增文件，保留 `.gitignore` 忽略项如 `node_modules`）。
    - *Phase 2（后台并发 Worktree）*：基于 `C2` 拉起隐藏临时 Worktree，主工作区维持 `C3a` 毫发无损，可边看 `3a` 边等 `3b` 跑完。
-3. **对齐目标 Harness 的上下文至 `Turn 2`**：
-   - 若重跑目标是 **Codex** 且 `Turn 2` 曾跑过 Codex → 直接 `thread/fork` 从 `Turn 2` 原生分叉；否则新建线程 + `thread/inject_items([T1..T2])`。
-   - 若重跑目标是 **Antigravity** → 开启新 ACP Session + 注入 `[T1..T2]` 紧凑历史与 `diff(C0..C2)`。
+3. **打开目标 Harness 会话**。Codex 可从最近的可用原生轮次分叉。历史工具只开放截至 `Turn 2` 的已完成祖先轮次。
 4. **执行 `Turn 3b` 并抓取快照 `C3b`**，挂载为 `Turn 3a` 的兄弟节点（共享 `parent_turn_id = T2` 与 `variant_group_id`）。
 5. **三方 Diff 对比抽屉（基于 `@pierre/diffs`）**：
    - 视图 1：**A 方案改动** `git diff C2..C3a`
@@ -289,7 +230,7 @@ sequenceDiagram
 
 | 阶段 | 周期建议 | 核心交付物 | 验收标准（可直接自用） |
 | :--- | :--- | :--- | :--- |
-| **M1 · 双协议核心 POC** | 第 1 周 | Monorepo 骨架 + `CodexDriver` (`codex app-server`) + `AntigravityDriver` (`agy acp`) + JSON-RPC 帧录制回放测试 | 用一条脚本在真实 Git 仓库里完成：`Turn 1 Antigravity 改代码 → Turn 2 Codex via thread/inject_items 接力 → Turn 3 回 Antigravity`，全程流式输出与审批正常。 |
+| **M1 · 双协议核心 POC** | 第 1 周 | Monorepo 骨架 + `CodexDriver` (`codex app-server`) + `AntigravityDriver` (`agy acp`) + JSON-RPC 帧录制回放测试 | 用一条脚本在真实 Git 仓库里完成：`Turn 1 Antigravity 改代码 → Turn 2 Codex 通过历史工具接力 → Turn 3 回 Antigravity`，全程流式输出与审批正常。 |
 | **M2 · Tauri 桌面端闭环** | 第 2 周 | Tauri 2 壳 + TS Sidecar 托管 + SQLite Turn Tree + React 极简对话流 + 审批卡片 + 隔离 Git Checkpoint 自动抓取 | 可以在原生 macOS Tauri 窗口里打开本地项目、每条消息自由切 Codex/Antigravity 写代码、点击每条消息查看真实 Diff。 |
 | **M3 · 杀手功能：节点重跑对比 Diff** | 第 3 周 | Turn 变体分组 + Phase 1 原地 Checkpoint 回滚重跑 + `@pierre/diffs` 三方对比抽屉（含 `A vs B` 分歧模式）+ 一键采纳 & 安全备份 | 在任意历史消息上点「换模型重跑」，跑完瞬间对比两个模型的改法差异，点「采纳」后无缝继续下一轮对话。 |
-| **M4 · 重度 Coding 打磨** | 第 4 周 | Phase 2 隐藏 Worktree 后台并发重跑 + 迷你回查 MCP（`get_turn_detail`/`get_turn_diff`）+ `CommandOutputHub` 流控 + `@` 文件引用/截图粘贴 + 快捷键 | 作为主力日常 Coding 客户端稳定狗食，切换无卡顿、无内存泄漏、无丢代码风险。 |
+| **M4 · 重度 Coding 打磨** | 第 4 周 | Phase 2 隐藏 Worktree 后台并发重跑 + 本地历史 MCP+ `CommandOutputHub` 流控 + `@` 文件引用/截图粘贴 + 快捷键 | 作为主力日常 Coding 客户端稳定狗食，切换无卡顿、无内存泄漏、无丢代码风险。 |

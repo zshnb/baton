@@ -174,7 +174,7 @@ test("DeepSeek discovers per-model effort, exchanges ACP events, and restores se
     await session.setModel(vision, "low");
     const events: TurnEvent[] = [];
     for await (const event of session.startTurn({
-      prompt: "question", inlineContext: "prior", images,
+      prompt: "question", handoffNotice: "prior", images,
     })) {
       events.push(event);
       if (event.kind === "approval") {

@@ -5,7 +5,7 @@ import { isAbsolute, join } from "node:path";
 import { createInterface } from "node:readline";
 import { z } from "zod";
 import { JsonlRpc, RpcError, type Command, type Params } from "./rpc.ts";
-import { decodeBase64Image, extractImageBlocks, formatTurnPrompt, NativeSessionActiveWriterError, NativeSessionReferencedError, NativeSessionUnavailableError, Session, stripImagePayloads, type ContextUsage, type HarnessDriver, type HarnessSession, type HistoryItem, type LoginOptions, type Model, type PermissionMode, type Probe, type Quota, type SessionOpenOptions, type SkillReference, type TurnInput } from "./session.ts";
+import { decodeBase64Image, extractImageBlocks, formatTurnPrompt, NativeSessionActiveWriterError, NativeSessionReferencedError, NativeSessionUnavailableError, Session, stripImagePayloads, type ContextUsage, type HarnessDriver, type HarnessSession, type HistoryMcpConfig, type LoginOptions, type Model, type PermissionMode, type Probe, type Quota, type SessionOpenOptions, type SkillReference, type TurnInput } from "./session.ts";
 
 const thread = z.object({ thread: z.object({ id: z.string().min(1) }) });
 const status = z.object({
@@ -80,8 +80,15 @@ export class CodexDriver implements HarnessDriver {
     if (home) this.#env = { ...process.env, CODEX_HOME: home };
   }
 
-  async #connect(cwd: string, signal?: AbortSignal): Promise<JsonlRpc> {
-    const rpc = new JsonlRpc(this.#command, cwd, false, { env: this.#env, signal });
+  async #connect(cwd: string, signal?: AbortSignal, history?: HistoryMcpConfig): Promise<JsonlRpc> {
+    const [executable, ...args] = this.#command;
+    const key = history && `mcp_servers.${history.serverName}`;
+    const command: Command = history ? [executable, ...args,
+      "-c", `${key}.url=${JSON.stringify(history.url)}`,
+      "-c", `${key}.bearer_token_env_var="BATON_HISTORY_MCP_TOKEN"`,
+    ] : this.#command;
+    const env = history ? { ...process.env, ...this.#env, BATON_HISTORY_MCP_TOKEN: history.token } : this.#env;
+    const rpc = new JsonlRpc(command, cwd, false, { env, signal });
     try {
       await rpc.request("initialize", {
         clientInfo: { name: "baton", title: "Baton", version: "0.1.0" },
@@ -231,7 +238,7 @@ export class CodexDriver implements HarnessDriver {
   }
 
   async openSession(cwd: string, resumeNativeId?: string, permissionMode: PermissionMode = "auto", options?: SessionOpenOptions): Promise<HarnessSession> {
-    const rpc = await this.#connect(cwd);
+    const rpc = await this.#connect(cwd, undefined, options?.historyMcp);
     try {
       const workdir = resumeNativeId ? cwd : await realpath(cwd);
       const policy = sessionPolicy(workdir, permissionMode);
@@ -253,7 +260,7 @@ export class CodexDriver implements HarnessDriver {
       if (resumeNativeId && opened.thread.id !== resumeNativeId) {
         throw new Error("Codex resumed a different thread than requested.");
       }
-      return new HarnessSessionCodex(rpc, opened.thread.id);
+      return new HarnessSessionCodex(rpc, opened.thread.id, options?.historyMcp);
     } catch (error) {
       await rpc.close();
       if (resumeNativeId && activeWriter(error, "thread/resume", resumeNativeId)) {
@@ -264,8 +271,8 @@ export class CodexDriver implements HarnessDriver {
     }
   }
 
-  async forkSession(cwd: string, nativeSessionId: string, lastTurnId: string, permissionMode: PermissionMode): Promise<HarnessSession | undefined> {
-    const rpc = await this.#connect(cwd);
+  async forkSession(cwd: string, nativeSessionId: string, lastTurnId: string, permissionMode: PermissionMode, options?: SessionOpenOptions): Promise<HarnessSession | undefined> {
+    const rpc = await this.#connect(cwd, undefined, options?.historyMcp);
     try {
       const opened = thread.parse(await rpc.request("thread/fork", {
         ...sessionPolicy(cwd, permissionMode), threadId: nativeSessionId, lastTurnId, excludeTurns: true, ephemeral: false,
@@ -278,7 +285,7 @@ export class CodexDriver implements HarnessDriver {
         await rpc.close();
         return undefined;
       }
-      return new HarnessSessionCodex(rpc, opened.thread.id);
+      return new HarnessSessionCodex(rpc, opened.thread.id, options?.historyMcp);
     } catch (error) {
       await rpc.close();
       if (error instanceof RpcError) return undefined;
@@ -340,8 +347,11 @@ class HarnessSessionCodex extends Session {
   #summaryParts = new Set<string>();
   #summaryItems = new Set<string>();
 
-  constructor(rpc: JsonlRpc, id: string) {
+  #history: HistoryMcpConfig | undefined;
+
+  constructor(rpc: JsonlRpc, id: string, history?: HistoryMcpConfig) {
     super(rpc, id);
+    this.#history = history;
     rpc.onNotification = (method, params) => this.#notification(method, params);
     rpc.onRequest = (method, params) => this.#request(method, params);
   }
@@ -351,18 +361,6 @@ class HarnessSessionCodex extends Session {
     if (!id.trim()) throw new Error("Codex requires a model ID");
     this.#model = id;
     this.#reasoning = reasoning;
-  }
-
-  async injectHistory(items: HistoryItem[]): Promise<void> {
-    this.assertIdle();
-    if (!items.length) return;
-    await this.rpc.request("thread/inject_items", {
-      threadId: this.nativeSessionId,
-      items: items.map(({ role, text }) => ({
-        type: "message", role,
-        content: [{ type: role === "user" ? "input_text" : "output_text", text }],
-      })),
-    });
   }
 
   protected async begin(input: TurnInput): Promise<void> {
@@ -473,6 +471,8 @@ class HarnessSessionCodex extends Session {
         if (summary.success) this.#summary(summary.data.join("\n\n"), item.id, 0);
       }
       if (["userMessage", "agentMessage", "reasoning"].includes(item.type)) return;
+      if (this.#history && item.type === "mcpToolCall" && item.server === this.#history.serverName
+        && typeof item.tool === "string" && this.#history.allowedTools.includes(item.tool)) return;
       const kind = item.type === "commandExecution" ? "command" : item.type === "fileChange" ? "file_change" : "tool";
       const label = kind === "command" && typeof item.command === "string" ? `Command: ${item.command}`
         : typeof item.tool === "string" ? item.tool

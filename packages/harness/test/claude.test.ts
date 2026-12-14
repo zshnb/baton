@@ -31,6 +31,19 @@ test("Claude Code probes models, streams text once, brokers permissions, and res
       send({type: "result", subtype: "success", result: value,
         modelUsage: {sonnet: {canonicalModel: "claude-sonnet", contextWindow: 200000, inputTokens: 12345}}});
     };
+    const checkHistory = () => {
+      const config = args[args.indexOf("--mcp-config") + 1];
+      const fs = require("node:fs");
+      assert.equal(fs.statSync(config).mode & 0o777, 0o600);
+      assert.deepEqual(JSON.parse(fs.readFileSync(config, "utf8")).mcpServers.baton_history, {
+        type: "http", url: "http://127.0.0.1:1/mcp", headers: { Authorization: "Bearer unit-test" },
+      });
+      assert.equal(args[args.indexOf("--allowedTools") + 1], "mcp__baton_history__get_turns");
+      assert.equal(args.includes("--strict-mcp-config"), false);
+      send({type: "system", subtype: "init", mcp_servers: [{name: "baton_history", status: "connected"}]});
+      send({type: "control_request", request_id: "history", request: {subtype: "can_use_tool",
+        tool_name: "mcp__baton_history__get_turns", input: {turns: [1]}}});
+    };
     readline.createInterface({input: process.stdin}).on("line", line => {
       const frame = JSON.parse(line);
       if (frame.type === "control_request") {
@@ -44,6 +57,13 @@ test("Claude Code probes models, streams text once, brokers permissions, and res
         assert.equal(args[args.indexOf("--model") + 1], "sonnet");
         assert.equal(args[args.indexOf("--effort") + 1], "high");
         assert.equal(frame.message.content[1].source.data, "AQID");
+        checkHistory();
+      } else if (frame.type === "control_response" && frame.response.request_id === "history") {
+        assert.deepEqual(frame.response.response, {behavior: "allow", updatedInput: {turns: [1]}});
+        send({type: "control_request", request_id: "third-party", request: {subtype: "can_use_tool",
+          tool_name: "mcp__thirdparty__get_turns", input: {turns: [1]}}});
+      } else if (frame.type === "control_response" && frame.response.request_id === "third-party") {
+        assert.equal(frame.response.response.behavior, "allow");
         send({type: "assistant", message: {content: [{type: "tool_use", name: "Bash", input: {command: "pwd"}}]}});
         send({type: "control_request", request_id: "approval", request: {subtype: "can_use_tool", tool_name: "Bash", input: {command: "pwd"}}});
       } else if (frame.type === "control_response" && frame.response.request_id === "approval") {
@@ -68,7 +88,10 @@ test("Claude Code probes models, streams text once, brokers permissions, and res
       for await (const event of session.startTurn({ prompt: "Test", ...(withImage ? {
         images: [{ mimeType: "image/png", data: Uint8Array.of(1, 2, 3) }],
       } : {}) })) {
-        if (event.kind === "approval") session.respondApproval(event.requestId, "allow");
+        if (event.kind === "approval") {
+          assert.doesNotMatch(event.title, /mcp__baton_history/);
+          session.respondApproval(event.requestId, "allow");
+        }
         if (event.kind === "question") session.respondUserInput(event.requestId, { "0": ["Yes"] });
         events.push(event);
       }
@@ -76,10 +99,12 @@ test("Claude Code probes models, streams text once, brokers permissions, and res
     return events;
   }
 
-  const session = await driver.openSession(process.cwd());
+  const session = await driver.openSession(process.cwd(), undefined, "auto", { historyMcp: {
+    serverName: "baton_history", token: "unit-test", url: "http://127.0.0.1:1/mcp", allowedTools: ["get_turns"],
+  } });
   await session.setModel("sonnet", "high");
   const first = await collect(session, true);
-  assert.deepEqual(first.map(({ kind }) => kind), ["command", "approval", "question", "quota", "assistant_text", "context_usage", "done"]);
+  assert.deepEqual(first.map(({ kind }) => kind), ["approval", "command", "approval", "question", "quota", "assistant_text", "context_usage", "done"]);
   assert.deepEqual(first.find(({ kind }) => kind === "context_usage"),
     { kind: "context_usage", usage: { usedTokens: 10_000, contextWindow: 200_000 } });
   assert.deepEqual(first.find(({ kind }) => kind === "quota"), { kind: "quota", quota: {

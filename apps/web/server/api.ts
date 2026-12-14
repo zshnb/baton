@@ -5,21 +5,22 @@ import { homedir, tmpdir } from "node:os";
 import { join, sep } from "node:path";
 import { gt, parse as parseVersion } from "semver";
 import { z } from "zod";
-import { NativeSessionActiveWriterError, NativeSessionReferencedError, NativeSessionUnavailableError, type HarnessDriver, type HarnessSession, type HistoryItem, type PermissionMode, type Quota } from "@baton/harness";
+import { NativeSessionActiveWriterError, NativeSessionReferencedError, NativeSessionUnavailableError, type HarnessDriver, type HarnessSession, type PermissionMode, type Quota } from "@baton/harness";
 import { maxAttachmentBytes, maxAttachments } from "../src/attachments.ts";
 import { imageTypes, maxImageBytes, maxImages, maxPreviewImageBytes, type DisplayImageType, type ImageType } from "../src/images.ts";
 import { isProjectFileLink } from "../src/links.ts";
 import { fileSearchQueryLimit, skillSearchQueryLimit } from "../src/mentions.ts";
 import type { Catalog, Interaction, LoginState, NativeSessionRecord, Project, ProjectDeletion, Provider, ProviderStatus, PublicRelease, StreamMessage, Thread, ThreadView, Turn, WorkspaceChange } from "../src/types.ts";
-import { conversationWidths, queueModes, updateActivity } from "../src/types.ts";
+import { conversationWidths, providerExecutable, queueModes, updateActivity } from "../src/types.ts";
 import { activityFiles } from "../src/activity-files.ts";
 import { CommandOutputHub } from "./command-output.ts";
 import { attachmentName, stageAttachments } from "./attachments.ts";
 import { ProjectFileSearch } from "./file-search.ts";
 import { currentBranch, changesBetween, checkpointTree, deleteCheckpoints, deleteThreadCheckpoints, gitCheckouts, locateProject, restoreCheckpoint, saveCheckpoint, saveSafetyCheckpoint, scratchProject, snapshot } from "./git.ts";
+import { buildHandoffNotice, HistoryMcpServer, type HistoryLease } from "./history-mcp.ts";
 import { loadThreadImage, sendImageResponse, sniffDisplayImageType } from "./images.ts";
 import { externalLink, openProjectFile, openProjectFolder, resolveProjectFile, resolveWorkspaceFile, revealProjectFile } from "./links.ts";
-import { configuredDriver, defaultProviderSettings, modelVisibility, nativeLink, providerConfig, providerConnection, providerDirectory, providerId, providerProfile } from "./providers.ts";
+import { configuredDriver, defaultProviderSettings, modelVisibility, providerConfig, providerConnection, providerDirectory, providerId, providerProfile } from "./providers.ts";
 import { SkillSearch } from "./skills.ts";
 import { Store, type StoredAttachment, type StoredImage } from "./store.ts";
 
@@ -57,13 +58,14 @@ const response = z.object({
   answers: z.record(z.string(), z.array(z.string().max(4_000)).max(12)).optional(),
 });
 
-type SessionEntry = { session: HarnessSession; record: NativeSessionRecord; permissionMode: PermissionMode; imageModel?: string; timeout?: ReturnType<typeof setTimeout> };
+type SessionEntry = { session: HarnessSession; history: HistoryLease; record: NativeSessionRecord; permissionMode: PermissionMode; imageModel?: string; timeout?: ReturnType<typeof setTimeout> };
 type Active = {
   projectId: string;
   threadId: string;
   provider: Provider;
   turn: Turn;
   session?: HarnessSession;
+  history?: HistoryLease;
   steer?: (prompt: string) => Promise<void>;
   steering?: Promise<void>;
   signal: AbortController;
@@ -229,24 +231,6 @@ const displayImageExtensionByMime: Record<DisplayImageType, string> = {
   "image/svg+xml": "svg",
 };
 
-function historyItems(turns: Turn[], fullReplyId?: string): HistoryItem[] {
-  return turns.slice(-12).flatMap((turn) => {
-    const files = turn.changes.slice(0, 12).map((change) =>
-      `${change.path} (+${change.additions}/-${change.deletions})`);
-    const steers = turn.steers?.map(({ prompt }) => prompt).join("\n").slice(-4_000);
-    const reply = turn.id === fullReplyId ? turn.answer : turn.answer.slice(-4_000);
-    const assistantText = [reply, turn.assistantImages?.length ? "[Images were generated in this turn.]" : ""]
-      .filter(Boolean).join("\n");
-    return [
-      { role: "user", text: turn.prompt.slice(0, 4_000) + (turn.images?.length ? "\n[Images were attached to this message.]" : "")
-        + (turn.attachments?.length ? "\n[Files attached to this message: " + turn.attachments.map(({ name }) => name).join(", ") + ".]" : "")
-        + (steers ? `\nAdditional instructions sent during the turn:\n${steers}` : "") },
-      { role: "assistant", text: assistantText || "Turn completed." },
-      ...(files.length ? [{ role: "user" as const, text: `Git changes from that turn: ${files.join(", ")}` }] : []),
-    ];
-  });
-}
-
 export function createApi(options: {
   directory?: string;
   drivers?: Record<Provider, HarnessDriver>;
@@ -256,6 +240,7 @@ export function createApi(options: {
 } = {}) {
   const directory = options.directory ?? process.env.BATON_DATA_DIR ?? join(homedir(), ".baton");
   const store = new Store(directory);
+  const historyMcp = new HistoryMcpServer(store);
   const commandOutput = new CommandOutputHub();
   const fileSearch = new ProjectFileSearch();
   const skillSearch = new SkillSearch(directory);
@@ -375,6 +360,11 @@ export function createApi(options: {
     }
   }
 
+  async function closeSession(entry: SessionEntry): Promise<void> {
+    clearTimeout(entry.timeout);
+    await Promise.all([entry.history.close(), entry.session.close()]);
+  }
+
   async function resetProvider(provider: Provider): Promise<void> {
     invalidateCatalog(provider);
     quotaReads.delete(provider);
@@ -382,9 +372,8 @@ export function createApi(options: {
     const sessions: Promise<void>[] = [];
     for (const [key, entry] of warm) {
       if (!key.endsWith(`:${provider}`)) continue;
-      clearTimeout(entry.timeout);
       warm.delete(key);
-      sessions.push(entry.session.close());
+      sessions.push(closeSession(entry));
     }
     await Promise.all(sessions);
   }
@@ -433,6 +422,7 @@ export function createApi(options: {
 
   function stop(run: Active): void {
     run.signal.abort(new Error("Turn stopped."));
+    void run.history?.close();
     void run.session?.close();
   }
 
@@ -440,9 +430,8 @@ export function createApi(options: {
     const sessions: Promise<void>[] = [];
     for (const [key, entry] of warm) {
       if (entry.record.threadId !== threadId) continue;
-      clearTimeout(entry.timeout);
       warm.delete(key);
-      sessions.push(entry.session.close());
+      sessions.push(closeSession(entry));
     }
     return sessions;
   }
@@ -816,6 +805,7 @@ export function createApi(options: {
     const imageModel = input.provider === "deepseek" && images.length ? input.model : undefined;
     let entry = warm.get(key);
     clearTimeout(entry?.timeout);
+    let openingHistory: HistoryLease | undefined;
     let origin: { nativeKey?: string } | undefined;
     let staged: Awaited<ReturnType<typeof stageAttachments>> | undefined;
     try {
@@ -823,29 +813,32 @@ export function createApi(options: {
       if (entry && (entry.permissionMode !== permissionMode
         || (imageModel !== undefined && entry.imageModel !== imageModel)
         || (input.resumeCodexThread && entry.session.nativeSessionId !== input.resumeCodexThread))) {
-        const previousSession = entry.session;
+        const previousEntry = entry;
         entry = undefined;
         warm.delete(key);
-        await previousSession.close();
+        await closeSession(previousEntry);
         run.signal.signal.throwIfAborted();
       }
       if (!entry) {
         let saved = linkedSession;
         const harness = driver(input.provider);
+        let history = openingHistory = await historyMcp.issue();
+        const sessionOptions = () => ({ restoreArchived: !!input.resumeCodexThread, imageModel, historyMcp: history.config });
         let forked: HarnessSession | undefined;
         if (previous.length && !saved && input.provider === "codex" && harness.forkSession) {
           const common = store.latestNativeCodexTurn(previous, profile);
           if (common) {
-            forked = await harness.forkSession(project.path, common.nativeSessionId, common.nativeKey, permissionMode);
+            forked = await harness.forkSession(project.path, common.nativeSessionId, common.nativeKey, permissionMode, sessionOptions());
             if (forked) {
               saved = { threadId: thread.id, provider: input.provider, profile, nativeSessionId: forked.nativeSessionId,
                 throughTurnId: common.id, branchAnchorId: turn.branchAnchorId };
+            } else {
+              await history.close();
+              history = openingHistory = await historyMcp.issue();
             }
           }
         }
-        const open = (nativeId?: string) => harness.openSession(project.path, nativeId, permissionMode, {
-          restoreArchived: !!input.resumeCodexThread, imageModel,
-        });
+        const open = (nativeId?: string) => harness.openSession(project.path, nativeId, permissionMode, sessionOptions());
         const session = forked ?? await open(saved?.nativeSessionId).catch(async (error: unknown) => {
           if (saved && error instanceof NativeSessionActiveWriterError) {
             before = undefined;
@@ -857,41 +850,51 @@ export function createApi(options: {
           if (!saved || !(error instanceof NativeSessionUnavailableError)) throw error;
           run.signal.signal.throwIfAborted();
           saved = undefined;
+          await history.close();
+          history = openingHistory = await historyMcp.issue();
           const label = "Replaced unavailable native session";
           const activity = {
             kind: "tool", label,
-            detail: "Baton will restore recent history into a new session.",
+            detail: "The new session can retrieve prior turns through Baton history tools.",
           } as const;
           turn.activities = updateActivity(turn.activities, activity);
           run.send({ type: "activity", label, activity });
           return open();
         });
-        entry = { session, permissionMode, imageModel, record: saved ?? {
+        entry = { session, history, permissionMode, imageModel, record: saved ?? {
           threadId: thread.id, provider: input.provider, profile,
           nativeSessionId: session.nativeSessionId, throughTurnId: null, branchAnchorId: turn.branchAnchorId,
         } };
+        openingHistory = undefined;
         warm.set(key, entry);
         // Claude and Pi preselect their IDs and create the native session during the turn.
         if (!saved && !rerun && input.provider !== "claude" && input.provider !== "pi") store.saveNativeSession(entry.record);
       }
       run.session = entry.session;
+      run.history = entry.history;
       run.signal.signal.throwIfAborted();
       if (input.model) await entry.session.setModel(input.model, input.reasoning);
       const { throughTurnId } = entry.record;
-      const seen = previous.findIndex(({ id }) => id === throughTurnId);
-      const missing = previous.slice(seen + 1);
+      const seen = previous.findIndex(({ id }) => id === throughTurnId) + 1;
       const alreadyNative = store.nativeTurnIds(entry.record);
-      const latest = previous.at(-1);
-      const fullReplyId = latest && (latest.provider !== input.provider || latest.model !== input.model) ? latest.id : undefined;
-      const delta = historyItems(missing.filter(({ id }) => !alreadyNative.has(id)), fullReplyId);
-      if (delta.length && entry.session.injectHistory) {
-        await entry.session.injectHistory(delta);
-        entry.record = { ...entry.record, throughTurnId: missing.at(-1)!.id };
-        if (!rerun) store.saveNativeSession(entry.record);
+      const unseen = previous.slice(seen).flatMap(({ id }, index) => alreadyNative.has(id) ? [] : [seen + index + 1]);
+      // Claude Code starts its subprocess and verifies MCP in startTurn().
+      if (unseen.length && input.provider !== "claude" && !await entry.history.waitForTools(run.signal.signal)) {
+        throw new Error(`The Baton history tools did not connect. Update ${providerExecutable[input.provider]} to a version that supports Streamable HTTP MCP.`);
       }
+      const handoffNotice = await buildHandoffNotice(project.path, previous, unseen, seen);
       run.signal.signal.throwIfAborted();
-      const inlineContext = delta.length && !entry.session.injectHistory
-        ? `Prior turns from the same thread (JSON):\n${JSON.stringify(delta)}` : undefined;
+      entry.history.bind({
+        projectPath: project.path, turns: previous, unseen,
+        // These providers can run text-only models that omit MCP image blocks.
+        stageImages: input.provider === "deepseek" || input.provider === "pi",
+        onRead(label) {
+          if (run.signal.signal.aborted) return;
+          const activity = { kind: "tool" as const, label: label.slice(0, 160), activityId: randomUUID() };
+          turn.activities = updateActivity(turn.activities, activity);
+          run.send({ type: "activity", label: activity.label, activity });
+        },
+      });
       if (attachments.length) staged = await stageAttachments(attachments);
       const skillRoot = thread.projectId ? project.path : undefined;
       async function skillInput(prompt: string, context?: string) {
@@ -909,7 +912,7 @@ export function createApi(options: {
       }
       const withSkills = await skillInput(input.prompt, staged?.context);
       run.signal.signal.throwIfAborted();
-      const turnInput = { ...withSkills, inlineContext, ...(images.length ? { images } : {}) };
+      const turnInput = { ...withSkills, handoffNotice, ...(images.length ? { images } : {}) };
       origin = {};
       const steer = entry.session.steer?.bind(entry.session);
       if (steer) {
@@ -1007,12 +1010,13 @@ export function createApi(options: {
         run.steer = undefined;
         run.send({ type: "steerable", enabled: false });
       }
+      await Promise.all([entry?.history.release(), openingHistory?.close()]);
       commandOutput.finishTurn(turn.id);
       if (staged) await rm(staged.directory, { recursive: true, force: true }).catch(() => {});
       try {
         if (entry && (turn.status !== "completed" || run.signal.signal.aborted)) {
           warm.delete(key);
-          await entry.session.close();
+          await closeSession(entry);
         }
         if (before) {
           try {
@@ -1040,7 +1044,7 @@ export function createApi(options: {
           turn.error = "Turn stopped.";
         }
         if (rerun && turn.status !== "completed") {
-          if (entry) await entry.session.close();
+          if (entry) await closeSession(entry);
           warm.delete(key);
           const recovery = store.recovery(project.id)!;
           await restoreCheckpoint(project.path, await snapshot(project.path), recovery);
@@ -1048,11 +1052,11 @@ export function createApi(options: {
         const notification = store.finish(turn, entry?.record, origin, rerun ? project.id : undefined);
         quotaReads.delete(input.provider);
         if (entry && warm.get(key) === entry) {
-          entry.record.throughTurnId = turn.id;
-          const session = entry.session;
+          if (turn.status === "completed") entry.record.throughTurnId = turn.id;
+          const idleEntry = entry;
           entry.timeout = setTimeout(() => {
             warm.delete(key);
-            void session.close();
+            void closeSession(idleEntry);
           }, 15 * 60_000).unref();
         }
         fileSearch.invalidate(project.path);
@@ -1061,7 +1065,7 @@ export function createApi(options: {
           notification: notification && { ...notification, title: updatedThread?.title ?? thread.title } });
       } catch (error) {
         warm.delete(key);
-        await entry?.session.close();
+        if (entry) await closeSession(entry);
         if (rerun) await recoverWorkspace(project);
         throw error;
       } finally {
@@ -1430,26 +1434,6 @@ export function createApi(options: {
         if (path.length === 4 && path[3] === "delete") {
           return json(res, await deleteThread(z.uuid().parse(path[2])));
         }
-        if (path[2] && path[3] === "native-sessions") {
-          const { thread, project } = projectsThread(path[2]);
-          requireThreadNotDeleting(thread.id);
-          requireProjectNotDeleting(project.id);
-          if (workspaceOperations.has(project.id) || [...active.values()].some((run) => run.projectId === project.id)) {
-            throw new HttpError(409, "Finish the current turn before opening a native session.");
-          }
-          const links = [];
-          for (const provider of providerId.options) {
-            const config = settings(provider);
-            const record = store.nativeSession(thread.id, provider, profileFor(provider));
-            const link = record && nativeLink(record, config, project.path);
-            if (link) links.push(link);
-          }
-          await Promise.all(closeThreadSessions(thread.id));
-          requireThreadNotDeleting(thread.id);
-          requireProjectNotDeleting(project.id);
-          if (!store.thread(thread.id)) throw new HttpError(404, "Thread not found.");
-          return json(res, links);
-        }
         if (path.length === 2) {
           const { projectId } = threadProject.partial().parse(data);
           if (!projectId) return json(res, await withStandaloneWorkspace((workspace) => store.createThread(workspace)));
@@ -1522,10 +1506,8 @@ export function createApi(options: {
         await Promise.allSettled(workspaceOperations.values());
         for (const run of active.values()) stop(run);
         await Promise.all([...active.values()].map((run) => run.done.promise));
-        await Promise.all([...warm.values()].map(({ session, timeout }) => {
-          clearTimeout(timeout);
-          return session.close();
-        }));
+        await Promise.all([...warm.values()].map(closeSession));
+        await historyMcp.close();
         await Promise.allSettled(changeBaselineUpgrades.values());
         store.close();
       })();

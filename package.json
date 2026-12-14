@@ -9,7 +9,7 @@
     "test": "node --test packages/harness/test/*.test.ts apps/cli/test/*.test.ts apps/web/test/*.test.ts",
     "dev": "npm run dev -w @baton/web",
     "build": "npm run build -w @baton/web",
-    "desktop:build": "tauri build --bundles app",
+    "desktop:build": "node scripts/build-desktop.mjs",
     "preview": "npm run preview -w @baton/web",
     "probe": "node apps/cli/src/main.ts probe",
     "poc": "node apps/cli/src/main.ts"

@@ -3,9 +3,7 @@ import { homedir } from "node:os";
 import { isAbsolute, join, resolve } from "node:path";
 import { AntigravityDriver, ClaudeDriver, CodexDriver, DeepSeekDriver, PiDriver, type HarnessDriver } from "@baton/harness";
 import { z } from "zod";
-import { shellWord } from "../src/shell.ts";
-import type { NativeSessionLink, NativeSessionRecord, Provider, ProviderSettings } from "../src/types.ts";
-import { providerExecutable, providerIds } from "../src/types.ts";
+import { providerIds, type Provider, type ProviderSettings } from "../src/types.ts";
 
 export const providerId = z.enum(providerIds);
 const optionalPath = z.string().max(4_000).refine((path) => path === "" || (isAbsolute(path) && !path.includes("\0")));
@@ -48,21 +46,4 @@ export function configuredDriver(provider: Provider, settings: ProviderSettings,
     "--gemini-dir", home, "--app-data-dir", appDataDir,
     "--sandbox",
   ], join(resolve(homedir(), home), appDataDir));
-}
-
-export function nativeLink(session: NativeSessionRecord, settings: ProviderSettings, cwd: string): NativeSessionLink | undefined {
-  const { nativeSessionId, provider } = session;
-  if (provider !== "claude" && provider !== "deepseek" && provider !== "pi") return undefined;
-  const { home } = savedLocation.parse(JSON.parse(session.profile));
-  const executable = settings.executable ? shellWord(settings.executable) : providerExecutable[provider];
-  const invoke = provider === "claude" ? `CLAUDE_CONFIG_DIR=${shellWord(home)} ${executable} --resume ${shellWord(nativeSessionId)}`
-    : provider === "pi" ? `${executable} --session ${shellWord(join(home, "sessions", nativeSessionId))}`
-    : `DSH_HOME=${shellWord(home)} ${executable} --profile headless --session-id ${shellWord(nativeSessionId)} --permission-mode workspace-write -`;
-  const profileNote = provider === "claude" ? "This command uses Baton’s Claude Code profile. CLI messages stay in the native transcript."
-    : provider === "pi" ? "This command opens Baton’s isolated Pi session. CLI messages stay in the native transcript."
-    : "This command uses Baton’s DeepSeek profile. Enter a task and press Ctrl+D. CLI messages stay in the native transcript.";
-  return {
-    nativeSessionId, provider, resumeCommand: `cd ${shellWord(cwd)} && ${invoke}`,
-    profileNote,
-  };
 }

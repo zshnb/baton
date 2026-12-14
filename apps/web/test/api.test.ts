@@ -8,11 +8,12 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import { promisify } from "node:util";
-import type { HarnessDriver, HarnessSession, HistoryItem, PermissionMode } from "@baton/harness";
+import type { HarnessDriver, HarnessSession, PermissionMode } from "@baton/harness";
 import { NativeSessionActiveWriterError, NativeSessionUnavailableError } from "@baton/harness";
+import { historyRequest } from "./history-client.ts";
 import { createApi } from "../server/api.ts";
 import { Store } from "../server/store.ts";
-import type { LoginState, NativeSessionLink, Opened, Provider, ProviderSettings, ProvidersResponse, StreamMessage, Thread, Turn, Workspace } from "../src/types.ts";
+import type { LoginState, Opened, Provider, ProviderSettings, ProvidersResponse, StreamMessage, Thread, Turn, Workspace } from "../src/types.ts";
 
 const exec = promisify(execFile);
 
@@ -27,14 +28,14 @@ test("streams edits and resumes provider sessions after restarting Baton without
   await git("add", "example.txt");
   const staged = await git("ls-files", "--stage");
   await appendFile(join(repo, "example.txt"), "unstaged user work\n");
-  const seen: HistoryItem[][] = [];
-  const inline: string[] = [];
+  const notices: string[] = [];
+  const retrieved: { prompt: string; answer: string }[][] = [];
   const sessions: { provider: Provider; requested?: string; id: string; permissionMode?: PermissionMode }[] = [];
   const closedSessions: { id: string; permissionMode?: PermissionMode }[] = [];
   const deletedSessions: string[] = [];
   let deleteCodexError = true;
-  const handoffNativeId = randomUUID();
-  let handoffError: Error | undefined;
+  const retryNativeId = randomUUID();
+  let resumeError: Error | undefined;
   const loginStarted = Promise.withResolvers<void>();
   const openedUrls: string[] = [];
   let quotaReads = 0;
@@ -58,12 +59,13 @@ test("streams edits and resumes provider sessions after restarting Baton without
       });
     },
     async openSession(cwd, requested, permissionMode, options) {
-      if (requested === handoffNativeId && handoffError) {
-        if (!options?.restoreArchived || !handoffError.message.includes("is archived.")) throw handoffError;
-        handoffError = undefined;
+      if (requested === retryNativeId && resumeError) {
+        if (!options?.restoreArchived || !resumeError.message.includes("is archived.")) throw resumeError;
+        resumeError = undefined;
       }
-      const id = requested ?? (kind === "codex" && cwd.endsWith("/alternate repo") ? handoffNativeId : `${kind}-${sessions.length + 1}`);
+      const id = requested ?? (kind === "codex" && cwd.endsWith("/alternate repo") ? retryNativeId : `${kind}-${sessions.length + 1}`);
       sessions.push({ provider: kind, requested, id, permissionMode });
+      await historyRequest(options!.historyMcp!, "tools/list");
       let approval = Promise.withResolvers<boolean>();
       const session: HarnessSession = {
         nativeSessionId: id,
@@ -72,7 +74,13 @@ test("streams edits and resumes provider sessions after restarting Baton without
           if (kind === "claude") yield { kind: "quota", quota: {
             weekly: { remainingPercent: 62 }, fiveHour: { remainingPercent: 30, resetsAt: 1 },
           } };
-          if (input.inlineContext) inline.push(input.inlineContext);
+          if (input.handoffNotice) {
+            notices.push(input.handoffNotice);
+            const result = await historyRequest(options!.historyMcp!, "tools/call", {
+              name: "get_turns", arguments: { fields: ["prompt", "answer"] },
+            });
+            retrieved.push(JSON.parse(result.content[0].text).turns.map(({ prompt, answer }: Turn) => ({ prompt, answer })));
+          }
           yield { kind: "command", label: "Check workspace", data: { output: "Workspace ready" } };
           if (kind === "antigravity" && permissionMode !== "full-access") {
             approval = Promise.withResolvers<boolean>();
@@ -93,7 +101,6 @@ test("streams edits and resumes provider sessions after restarting Baton without
         async interrupt() { approval.resolve(false); },
         async close() { closedSessions.push({ id, permissionMode }); approval.resolve(false); },
       };
-      if (kind === "codex") session.injectHistory = async (items) => { seen.push(items); };
       return session;
     },
   });
@@ -215,9 +222,10 @@ test("streams edits and resumes provider sessions after restarting Baton without
         await reader.cancel();
       }
       assert.ok(finished);
-      assert.deepEqual(events, ["preparing", "history", "turn", "activity", ...(provider === "antigravity" ? ["interaction", "resolved"] : []), "text", "activity", "text", "finished"]);
-      assert.deepEqual(liveSteps, ["Check workspace", "Saved edit"]);
-      assert.deepEqual(finished.activities, [
+      const read = completions > 1;
+      assert.deepEqual(events, ["preparing", "history", "turn", ...(read ? ["activity"] : []), "activity", ...(provider === "antigravity" ? ["interaction", "resolved"] : []), "text", "activity", "text", "finished"]);
+      assert.deepEqual(liveSteps, [...(read ? ["Read conversation turns"] : []), "Check workspace", "Saved edit"]);
+      assert.deepEqual(finished.activities.filter(({ label }) => label !== "Read conversation turns"), [
         { kind: "command", label: "Check workspace", detail: '{"output":"Workspace ready"}' },
         { kind: "tool", label: "Saved edit", detail: '{"file":"example.txt"}' },
       ]);
@@ -261,25 +269,25 @@ test("streams edits and resumes provider sessions after restarting Baton without
     assert.match(await patch(second.id), /^\+codex$/m);
     assert.doesNotMatch(await patch(first.id), /^\+unstaged user work$/m);
     assert.equal(await git("ls-files", "--stage"), staged);
-    assert.equal(seen.length, 2);
-    for (const batch of seen) {
-      assert.deepEqual(batch.filter(({ role }) => role === "assistant"), [
-        { role: "assistant", text: "antigravity wrote a line" },
-      ]);
-    }
-    assert.equal(inline.length, 1);
-    assert.match(inline[0], /codex wrote a line/);
-    assert.doesNotMatch(inline[0], /antigravity wrote a line/);
+    assert.equal(notices.length, 3);
+    assert.match(notices[0], /1 completed turn \(#1\)/);
+    assert.match(notices[1], /Since your turn #1.*\(#2\)/);
+    assert.match(notices[2], /Since your turn #2.*\(#3\)/);
+    for (const notice of notices) assert.doesNotMatch(notice, /wrote a line|antigravity test|codex test/);
+    assert.deepEqual(retrieved.map((batch) => batch.map(({ answer }) => answer)), [
+      ["antigravity wrote a line"],
+      ["antigravity wrote a line", "codex wrote a line"],
+      ["antigravity wrote a line", "codex wrote a line", "antigravity wrote a line"],
+    ]);
     assert.deepEqual(sessions, [
       { provider: "antigravity", requested: undefined, id: "antigravity-1", permissionMode: "auto" },
       { provider: "codex", requested: undefined, id: "codex-2", permissionMode: "auto" },
       { provider: "antigravity", requested: "antigravity-1", id: "antigravity-1", permissionMode: "auto" },
       { provider: "codex", requested: "codex-2", id: "codex-2", permissionMode: "auto" },
     ]);
-    const responseLinks = await request(`/api/threads/${thread.id}/native-sessions`, {});
-    assert.equal(responseLinks.status, 200);
-    const links = await responseLinks.json() as NativeSessionLink[];
-    assert.deepEqual(links, []);
+    const closedBeforeRemovedRoute = closedSessions.length;
+    assert.equal((await request(`/api/threads/${thread.id}/native-sessions`, {})).status, 404);
+    assert.equal(closedSessions.length, closedBeforeRemovedRoute);
     const reopened = new Store(storage);
     assert.deepEqual(reopened.turns(thread.id), [first, second, third, fourth]);
     assert.deepEqual(reopened.providerSettings("codex"), configured);
@@ -363,30 +371,32 @@ test("streams edits and resumes provider sessions after restarting Baton without
       { id: nativeId, permissionMode: "auto" }, { id: nativeId, permissionMode: "full-access" },
     ]);
 
-    const handoffPrompt = { ...next, projectId: alternate.project.id };
-    assert.equal((await request(`/api/threads/${keep.id}/native-sessions`, {})).status, 200);
-    const retry = { ...handoffPrompt, resumeCodexThread: handoffNativeId };
+    const retryPrompt = { ...next, projectId: alternate.project.id };
+    await service.close();
+    service = createApi(options);
+    const retry = { ...retryPrompt, resumeCodexThread: retryNativeId };
     assert.equal((await request("/api/turns", { ...retry, resumeCodexThread: randomUUID() })).status, 409);
     const openedBeforeRestore = sessions.length;
-    handoffError = new NativeSessionUnavailableError("Native thread is archived");
+    resumeError = new NativeSessionUnavailableError("Native thread is archived");
     const archived = await request("/api/turns", retry);
     assert.match(await archived.text(), /is still unavailable for retry/);
     assert.equal(sessions.length, openedBeforeRestore);
 
-    handoffError = new Error(`thread/resume: session ${handoffNativeId} is archived.`);
-    const providerArchived = await request("/api/turns", handoffPrompt);
+    resumeError = new Error(`thread/resume: session ${retryNativeId} is archived.`);
+    const providerArchived = await request("/api/turns", retryPrompt);
     assert.match(await providerArchived.text(), /is archived/);
     assert.equal(sessions.length, openedBeforeRestore);
 
     const resumed = await request("/api/turns", retry);
     assert.match(await resumed.text(), /"status":"completed"/);
-    assert.deepEqual(sessions.at(-1), { provider: "codex", requested: handoffNativeId, id: handoffNativeId, permissionMode: "auto" });
+    assert.deepEqual(sessions.at(-1), { provider: "codex", requested: retryNativeId, id: retryNativeId, permissionMode: "auto" });
 
-    await (await request(`/api/threads/${keep.id}/native-sessions`, {})).text();
-    handoffError = new NativeSessionActiveWriterError("Active writer");
-    assert.match(await (await request("/api/turns", handoffPrompt)).text(), /Codex is still using this session/);
+    await service.close();
+    service = createApi(options);
+    resumeError = new NativeSessionActiveWriterError("Active writer");
+    assert.match(await (await request("/api/turns", retryPrompt)).text(), /Codex is still using this session/);
     assert.equal(sessions.length, openedBeforeRestore + 1);
-    handoffError = undefined;
+    resumeError = undefined;
     assert.equal((await request(`/api/threads/${keep.id}/sync-native`, {})).status, 404);
 
     async function seedSharedSession(thread: Thread, provider: "claude" | "deepseek") {
@@ -403,52 +413,45 @@ test("streams edits and resumes provider sessions after restarting Baton without
           nativeSessionId: randomUUID(), throughTurnId: null,
         }, {});
       } finally { stored.close(); }
-      assert.deepEqual(await (await request(`/api/threads/${thread.id}/native-sessions`, {})).json(), []);
     }
 
     const claudeThread = await (await request("/api/threads", { projectId: alternate.project.id })).json() as Thread;
-    const sendClaude = () => request("/api/turns", { ...handoffPrompt, threadId: claudeThread.id, provider: "claude" });
+    const sendClaude = () => request("/api/turns", { ...retryPrompt, threadId: claudeThread.id, provider: "claude" });
     await seedSharedSession(claudeThread, "claude");
     assert.match(await (await sendClaude()).text(), /"status":"completed"/);
     assert.deepEqual(await quota("claude"), { weekly: { remainingPercent: 62 } });
     assert.equal(sessions.at(-1)?.requested, undefined);
-    assert.match(inline.at(-1)!, /Earlier message in Baton/);
+    assert.doesNotMatch(notices.at(-1)!, /Earlier message in Baton/);
+    assert.equal(retrieved.at(-1)?.[0]?.prompt, "Earlier message in Baton");
     const claudeId = sessions.at(-1)!.id;
     await service.close();
     service = createApi(options);
     assert.match(await (await sendClaude()).text(), /"status":"completed"/);
     assert.deepEqual(sessions.at(-1), { provider: "claude", requested: claudeId, id: claudeId, permissionMode: "auto" });
-    const claudeLinks = await (await request(`/api/threads/${claudeThread.id}/native-sessions`, {})).json() as NativeSessionLink[];
-    assert.ok(claudeLinks[0].resumeCommand.includes(`CLAUDE_CONFIG_DIR='${join(storage, "provider-data", "claude")}'`));
-    assert.match(claudeLinks[0].resumeCommand, /claude --resume /);
     assert.equal((await request(`/api/threads/${claudeThread.id}/delete`, {})).status, 200);
     assert.ok(!deletedSessions.includes(claudeId));
 
     const catalog = await (await fetch(`${url}/api/models?project=${alternate.project.id}`)).json();
     assert.equal(catalog.deepseek.signedIn, true);
     const deepseekThread = await (await request("/api/threads", { projectId: alternate.project.id })).json() as Thread;
-    const sendDeepSeek = () => request("/api/turns", { ...handoffPrompt, threadId: deepseekThread.id, provider: "deepseek" });
+    const sendDeepSeek = () => request("/api/turns", { ...retryPrompt, threadId: deepseekThread.id, provider: "deepseek" });
     await seedSharedSession(deepseekThread, "deepseek");
     assert.match(await (await sendDeepSeek()).text(), /"status":"completed"/);
     assert.equal(sessions.at(-1)?.requested, undefined);
-    assert.match(inline.at(-1)!, /Earlier message in Baton/);
+    assert.doesNotMatch(notices.at(-1)!, /Earlier message in Baton/);
+    assert.equal(retrieved.at(-1)?.[0]?.prompt, "Earlier message in Baton");
     const deepseekId = sessions.at(-1)!.id;
-    const deepseekLinks = await (await request(`/api/threads/${deepseekThread.id}/native-sessions`, {})).json() as NativeSessionLink[];
-    assert.equal(deepseekLinks[0].provider, "deepseek");
-    assert.ok(deepseekLinks[0].resumeCommand.includes(`DSH_HOME='${join(storage, "provider-data", "deepseek")}'`));
-    assert.match(deepseekLinks[0].resumeCommand, /dsh --profile headless --session-id 'deepseek-\d+' --permission-mode workspace-write -$/);
+    await service.close();
+    service = createApi(options);
     assert.match(await (await sendDeepSeek()).text(), /"status":"completed"/);
     assert.deepEqual(sessions.at(-1), { provider: "deepseek", requested: deepseekId, id: deepseekId, permissionMode: "auto" });
     assert.equal((await request(`/api/threads/${deepseekThread.id}/delete`, {})).status, 200);
     assert.ok(!deletedSessions.includes(deepseekId));
 
     const piThread = await (await request("/api/threads", { projectId: alternate.project.id })).json() as Thread;
-    const sendPi = () => request("/api/turns", { ...handoffPrompt, threadId: piThread.id, provider: "pi" });
+    const sendPi = () => request("/api/turns", { ...retryPrompt, threadId: piThread.id, provider: "pi" });
     assert.match(await (await sendPi()).text(), /"status":"completed"/);
     const piId = sessions.at(-1)!.id;
-    const piLinks = await (await request(`/api/threads/${piThread.id}/native-sessions`, {})).json() as NativeSessionLink[];
-    assert.equal(piLinks[0].provider, "pi");
-    assert.ok(piLinks[0].resumeCommand.includes(`pi --session '${join(storage, "provider-data", "pi", "sessions", piId)}'`));
     assert.equal((await request(`/api/threads/${piThread.id}/delete`, {})).status, 200);
     assert.ok(deletedSessions.includes(piId));
 

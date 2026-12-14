@@ -19,7 +19,6 @@ export type LoginOptions = {
   publishUrl: (url: string) => void;
   googleMethod?: "oauth-personal" | "oauth-business";
 };
-export type HistoryItem = { role: "user" | "assistant"; text: string };
 export class NativeSessionUnavailableError extends Error {}
 export class NativeSessionActiveWriterError extends Error {}
 export class NativeSessionReferencedError extends Error {}
@@ -102,14 +101,20 @@ export function stripImagePayloads(value: unknown, depth = 0): unknown {
   return out;
 }
 export type SkillReference = { name: string; path: string };
-export type TurnInput = { prompt: string; inlineContext?: string; images?: PromptImage[]; skills?: SkillReference[] };
-export function formatTurnPrompt({ prompt, inlineContext, images }: TurnInput): string {
+export type TurnInput = { prompt: string; handoffNotice?: string; images?: PromptImage[]; skills?: SkillReference[] };
+export function formatTurnPrompt({ prompt, handoffNotice, images }: TurnInput): string {
   const text = !prompt.trim() && images?.length ? "See the attached images." : prompt;
-  return inlineContext ? `${inlineContext}\n\nCurrent request:\n${text}` : text;
+  return handoffNotice ? `${handoffNotice}\n\nCurrent request:\n${text}` : text;
 }
 export type ApprovalDecision = "allow" | "deny" | "cancel";
 export type PermissionMode = "auto" | "full-access";
-export type SessionOpenOptions = { restoreArchived?: boolean; imageModel?: string };
+export type HistoryMcpConfig = {
+  readonly serverName: string;
+  readonly url: string;
+  readonly token: string;
+  readonly allowedTools: readonly string[];
+};
+export type SessionOpenOptions = { restoreArchived?: boolean; imageModel?: string; historyMcp?: HistoryMcpConfig };
 type Answers = Record<string, string[]>;
 export type Question = {
   id: string;
@@ -143,13 +148,12 @@ export interface HarnessDriver {
   signIn?(cwd: string, options: LoginOptions): Promise<void>;
   deleteNativeSession?(cwd: string, nativeSessionId: string): Promise<void>;
   openSession(cwd: string, resumeNativeId?: string, permissionMode?: PermissionMode, options?: SessionOpenOptions): Promise<HarnessSession>;
-  forkSession?(cwd: string, nativeSessionId: string, lastTurnId: string, permissionMode: PermissionMode): Promise<HarnessSession | undefined>;
+  forkSession?(cwd: string, nativeSessionId: string, lastTurnId: string, permissionMode: PermissionMode, options?: SessionOpenOptions): Promise<HarnessSession | undefined>;
 }
 
 export interface HarnessSession {
   readonly nativeSessionId: string;
   setModel(id: string, reasoning?: string): Promise<void>;
-  injectHistory?(items: HistoryItem[]): Promise<void>;
   startTurn(input: TurnInput): AsyncIterable<TurnEvent>;
   steer?(prompt: string, skills?: SkillReference[]): Promise<void>;
   respondApproval(requestId: string, decision: ApprovalDecision): void;

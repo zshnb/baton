@@ -1,11 +1,13 @@
+import { randomBytes } from "node:crypto";
 import { mkdir, mkdtemp, readFile, realpath, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
+import { basename, dirname, isAbsolute, join, relative, resolve } from "node:path";
 import { z } from "zod";
+import { historyToolNames, historyUpgradeMessage } from "./history-mcp.ts";
 import { JsonlRpc, type Command, type Params } from "./rpc.ts";
 import {
   extractImageBlocks, formatTurnPrompt, NativeSessionUnavailableError, Session,
-  type HarnessDriver, type HarnessSession, type Model, type PermissionMode, type Probe, type TurnInput,
+  type HarnessDriver, type HarnessSession, type HistoryMcpConfig, type Model, type PermissionMode, type Probe, type SessionOpenOptions, type TurnInput,
 } from "./session.ts";
 
 const object = z.record(z.string(), z.unknown());
@@ -42,7 +44,7 @@ const sessionStats = z.object({ contextUsage: z.object({
 }) });
 const contentBlock = z.looseObject({ type: z.string() });
 
-const blockedDotEnvKeys = new Set(["PATH", "HOME", "SHELL", "USER", "TMPDIR", "NODE_OPTIONS", "PI_CODING_AGENT_SESSION_DIR"]);
+const blockedDotEnvKeys = new Set(["PATH", "HOME", "SHELL", "USER", "TMPDIR", "NODE_OPTIONS", "PI_CODING_AGENT_SESSION_DIR", "BATON_HISTORY_MCP_TOKEN"]);
 
 function encodeModelId(provider: string, modelId: string): string {
   return JSON.stringify([provider, modelId]);
@@ -130,7 +132,18 @@ async function readDotEnv(file: string): Promise<Record<string, string>> {
   return entries;
 }
 
-function permissionExtension(workspace: string): string {
+function sessionExtension(workspace: string, auto: boolean, history?: HistoryMcpConfig): string {
+  const registerHistory = history ? `
+  const historyToken = process.env.BATON_HISTORY_MCP_TOKEN ?? "";
+  delete process.env.BATON_HISTORY_MCP_TOKEN;
+  if (typeof pi.registerMcpServer !== "function") throw new Error(${JSON.stringify(historyUpgradeMessage("Pi"))});
+  pi.registerMcpServer(${JSON.stringify(history.serverName)}, {
+    url: ${JSON.stringify(history.url)}, headers: { Authorization: "Bearer " + historyToken },
+    exposure: "direct", description: "Read prior Baton turns, diffs, and attachments.",
+  });` : "";
+  if (!auto) return `export default function (pi) {${registerHistory}
+}
+`;
   return `import { realpathSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, isAbsolute, join, resolve, sep } from "node:path";
@@ -169,8 +182,10 @@ function insideWorkspace(raw) {
   return target === workspace || target.startsWith(workspace + sep);
 }
 
-export default function (pi) {
+const historyTools = new Set(${JSON.stringify(historyToolNames(history))});
+export default function (pi) {${registerHistory}
   pi.on("tool_call", async (event, ctx) => {
+    if (historyTools.has(event.toolName)) return undefined;
     const input = event.input && typeof event.input === "object" ? event.input : {};
     if (workspaceTools.has(event.toolName)) {
       const rawPath = input.path;
@@ -331,7 +346,7 @@ export class PiDriver implements HarnessDriver {
     }
   }
 
-  async openSession(cwd: string, resumeNativeId?: string, permissionMode: PermissionMode = "auto"): Promise<HarnessSession> {
+  async openSession(cwd: string, resumeNativeId?: string, permissionMode: PermissionMode = "auto", { historyMcp }: SessionOpenOptions = {}): Promise<HarnessSession> {
     const workspace = await realpath(cwd);
     const sessionDir = await this.#sessionDir();
     const args: string[] = [];
@@ -350,14 +365,18 @@ export class PiDriver implements HarnessDriver {
 
     let tempDir: string | undefined;
     let rpc: JsonlRpc | undefined;
+    const piHistory = historyMcp
+      ? { ...historyMcp, serverName: `${historyMcp.serverName}_${randomBytes(6).toString("hex")}` }
+      : undefined;
     try {
-      if (permissionMode === "auto") {
+      if (permissionMode === "auto" || piHistory) {
         tempDir = await mkdtemp(join(tmpdir(), "baton-pi-"));
         const ext = join(tempDir, "baton-permission.mjs");
-        await writeFile(ext, permissionExtension(workspace), { mode: 0o600 });
+        await writeFile(ext, sessionExtension(workspace, permissionMode === "auto", piHistory), { mode: 0o600 });
         args.push("-e", ext);
       }
       const env = await this.#env();
+      if (piHistory) env.BATON_HISTORY_MCP_TOKEN = piHistory.token;
       rpc = new JsonlRpc([...this.#command, ...args], workspace, false, { env }, piWire);
       const state = sessionState.parse(await rpc.request("get_state", {}));
       const nativeSessionId = sessionDir && state.sessionFile
@@ -366,7 +385,7 @@ export class PiDriver implements HarnessDriver {
       if (resumeNativeId && resumePath && nativeSessionId !== resumeNativeId) {
         throw new Error("Pi resumed a different session than requested.");
       }
-      return new PiSession(rpc, nativeSessionId, state.model?.input?.includes("image") ?? false, tempDir);
+      return new PiSession(rpc, nativeSessionId, state.model?.input?.includes("image") ?? false, tempDir, historyToolNames(piHistory));
     } catch (error) {
       await rpc?.close();
       if (tempDir) await rm(tempDir, { recursive: true, force: true });
@@ -400,8 +419,11 @@ class PiSession extends Session {
   #settling = false;
   #legacyEndTimer?: ReturnType<typeof setTimeout>;
 
-  constructor(rpc: JsonlRpc, id: string, acceptsImages: boolean, tempDir?: string) {
+  #historyTools: string[];
+
+  constructor(rpc: JsonlRpc, id: string, acceptsImages: boolean, tempDir: string | undefined, historyTools: string[]) {
     super(rpc, id);
+    this.#historyTools = historyTools;
     this.#acceptsImages = acceptsImages;
     this.#tempDir = tempDir;
     rpc.onNotification = (method, params) => this.#notification(method, params);
@@ -569,6 +591,7 @@ class PiSession extends Session {
       }).safeParse(params);
       if (!parsed.success) return;
       const { toolCallId, toolName, args } = parsed.data;
+      if (this.#historyTools.includes(toolName)) return;
       const command = args && typeof args === "object" && typeof (args as Record<string, unknown>).command === "string"
         ? (args as Record<string, unknown>).command as string : undefined;
       if (toolName === "bash" || toolName === "powershell") {
@@ -608,6 +631,7 @@ class PiSession extends Session {
       }).safeParse(params);
       if (!parsed.success) return;
       const { toolCallId, toolName, result, isError } = parsed.data;
+      if (this.#historyTools.includes(toolName)) return;
       for (const image of extractImageBlocks(result?.content)) {
         this.emit({ kind: "assistant_image", ...image, name: "tool-image", activityId: toolCallId });
       }

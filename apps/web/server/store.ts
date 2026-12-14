@@ -127,7 +127,7 @@ export class Store {
       );
       CREATE TABLE IF NOT EXISTS harness_sessions (
         threadId TEXT NOT NULL REFERENCES threads(id), provider TEXT NOT NULL, profile TEXT NOT NULL,
-        nativeSessionId TEXT NOT NULL, throughTurnId TEXT REFERENCES turns(id), forkedThroughNativeTurnId TEXT,
+        nativeSessionId TEXT NOT NULL, throughTurnId TEXT REFERENCES turns(id),
         branchAnchorId TEXT NOT NULL, retired INTEGER NOT NULL DEFAULT 0,
         PRIMARY KEY (threadId, provider, profile, branchAnchorId, nativeSessionId)
       );
@@ -753,8 +753,9 @@ export class Store {
         this.#db.prepare("UPDATE harness_sessions SET retired = 1 WHERE threadId = ? AND nativeSessionId = ?")
           .run(session.threadId, session.nativeSessionId);
       }
-      const replayableInterruption = turn.provider === "antigravity" && turn.status === "interrupted" && turn.answer.trim();
-      if (session && origin && (turn.status === "completed" || replayableInterruption)) {
+      // Branch deletion needs the link to an Antigravity session that holds a partial reply.
+      const partialAntigravityReply = turn.provider === "antigravity" && turn.status === "interrupted" && turn.answer.trim();
+      if (session && origin && (turn.status === "completed" || partialAntigravityReply)) {
         this.#saveOrigin(turn.id, session.nativeSessionId, origin.nativeKey ?? null);
       }
       const notification = newlyCompleted ? this.#db.prepare(`

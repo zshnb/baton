@@ -8,6 +8,7 @@ import { join } from "node:path";
 import { test } from "node:test";
 import { pathToFileURL } from "node:url";
 import { AntigravityDriver, ClaudeDriver, CodexDriver, DeepSeekDriver, PiDriver, type HarnessDriver } from "@baton/harness";
+import { historyRequest } from "./history-client.ts";
 import { createApi } from "../server/api.ts";
 import { loadThreadImage, sniffDisplayImageType } from "../server/images.ts";
 import { Store } from "../server/store.ts";
@@ -85,7 +86,8 @@ test("serves project, checkpoint, external referenced, and attachment preview im
     kind,
     async probe() { return { available: true, signedIn: true, models: [] }; },
     async deleteNativeSession() {},
-    async openSession(cwd) {
+    async openSession(cwd, _id, _mode, options) {
+      await historyRequest(options!.historyMcp!, "tools/list");
       return {
         nativeSessionId: randomUUID(),
         async setModel() {},
@@ -328,12 +330,20 @@ test("streams, stores, serves, and cleans up Codex imageGeneration and ACP proto
     const { native, gif, svg } = JSON.parse(process.argv[1]);
     const send = (value) => console.log(JSON.stringify({ jsonrpc: "2.0", ...value }));
     const update = (payload) => send({ method: "session/update", params: { sessionId: native, update: payload } });
-    require("node:readline").createInterface({ input: process.stdin }).on("line", (line) => {
-      const { id, method } = JSON.parse(line);
+    require("node:readline").createInterface({ input: process.stdin }).on("line", async (line) => {
+      const { id, method, params } = JSON.parse(line);
       const result = (value) => send({ id, result: value });
       switch (method) {
         case "initialize": result({ protocolVersion: 1, agentCapabilities: { loadSession: true, promptCapabilities: { image: true } } }); break;
-        case "session/new": case "session/load": result({ sessionId: native }); break;
+        case "session/new": case "session/load": {
+          const [history] = params.mcpServers;
+          if (history) await (await fetch(history.url, {
+            method: "POST", headers: Object.fromEntries(history.headers.map(({ name, value }) => [name, value])),
+            body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list" }),
+          })).json();
+          result({ sessionId: native });
+          break;
+        }
         case "session/set_mode": case "session/set_model": result({}); break;
         case "session/prompt":
           update({ sessionUpdate: "agent_message_chunk", content: { type: "image", mimeType: "image/gif", data: gif } });

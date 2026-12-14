@@ -2,8 +2,9 @@ import { mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
 import { homedir, tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { z } from "zod";
+import { acpHistoryServers, historyConfigurationError, historyToolNames } from "./history-mcp.ts";
 import { JsonlRpc, RpcError, type Command, type Params } from "./rpc.ts";
-import { acpContextUsage, extractImageBlocks, formatTurnPrompt, NativeSessionUnavailableError, Session, type HarnessDriver, type HarnessSession, type PermissionMode, type Probe, type SessionOpenOptions, type TurnInput } from "./session.ts";
+import { acpContextUsage, extractImageBlocks, formatTurnPrompt, NativeSessionUnavailableError, Session, type HarnessDriver, type HarnessSession, type HistoryMcpConfig, type PermissionMode, type Probe, type SessionOpenOptions, type TurnInput } from "./session.ts";
 
 const option = z.object({ value: z.string(), name: z.string() });
 const configOption = z.object({
@@ -28,7 +29,7 @@ const handshake = z.object({ protocolVersion: z.literal(1), agentCapabilities: z
   sessionCapabilities: z.object({ close: z.object({}), resume: z.object({}) }),
 }) });
 const requestPermission = z.object({
-  toolCall: z.object({ toolCallId: z.string(), title: z.string().optional(), rawInput: z.unknown() }),
+  toolCall: z.object({ toolCallId: z.string(), name: z.string().optional(), title: z.string().optional(), rawInput: z.unknown() }),
   options: z.array(z.object({ optionId: z.string().min(1), kind: z.string() })),
 });
 type ConfigOption = z.infer<typeof configOption>;
@@ -100,8 +101,8 @@ export class DeepSeekDriver implements HarnessDriver {
     this.#home = resolve(home);
   }
 
-  async #connect(cwd: string, { permissionMode = "auto", resumeNativeId, probe = false, imageModel }: {
-    permissionMode?: PermissionMode; resumeNativeId?: string; probe?: boolean; imageModel?: string;
+  async #connect(cwd: string, { permissionMode = "auto", resumeNativeId, probe = false, imageModel, historyMcp }: {
+    permissionMode?: PermissionMode; resumeNativeId?: string; probe?: boolean; imageModel?: string; historyMcp?: HistoryMcpConfig;
   }) {
     // Headless resume compares the saved path with the process's physical working directory.
     const workspace = await realpath(cwd);
@@ -141,7 +142,7 @@ ${probe ? `- id: session-persistence-jsonl
       const { agentCapabilities } = handshake.parse(await rpc.request("initialize", {
         protocolVersion: 1, clientInfo: { name: "baton", version: "0.1.0" }, clientCapabilities: {},
       }));
-      const params = { cwd: workspace, mcpServers: [] };
+      const params = { cwd: workspace, mcpServers: acpHistoryServers(historyMcp) };
       const result = resumeNativeId
         ? { ...configState.parse(await rpc.request("session/resume", { ...params, sessionId: resumeNativeId })), sessionId: resumeNativeId }
         : opened.parse(await rpc.request("session/new", params));
@@ -157,14 +158,14 @@ ${probe ? `- id: session-persistence-jsonl
           error.message.endsWith(`: session cwd does not match: ${workspace}`))) {
         throw new NativeSessionUnavailableError(error.message);
       }
-      throw error;
+      throw historyConfigurationError(error, "DeepSeek Harness", historyMcp);
     }
   }
 
   async probe(cwd: string): Promise<Probe> {
     try {
       const { rpc, sessionId, configOptions, acceptsImages, dir, status } = await this.#connect(cwd, { probe: true });
-      const session = new DeepSeekSession(rpc, sessionId, acceptsImages, dir);
+      const session = new DeepSeekSession(rpc, sessionId, acceptsImages, dir, [], "auto");
       try {
         const model = configOptions.find(({ id }) => id === "model");
         const effort = configOptions.find(({ id }) => id === "reasoning_effort");
@@ -186,27 +187,33 @@ ${probe ? `- id: session-persistence-jsonl
     }
   }
 
-  async openSession(cwd: string, resumeNativeId?: string, permissionMode: PermissionMode = "auto", { imageModel }: SessionOpenOptions = {}): Promise<HarnessSession> {
-    const { rpc, sessionId, acceptsImages, dir, configOptions } = await this.#connect(cwd, { permissionMode, resumeNativeId, imageModel });
-    const session = new DeepSeekSession(rpc, sessionId, acceptsImages, dir);
+  async openSession(cwd: string, resumeNativeId?: string, permissionMode: PermissionMode = "auto", { imageModel, historyMcp }: SessionOpenOptions = {}): Promise<HarnessSession> {
+    const { rpc, sessionId, acceptsImages, dir, configOptions } = await this.#connect(cwd, { permissionMode, resumeNativeId, imageModel, historyMcp });
+    const session = new DeepSeekSession(rpc, sessionId, acceptsImages, dir, historyToolNames(historyMcp), permissionMode);
     // A saved model can differ from the profile default when the caller omits a model for images.
     const savedModel = imageModel === "" && resumeNativeId && !acceptsImages
       ? configOptions.find(({ id }) => id === "model")?.currentValue : undefined;
     if (!savedModel) return session;
     await session.close();
-    return this.openSession(cwd, resumeNativeId, permissionMode, { imageModel: savedModel });
+    return this.openSession(cwd, resumeNativeId, permissionMode, { imageModel: savedModel, historyMcp });
   }
 }
 
 class DeepSeekSession extends Session {
   #closing?: Promise<void>;
-  #tools = new Map<string, { title?: string; rawInput?: unknown }>();
+  #tools = new Map<string, { title?: string; name?: string; rawInput?: unknown }>();
   #messageIds: Partial<Record<"assistant_text" | "reasoning", string>> = {};
   #acceptsImages: boolean;
   #dir: string;
 
-  constructor(rpc: JsonlRpc, id: string, acceptsImages: boolean, dir: string) {
+  #historyTools: string[];
+  #permissionMode: PermissionMode;
+
+  constructor(rpc: JsonlRpc, id: string, acceptsImages: boolean, dir: string,
+    historyTools: string[], permissionMode: PermissionMode) {
     super(rpc, id);
+    this.#historyTools = historyTools;
+    this.#permissionMode = permissionMode;
     this.#acceptsImages = acceptsImages;
     this.#dir = dir;
     rpc.onNotification = (method, params) => this.#notification(method, params);
@@ -272,13 +279,18 @@ class DeepSeekSession extends Session {
       }
     } else if (update.sessionUpdate === "tool_call" && typeof update.toolCallId === "string") {
       const title = typeof update.title === "string" ? update.title : undefined;
-      this.#tools.set(update.toolCallId, { title, rawInput: update.rawInput });
+      const name = typeof update.name === "string" ? update.name : title;
+      this.#tools.set(update.toolCallId, { title, name, rawInput: update.rawInput });
+      if (name && this.#historyTools.includes(name)) return;
       const kind = update.kind === "execute" || /^(bash|pwsh|powershell)$/i.test(title ?? "") ? "command"
         : update.kind === "edit" || /^(write|edit|apply_patch)$/i.test(title ?? "") ? "file_change" : "tool";
       this.emit({ kind, label: title || "DeepSeek tool", data: update.rawInput, activityId: update.toolCallId });
     } else if (update.sessionUpdate === "tool_call_update" && typeof update.toolCallId === "string") {
-      for (const image of extractImageBlocks(update.content)) {
-        this.emit({ kind: "assistant_image", ...image, name: "tool-image", activityId: update.toolCallId });
+      const name = this.#tools.get(update.toolCallId)?.name;
+      if (!name || !this.#historyTools.includes(name)) {
+        for (const image of extractImageBlocks(update.content)) {
+          this.emit({ kind: "assistant_image", ...image, name: "tool-image", activityId: update.toolCallId });
+        }
       }
       if (update.status === "completed" || update.status === "failed") {
         this.#tools.delete(update.toolCallId);
@@ -291,6 +303,10 @@ class DeepSeekSession extends Session {
     const { toolCall, options } = requestPermission.parse(params);
     const tool = this.#tools.get(toolCall.toolCallId);
     const allow = options.find(({ kind }) => kind === "allow_once");
+    const name = toolCall.name ?? tool?.name ?? toolCall.title;
+    if (allow && this.#permissionMode === "auto" && name && this.#historyTools.includes(name)) {
+      return { outcome: { outcome: "selected", optionId: allow.optionId } };
+    }
     const deny = options.find(({ kind }) => kind === "reject_once");
     const cancelled = { outcome: { outcome: "cancelled" } };
     return this.ask({

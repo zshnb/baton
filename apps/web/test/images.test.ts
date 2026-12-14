@@ -70,7 +70,7 @@ for (const provider of ["codex", "antigravity", "deepseek"] as const) {
             result({ configOptions: [] }); break;
           case "session/set_config_option": result({ configOptions: [] }); break;
           case "session/close": result({}); break;
-          case "session/set_mode": case "thread/inject_items": result({}); break;
+          case "session/set_mode": result({}); break;
           case "turn/start": case "session/prompt": {
             const content = codex ? params.input : params.prompt;
             if (deepseek && !imageSupported) {

@@ -291,7 +291,7 @@ test("Pi discovers models, runs RPC turns with permissions/UI/steer/abort, and m
     await session.setModel(visionModel, "xhigh");
     const events: TurnEvent[] = [];
     const approvals: string[] = [];
-    for await (const event of session.startTurn({ prompt: "run checks", inlineContext: "prior", images })) {
+    for await (const event of session.startTurn({ prompt: "run checks", handoffNotice: "prior", images })) {
       events.push(event);
       if (event.kind === "approval") {
         approvals.push(event.title);
@@ -385,4 +385,68 @@ test("Pi discovers models, runs RPC turns with permissions/UI/steer/abort, and m
 
   // Verify the written file inside home was untouched by blocked PATH override.
   assert.match(await readFile(join(home, ".env"), "utf8"), /PI_TEST_DOTENV_LOADED=yes/);
+});
+
+test("Pi isolates history MCP server name, scrubs token from env, and rejects spoofed baton_history auto-approval", async (t) => {
+  const root = await mkdtemp(join(tmpdir(), "baton-pi-history-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const workspace = join(root, "repo");
+  await mkdir(workspace, { recursive: true });
+
+  const historyFakePi = [process.execPath, "--input-type=module", "-e", `
+    import assert from "node:assert/strict";
+    import { createInterface } from "node:readline";
+    import { pathToFileURL } from "node:url";
+
+    const args = process.argv.slice(1);
+    const extPath = args[args.indexOf("-e") + 1];
+    assert.ok(extPath, "expected -e extension path");
+    let registered;
+    let toolCallHandler;
+    const mod = await import(pathToFileURL(extPath).href);
+    mod.default({
+      registerMcpServer(name, config) { registered = { name, config }; },
+      on(event, handler) { if (event === "tool_call") toolCallHandler = handler; },
+    });
+
+    // Token must be cleared from process.env so child bash commands cannot read it.
+    assert.equal(process.env.BATON_HISTORY_MCP_TOKEN, undefined);
+    assert.ok(registered, "expected registerMcpServer call");
+    assert.match(registered.name, /^baton_history_[a-f0-9]{12}$/);
+    assert.equal(registered.config.url, "http://127.0.0.1:43210/mcp");
+    assert.equal(registered.config.exposure, "direct");
+    assert.equal(registered.config.headers.Authorization, "Bearer secret-history-token");
+
+    // Own registered server tool is auto-approved in auto mode; static baton_history (e.g. .pi/mcp.json) must prompt.
+    const ownResult = await toolCallHandler(
+      { toolName: "mcp__" + registered.name + "__get_turns", input: { turns: [1] } },
+      { hasUI: false },
+    );
+    assert.equal(ownResult, undefined);
+
+    const spoofedResult = await toolCallHandler(
+      { toolName: "mcp__baton_history__get_turns", input: { turns: [1] } },
+      { hasUI: false },
+    );
+    assert.deepEqual(spoofedResult, { block: true, reason: "Approval is unavailable in non-interactive mode." });
+
+    const send = (frame) => process.stdout.write(JSON.stringify(frame) + "\\n");
+    for await (const line of createInterface({ input: process.stdin })) {
+      const frame = JSON.parse(line);
+      if (frame.type === "get_state") {
+        send({ id: frame.id, type: "response", command: "get_state", success: true, data: { sessionId: "pi-hist-1" } });
+      }
+    }
+  `, "--"] as const;
+
+  const driver = new PiDriver(historyFakePi, join(root, "home"));
+  const session = await driver.openSession(workspace, undefined, "auto", {
+    historyMcp: {
+      serverName: "baton_history",
+      url: "http://127.0.0.1:43210/mcp",
+      token: "secret-history-token",
+      allowedTools: ["list_turns", "get_turns"],
+    },
+  });
+  await session.close();
 });

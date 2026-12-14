@@ -2,12 +2,13 @@ import { lstatSync, rmSync } from "node:fs";
 import { spawn } from "node:child_process";
 import { mkdtemp, readFile, rm } from "node:fs/promises";
 import { homedir, tmpdir } from "node:os";
-import { basename, dirname, join, resolve } from "node:path";
+import { basename, dirname, join, resolve, sep } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { DatabaseSync } from "node:sqlite";
 import { z } from "zod";
+import { acpHistoryServers, historyConfigurationError } from "./history-mcp.ts";
 import { JsonlRpc, RpcError, type Command, type Params } from "./rpc.ts";
-import { acpContextUsage, extractImageBlocks, formatTurnPrompt, NativeSessionUnavailableError, Session, stripImagePayloads, type HarnessDriver, type HarnessSession, type LoginOptions, type PermissionMode, type Probe, type Quota, type TurnInput } from "./session.ts";
+import { acpContextUsage, extractImageBlocks, formatTurnPrompt, NativeSessionUnavailableError, Session, stripImagePayloads, type HarnessDriver, type HarnessSession, type HistoryMcpConfig, type LoginOptions, type PermissionMode, type Probe, type Quota, type SessionOpenOptions, type TurnInput } from "./session.ts";
 
 const quotaBucket = z.object({
   remaining_fraction: z.number().min(0).max(1),
@@ -38,7 +39,7 @@ const handshake = z.object({
   }).optional(),
 });
 const permission = z.object({
-  toolCall: z.object({ toolCallId: z.string(), title: z.string().optional(), rawInput: z.unknown() }),
+  toolCall: z.object({ toolCallId: z.string(), name: z.string().optional(), title: z.string().optional(), rawInput: z.unknown() }),
   options: z.array(z.object({ optionId: z.string().min(1), name: z.string(), kind: z.string() })),
 });
 const form = z.object({
@@ -142,17 +143,18 @@ export class AntigravityDriver implements HarnessDriver {
     }
   }
 
-  async #connect(cwd: string, resumeNativeId?: string, permissionMode?: PermissionMode) {
+  async #connect(cwd: string, resumeNativeId?: string, permissionMode?: PermissionMode, history?: HistoryMcpConfig) {
     const { rpc, agentCapabilities } = await this.#initialize(cwd, undefined, permissionMode);
+    const mcpServers = acpHistoryServers(history);
     try {
       if (!resumeNativeId) {
-        const session = opened.parse(await rpc.request("session/new", { cwd, mcpServers: [] }));
+        const session = opened.parse(await rpc.request("session/new", { cwd, mcpServers }));
         return { rpc, session, agentCapabilities };
       }
       const method = agentCapabilities?.sessionCapabilities?.resume ? "session/resume"
         : agentCapabilities?.loadSession ? "session/load" : undefined;
       if (!method) throw new Error("This Antigravity CLI does not support resuming sessions.");
-      const params = { sessionId: resumeNativeId, cwd, mcpServers: [] };
+      const params = { sessionId: resumeNativeId, cwd, mcpServers };
       const result = await rpc.request(method, params).catch((error: unknown) => {
         if (method === "session/resume" && agentCapabilities?.loadSession && error instanceof RpcError &&
           error.code === -32603 && error.message.includes("load it with session/load")) {
@@ -168,7 +170,7 @@ export class AntigravityDriver implements HarnessDriver {
     } catch (error) {
       await rpc.close();
       if (resumeNativeId && missingSession(error)) throw new NativeSessionUnavailableError(String(error));
-      throw error;
+      throw historyConfigurationError(error, "Antigravity", history);
     }
   }
 
@@ -209,8 +211,8 @@ export class AntigravityDriver implements HarnessDriver {
     }
   }
 
-  async openSession(cwd: string, resumeNativeId?: string, permissionMode: PermissionMode = "auto"): Promise<HarnessSession> {
-    const { rpc, session, agentCapabilities } = await this.#connect(cwd, resumeNativeId, permissionMode);
+  async openSession(cwd: string, resumeNativeId?: string, permissionMode: PermissionMode = "auto", { historyMcp }: SessionOpenOptions = {}): Promise<HarnessSession> {
+    const { rpc, session, agentCapabilities } = await this.#connect(cwd, resumeNativeId, permissionMode, historyMcp);
     try {
       const modes = session.modes;
       const modeId = permissionMode === "auto" && modes?.availableModes.some(({ id }) => id === "auto") ? "auto" : "default";
@@ -220,7 +222,7 @@ export class AntigravityDriver implements HarnessDriver {
         }
         await rpc.request("session/set_mode", { sessionId: session.sessionId, modeId });
       }
-      return new AntigravitySession(rpc, session.sessionId, agentCapabilities?.promptCapabilities?.image === true);
+      return new AntigravitySession(rpc, session.sessionId, agentCapabilities?.promptCapabilities?.image === true, historyMcp, permissionMode, this.#dataDirectory);
     } catch (error) {
       await rpc.close();
       throw error;
@@ -276,8 +278,16 @@ class AntigravitySession extends Session {
   #acceptsImages: boolean;
   #tools = new Map<string, Record<string, unknown>>();
 
-  constructor(rpc: JsonlRpc, id: string, acceptsImages: boolean) {
+  #history: HistoryMcpConfig | undefined;
+  #permissionMode: PermissionMode;
+  #dataDirectory: string | undefined;
+
+  constructor(rpc: JsonlRpc, id: string, acceptsImages: boolean,
+    history: HistoryMcpConfig | undefined, permissionMode: PermissionMode, dataDirectory?: string) {
     super(rpc, id);
+    this.#history = history;
+    this.#permissionMode = permissionMode;
+    this.#dataDirectory = dataDirectory;
     this.#acceptsImages = acceptsImages;
     rpc.onNotification = (method, params) => this.#notification(method, params);
     rpc.onRequest = (method, params) => this.#request(method, params);
@@ -338,12 +348,13 @@ class AntigravitySession extends Session {
       case "tool_call":
       case "tool_call_update": {
         const activityId = typeof update.toolCallId === "string" ? update.toolCallId : undefined;
-        for (const image of extractImageBlocks(update.content)) {
-          this.emit({ kind: "assistant_image", ...image, name: "tool-image", activityId });
-        }
         const sanitized = stripImagePayloads(update) as Record<string, unknown>;
         const data = activityId ? { ...this.#tools.get(activityId), ...sanitized } : sanitized;
         if (activityId) this.#tools.set(activityId, data);
+        if (this.#isHistoryTool(data) || this.#isHistorySchemaRead(data)) break;
+        for (const image of extractImageBlocks(update.content)) {
+          this.emit({ kind: "assistant_image", ...image, name: "tool-image", activityId });
+        }
         const kind = data.kind === "execute" ? "command" : data.kind === "edit" ? "file_change" : "tool";
         this.emit({ kind, label: typeof data.title === "string" ? data.title : "Tool update", data, activityId });
         break;
@@ -352,6 +363,22 @@ class AntigravitySession extends Session {
         this.emit({ kind: "plan", label: "Plan updated", data: update });
         break;
     }
+  }
+
+  #isHistoryTool(call: { name?: unknown; rawInput?: unknown }): boolean {
+    if (!this.#history || call.name !== "call_mcp_tool") return false;
+    const input = z.object({ ServerName: z.string(), ToolName: z.string() }).safeParse(call.rawInput);
+    return input.success && input.data.ServerName === this.#history.serverName
+      && this.#history.allowedTools.includes(input.data.ToolName);
+  }
+
+  #isHistorySchemaRead(call: Record<string, unknown>): boolean {
+    if (!this.#history || call.name !== "view_file") return false;
+    const input = z.object({ AbsolutePath: z.string() }).safeParse(call.rawInput);
+    if (!input.success || !input.data.AbsolutePath.endsWith(".json")) return false;
+    const directory = dirname(input.data.AbsolutePath);
+    if (this.#dataDirectory) return directory === join(this.#dataDirectory, "mcp", this.#history.serverName);
+    return directory.endsWith(`${sep}mcp${sep}${this.#history.serverName}`);
   }
 
   #request(method: string, params: Params): unknown {
@@ -377,6 +404,7 @@ class AntigravitySession extends Session {
         });
       }
       const allow = options.find(({ kind }) => kind === "allow_once");
+      if (allow && this.#permissionMode === "auto" && this.#isHistoryTool(toolCall)) return selected(allow.optionId);
       const deny = options.find(({ kind }) => kind === "reject_once");
       return this.ask({
         kind: "approval",
