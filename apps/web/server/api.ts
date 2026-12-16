@@ -993,11 +993,8 @@ export function createApi(options: {
             run.send({ type: "command", activity });
           } else {
             const activity = { kind: event.kind, label, detail, activityId: event.activityId, ...files };
-            const activities = updateActivity(turn.activities, activity);
-            if (activities !== turn.activities) {
-              turn.activities = activities;
-              run.send({ type: "activity", label, activity });
-            } else if (label !== "Tool update") run.send({ type: "activity", label });
+            turn.activities = updateActivity(turn.activities, activity);
+            run.send({ type: "activity", label, activity, awaitingQuestion: event.awaitingQuestion });
           }
         }
       }
@@ -1455,6 +1452,9 @@ export function createApi(options: {
         }
         const run = active.get(path[2]);
         if (!run) throw new HttpError(404, "This turn has ended.");
+        if (path[3] === "pending" && path.length === 4) {
+          return json(res, [...run.pending.values()]);
+        }
         if (path[3] === "stop") {
           stop(run);
           return json(res, {});

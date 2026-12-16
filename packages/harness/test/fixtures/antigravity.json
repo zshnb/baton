@@ -59,6 +59,18 @@
   },
   {
     "expect": {"jsonrpc":"2.0","id":"form-2","result":{"action":"accept","content":{"choice":"ok"}}},
+    "send": [
+      {"method":"session/update","params":{"sessionId":"agy-session","update":{"sessionUpdate":"tool_call_update","toolCallId":"call_3","name":"ask_question","title":"Run ask_question","status":"pending"}}},
+      {"id":"3","method":"elicitation/create","params":{"sessionId":"agy-session","toolCallId":"call_3","mode":"form","message":"The agent has 2 questions.","requestedSchema":{"type":"object","properties":{
+        "q1":{"type":"string","title":"Color?","oneOf":[{"const":"1","title":"Red"}]},
+        "q1_other":{"type":"string","title":"Other"},
+        "q2":{"type":"array","title":"Fruit?","items":{"anyOf":[{"const":"1","title":"Apple"},{"const":"2","title":"Pear"}]}},
+        "q2_other":{"type":"string","title":"Other"}
+      }}}}
+    ]
+  },
+  {
+    "expect": {"jsonrpc":"2.0","id":"3","result":{"action":"accept","content":{"q1":"1","q2":["1","2"]}}},
     "append": "finisher=antigravity",
     "send": [
       {"method":"session/update","params":{"sessionId":"agy-session","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"silver fern"}}}},

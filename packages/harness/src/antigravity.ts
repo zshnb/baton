@@ -42,17 +42,16 @@ const permission = z.object({
   toolCall: z.object({ toolCallId: z.string(), name: z.string().optional(), title: z.string().optional(), rawInput: z.unknown() }),
   options: z.array(z.object({ optionId: z.string().min(1), name: z.string(), kind: z.string() })),
 });
+const choices = z.array(z.object({ const: z.string(), title: z.string().optional() })).min(1);
+const field = z.object({ title: z.string().optional(), description: z.string().optional() });
 const form = z.object({
   mode: z.literal("form").optional(),
   message: z.string(),
   requestedSchema: z.object({
-    properties: z.record(z.string(), z.object({
-      type: z.literal("string"),
-      title: z.string().optional(),
-      description: z.string().optional(),
-      enum: z.array(z.string()).optional(),
-      oneOf: z.array(z.object({ const: z.string(), title: z.string().optional() })).optional(),
-    })),
+    properties: z.record(z.string(), z.discriminatedUnion("type", [
+      field.extend({ type: z.literal("string"), enum: z.array(z.string()).min(1).optional(), oneOf: choices.optional() }),
+      field.extend({ type: z.literal("array"), items: z.object({ anyOf: choices }) }),
+    ])),
     required: z.array(z.string()).optional(),
   }),
 });
@@ -356,7 +355,10 @@ class AntigravitySession extends Session {
           this.emit({ kind: "assistant_image", ...image, name: "tool-image", activityId });
         }
         const kind = data.kind === "execute" ? "command" : data.kind === "edit" ? "file_change" : "tool";
-        this.emit({ kind, label: typeof data.title === "string" ? data.title : "Tool update", data, activityId });
+        const awaitingQuestion = data.name === "ask_question" && (data.status === "pending" || data.status === "in_progress");
+        const label = awaitingQuestion ? "Waiting for Antigravity questions…"
+          : typeof data.title === "string" ? data.title : "Tool update";
+        this.emit({ kind, label, data, activityId, awaitingQuestion });
         break;
       }
       case "plan":
@@ -419,23 +421,24 @@ class AntigravitySession extends Session {
       });
     }
     if (method === "elicitation/create") {
-      // shortcut: string fields cover the current agy question form; extend when another field type is needed.
       const parsed = form.safeParse(params);
       if (!parsed.success) return { action: "decline" };
       const { properties, required = [] } = parsed.data.requestedSchema;
       const questions = Object.entries(properties).map(([id, field]) => {
-        const options = field.oneOf?.map((entry) => ({ id: entry.const, label: entry.title || entry.const }))
-          ?? field.enum?.map((value) => ({ id: value, label: value }));
-        return { id, text: field.description || field.title || parsed.data.message, options, allowText: !options };
+        const multiple = field.type === "array";
+        const options = (multiple ? field.items.anyOf : field.oneOf)?.map((entry) =>
+          ({ id: entry.const, label: entry.title || entry.const }))
+          ?? (multiple ? undefined : field.enum?.map((value) => ({ id: value, label: value })));
+        return { id, text: field.description || field.title || parsed.data.message, options, multiple, allowText: !options };
       });
       return this.ask({
         kind: "question", questions,
         respond: (answers) => {
-          if (required.some((id) => !Object.hasOwn(answers, id) || answers[id].length !== 1)) {
+          if (required.some((id) => !Object.hasOwn(answers, id) || !answers[id].length)) {
             return { action: "cancel" };
           }
-          const content = Object.fromEntries(Object.entries(answers).filter(([, values]) =>
-            values.length === 1).map(([id, values]) => [id, values[0]]));
+          const content = Object.fromEntries(Object.entries(answers).filter(([, values]) => values.length)
+            .map(([id, values]) => [id, properties[id].type === "array" ? values : values[0]]));
           return { action: "accept", content };
         },
         cancel: { action: "cancel" },

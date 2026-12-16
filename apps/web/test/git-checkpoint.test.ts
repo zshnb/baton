@@ -1,12 +1,36 @@
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
-import { mkdir, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdir, readFile, rm, stat, truncate, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { test } from "node:test";
 import { promisify } from "node:util";
 import { changesBetween, checkpointTree, restoreCheckpoint, saveCheckpoint, scratchProject, snapshot } from "../server/git.ts";
 
 const exec = promisify(execFile);
+
+test("checkpoints skip large untracked files without losing tracked edits or overwriting skipped files", async (t) => {
+  const { path } = await scratchProject();
+  t.after(() => rm(path, { recursive: true, force: true }));
+  const git = (...args: string[]) => exec("git", args, { cwd: path });
+  const large = 25 * 1024 * 1024 + 1;
+  const name = "model[1]*\n.bin";
+  await writeFile(join(path, "tracked"), "staged");
+  await git("add", "tracked");
+  await truncate(join(path, "tracked"), large);
+  const base = await snapshot(path);
+  assert.equal(Number((await git("cat-file", "-s", base + ":tracked")).stdout), large);
+  await writeFile(join(path, name), "small");
+  const old = await saveCheckpoint(path, "refs/baton/test/old", await snapshot(path));
+  await truncate(join(path, name), large);
+  await writeFile(join(path, "model1\n.bin"), "small");
+  const current = await snapshot(path);
+  assert.equal((await git("ls-tree", "--name-only", "-z", current)).stdout, "model1\n.bin\0tracked\0");
+  await assert.rejects(restoreCheckpoint(path, current, old));
+  await restoreCheckpoint(path, current, await saveCheckpoint(path, "refs/baton/test/base", base));
+  assert.equal((await stat(join(path, name))).size, large);
+  assert.equal((await git("show", ":tracked")).stdout, "staged");
+  assert.equal(await snapshot(path), base);
+});
 
 test("checkpoint restore preserves the actual index and ignored files", async (t) => {
   const { path } = await scratchProject();

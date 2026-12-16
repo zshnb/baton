@@ -37,7 +37,10 @@ test("replays bidirectional approvals, questions, MCP history pulls on cold and 
         counts.questions++;
         const [question] = event.questions;
         assert.throws(() => session.respondUserInput(event.requestId, { [question.id]: ["invalid"] }), /Invalid answer/);
-        session.respondUserInput(event.requestId, { [question.id]: [question.options![0].id] });
+        if (question.id === "q1") {
+          assert.equal(event.questions[2].multiple, true);
+          session.respondUserInput(event.requestId, { q1: ["1"], q2: ["1", "2"] });
+        } else session.respondUserInput(event.requestId, { [question.id]: [question.options![0].id] });
       }
       if (event.kind === "assistant_text") assert.ok(!event.text.includes("irrelevant"));
       if (event.kind === "command_output") commandOutput.push(event.text);
@@ -51,6 +54,6 @@ test("replays bidirectional approvals, questions, MCP history pulls on cold and 
     },
   });
   assert.deepEqual(nativeIds, ["agy-session", "codex-thread", "agy-session"]);
-  assert.deepEqual(counts, { approvals: 3, questions: 3, changes: 1 });
+  assert.deepEqual(counts, { approvals: 3, questions: 4, changes: 1 });
   assert.deepEqual(commandOutput, ["done"]);
 });

@@ -11,6 +11,7 @@ import { promisify } from "node:util";
 import type { HarnessDriver, HarnessSession, PermissionMode } from "@baton/harness";
 import { NativeSessionActiveWriterError, NativeSessionUnavailableError } from "@baton/harness";
 import { historyRequest } from "./history-client.ts";
+import { readMessages } from "../src/client.ts";
 import { createApi } from "../server/api.ts";
 import { Store } from "../server/store.ts";
 import type { LoginState, Opened, Provider, ProviderSettings, ProvidersResponse, StreamMessage, Thread, Turn, Workspace } from "../src/types.ts";
@@ -86,6 +87,11 @@ test("streams edits and resumes provider sessions after restarting Baton without
             approval = Promise.withResolvers<boolean>();
             yield { kind: "approval", requestId: "approve", title: "Append test line", canAllow: true };
             if (!await approval.promise) throw new Error("Approval denied");
+          } else if (kind === "antigravity") {
+            for (let i = 0; i < 41; i++) yield { kind: "tool", label: "Read file", data: {} };
+            yield { kind: "tool", label: "Waiting for Antigravity questions…", awaitingQuestion: true, data: {} };
+            yield { kind: "question", requestId: "ask", questions: [{ id: "q1", text: "Which?", multiple: true }] };
+            if (!await approval.promise) throw new Error("Missing answer");
           }
           await appendFile(join(cwd, "example.txt"), kind + "\n");
           yield { kind: "assistant_text", text: `${kind} wrote` };
@@ -97,7 +103,11 @@ test("streams edits and resumes provider sessions after restarting Baton without
           assert.equal(id, "approve");
           approval.resolve(decision === "allow");
         },
-        respondUserInput() {},
+        respondUserInput(id, answers) {
+          assert.equal(id, "ask");
+          assert.deepEqual(answers, { q1: ["1", "2"] });
+          approval.resolve(true);
+        },
         async interrupt() { approval.resolve(false); },
         async close() { closedSessions.push({ id, permissionMode }); approval.resolve(false); },
       };
@@ -206,6 +216,8 @@ test("streams edits and resumes provider sessions after restarting Baton without
             if (event.type === "activity") liveSteps.push(event.label);
             if (event.type === "turn") id = event.turn.id;
             if (event.type === "interaction") {
+              const pendingPath = `/api/turns/${id}/pending`;
+              assert.deepEqual(await (await request(pendingPath, {})).json(), [event.interaction]);
               assert.equal((await request(`/api/threads/${thread.id}/delete`, {})).status, 409);
               assert.equal((await request(`/api/projects/${project.id}/delete`, {})).status, 409);
               const approval = await request(`/api/turns/${id}/respond`, { requestId: event.interaction.requestId, decision: "allow" });
@@ -356,7 +368,28 @@ test("streams edits and resumes provider sessions after restarting Baton without
         assert.equal((await stale.json()).code, "permission_mode_changed");
         const another = await request("/api/turns", { ...next, threadId: newThread.id, provider: "antigravity", projectId: project.id });
         assert.equal(another.status, 200);
-        assert.match(await another.text(), /"status":"completed"/);
+        let turnId = "";
+        let sawPending = false;
+        let completed = false;
+        for await (const event of readMessages<StreamMessage>(another)) {
+          if (event.type === "turn") turnId = event.turn.id;
+          if (event.type === "activity" && event.awaitingQuestion) {
+            assert.equal(event.activity?.label, "Waiting for Antigravity questions…");
+            sawPending = true;
+          }
+          if (event.type === "interaction") {
+            assert.ok(sawPending);
+            assert.deepEqual(await (await request(`/api/turns/${turnId}/pending`, {})).json(), [event.interaction]);
+            assert.equal((await request(`/api/turns/${turnId}/respond`, {
+              requestId: event.interaction.requestId, answers: { q1: ["1", "2"] },
+            })).status, 200);
+          }
+          if (event.type === "finished") {
+            assert.equal(event.turn.activities.length, 44);
+            completed = event.turn.status === "completed";
+          }
+        }
+        assert.ok(completed);
         assert.equal(sessions.at(-1)?.permissionMode, "full-access");
       }
       const reply = await request("/api/turns", { ...next, projectId: alternate.project.id, permissionMode });

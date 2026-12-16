@@ -50,7 +50,7 @@ export async function searchSkills(provider: Provider, projectId: string | null,
   return result.json() as Promise<Skill[]>;
 }
 
-async function* readMessages<T>(result: Response): AsyncGenerator<T> {
+export async function* readMessages<T>(result: Response): AsyncGenerator<T> {
   if (!result.body) throw new Error("The response stream was unavailable.");
   const reader = result.body.pipeThrough(new TextDecoderStream()).getReader();
   let pending = "";

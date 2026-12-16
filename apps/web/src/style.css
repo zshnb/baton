@@ -379,6 +379,7 @@ a.file-attachment:hover { background: var(--hover); }
 .identity { display: flex; flex-wrap: wrap; align-items: center; gap: 5px 8px; min-width: 0; font-size: 13px; }
 .identity :is(.identity-model, .synced) { color: var(--quiet); font-size: 11.5px; overflow-wrap: anywhere; }
 .turn-time { color: var(--quiet); font-size: 11.5px; font-variant-numeric: tabular-nums; white-space: nowrap; }
+.progress-warning { flex-basis: 100%; color: var(--warning); font-size: 12px; }
 .activity-group > .ui-disclosure[aria-expanded="true"] .current-step { display: none; }
 .synced { border-radius: 999px; background: var(--hover); padding: 2px 7px; }
 [data-provider="codex"] { --provider-color: var(--codex-fg); --provider-bg: var(--codex-bg); --provider-border: var(--codex-border); }
@@ -441,6 +442,9 @@ a.file-attachment:hover { background: var(--hover); }
 }
 .copy-code { display: inline-flex; align-items: center; gap: 5px; min-height: 26px; background: transparent; border: 0; border-radius: 6px; font: 12px system-ui; }
 .copy-code:hover { background: var(--hover); }
+.diagram-preview { overflow: auto; max-height: 70vh; padding: 12px; background: var(--canvas); }
+.diagram-preview img { display: block; margin: auto; max-width: none; }
+:root[data-theme="dark"] .diagram-preview img { filter: invert(1) hue-rotate(180deg); }
 .code-card pre:focus-visible { outline-offset: -3px; }
 .activities { display: grid; gap: 4px; padding-inline-start: 12px; margin: 4px 8px 8px; border-inline-start: 1.5px solid var(--border); }
 .activities > .activity { position: relative; }

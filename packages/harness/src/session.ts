@@ -121,6 +121,7 @@ export type Question = {
   text: string;
   options?: { id: string; label: string }[];
   allowText?: boolean;
+  multiple?: boolean;
   secret?: boolean;
 };
 type Approval = {
@@ -135,7 +136,7 @@ export type TurnEvent =
   | ({ kind: "assistant_image"; activityId?: string } & AssistantImageData)
   | { kind: "quota"; quota: Quota }
   | { kind: "context_usage"; usage: ContextUsage }
-  | { kind: "command" | "file_change" | "tool" | "plan"; label: string; data: unknown; activityId?: string; commandId?: string; commandFinished?: boolean }
+  | { kind: "command" | "file_change" | "tool" | "plan"; label: string; data: unknown; activityId?: string; commandId?: string; commandFinished?: boolean; awaitingQuestion?: boolean }
   | { kind: "command_output"; commandId: string; text: string; fallback?: boolean }
   | ((Approval | Ask) & { requestId: string })
   | Done;

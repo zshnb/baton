@@ -1,7 +1,7 @@
 import { execFile, spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { constants } from "node:fs";
-import { copyFile, mkdir, mkdtemp, realpath, rm } from "node:fs/promises";
+import { copyFile, lstat, mkdir, mkdtemp, realpath, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { basename, join, resolve } from "node:path";
 import { promisify } from "node:util";
@@ -13,8 +13,10 @@ for (const key of ["GIT_DIR", "GIT_COMMON_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE
   delete gitEnv[key];
 }
 
+const gitTimeout = 30_000;
+
 function git(cwd: string, args: string[], env = gitEnv, maxBuffer = 512 * 1024): Promise<string> {
-  return exec("git", ["-c", "core.hooksPath=/dev/null", ...args], { cwd, env, maxBuffer, timeout: 30_000 })
+  return exec("git", ["-c", "core.hooksPath=/dev/null", ...args], { cwd, env, maxBuffer, timeout: gitTimeout })
     .then(({ stdout }) => stdout);
 }
 
@@ -120,6 +122,27 @@ export async function scratchProject(directory?: string) {
   }
 }
 
+const maxUntrackedBytes = 25 * 1024 * 1024;
+
+async function snapshotExclusions(cwd: string, env: NodeJS.ProcessEnv) {
+  // Only omit untracked files. Excluding a tracked modification would silently
+  // substitute its staged contents in the checkpoint.
+  const output = await git(cwd, ["ls-files", "--others", "--exclude-standard", "-z"], env, 32 * 1024 * 1024);
+  const paths = output.split("\0").filter(Boolean);
+  const excluded: string[] = [];
+  for (let i = 0; i < paths.length; i += 64) {
+    await Promise.all(paths.slice(i, i + 64).map(async (path) => {
+      try {
+        const stat = await lstat(join(cwd, path));
+        if (stat.isFile() && stat.size > maxUntrackedBytes) excluded.push(`:(top,exclude,literal)${path}`);
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+      }
+    }));
+  }
+  return excluded;
+}
+
 export async function snapshot(cwd: string): Promise<string> {
   const directory = await mkdtemp(join(tmpdir(), "baton-index-"));
   const index = join(directory, "index");
@@ -132,8 +155,22 @@ export async function snapshot(cwd: string): Promise<string> {
       if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
       await git(cwd, ["read-tree", "--empty"], env);
     }
-    await git(cwd, ["-c", "core.splitIndex=false", "add", "-A"], env);
+    const excluded = await snapshotExclusions(cwd, env);
+    const args = ["-c", "core.splitIndex=false", "add", "-A"];
+    if (excluded.length) {
+      // NUL-separated pathspecs support unusual filenames and avoid argv limits.
+      const file = join(directory, "pathspec");
+      await writeFile(file, excluded.join("\0") + "\0");
+      args.push(`--pathspec-from-file=${file}`, "--pathspec-file-nul");
+    }
+    await git(cwd, args, env);
     return (await git(cwd, ["write-tree"], env)).trim();
+  } catch (error) {
+    const failure = error as NodeJS.ErrnoException & { killed?: boolean; signal?: string };
+    if (failure.killed && failure.signal === "SIGTERM") {
+      throw new Error(`Git exceeded the ${gitTimeout / 1000}-second checkpoint timeout. Check for large changes or add generated files to .gitignore.`, { cause: error });
+    }
+    throw error;
   } finally {
     await rm(directory, { recursive: true, force: true });
   }

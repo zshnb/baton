@@ -20,6 +20,7 @@ import { replaceProviderMention, routePrompt } from "./mentions.ts";
 import { shellWord } from "./shell.ts";
 import type { Catalog, Change, ConversationWidth, Interaction, Opened, Project, ProjectDeletion, Provider, QueueMode, Thread, ThreadReadState, ThreadView, Turn, TurnVariantSummary, Workspace, WorkspaceChange } from "./types.ts";
 import { providerIds, updateActivity } from "./types.ts";
+import { trackProgress, type TurnProgress } from "./turn-progress.ts";
 
 const Diff = lazy(() => import("./Diff.tsx").then(({ Diff }) => ({ default: Diff })));
 const RerunDialog = lazy(() => import("./RerunDialog.tsx").then(({ RerunDialog }) => ({ default: RerunDialog })));
@@ -86,7 +87,8 @@ function activityAge(timestamp: number) {
 }
 const windowIsForeground = () => document.hasFocus() && document.visibilityState === "visible";
 type RunningTurn = {
-  turnId: string; provider: Provider; requests: Interaction[]; activity?: string; steerable?: boolean;
+  progress?: TurnProgress;
+  turnId: string; provider: Provider; requests: Interaction[]; activity?: string; awaitingQuestion?: boolean; steerable?: boolean;
 };
 type ThreadRuns = Partial<Record<string, { pending: PendingTurn } | RunningTurn>>;
 type OutgoingTurn = {
@@ -381,6 +383,27 @@ export function App() {
   const sendState = runs[current.id];
   const sending = !!sendState;
   const run = sendState && "turnId" in sendState ? sendState : undefined;
+  // A tool update can reach the WebView before the stream delivers the question.
+  const waitingForForm = run?.awaitingQuestion && !run.requests.length;
+  useEffect(() => {
+    if (!waitingForForm || !run) return;
+    const target = run;
+    const threadId = current.id;
+    let disposed = false;
+    let attempts = 0;
+    let timer = window.setTimeout(recover, 1500);
+    async function recover() {
+      const requests = await api<Interaction[]>(`/turns/${target.turnId}/pending`, {}).catch(() => []);
+      if (disposed) return;
+      if (!requests.length && ++attempts < 4) {
+        timer = window.setTimeout(recover, 5000);
+        return;
+      }
+      const activity = requests.length ? target.activity : "Question form unavailable. Stop and retry if this persists.";
+      setRuns((state) => state[threadId] === target ? { ...state, [threadId]: { ...target, requests, activity, awaitingQuestion: false } } : state);
+    }
+    return () => { disposed = true; window.clearTimeout(timer); };
+  }, [current.id, waitingForForm, run]);
   const pending = sendState && "pending" in sendState ? sendState.pending : undefined;
   const queued = queues[current.id] ?? noJobs;
   const steeringId = steeringIds[current.id];
@@ -1046,6 +1069,8 @@ export function App() {
   async function runMessage(job: OutgoingTurn, fromQueue = false) {
     const { input, files, originalAttachments } = job;
     const { threadId, provider, model, modelLabel, prompt, retryTurnId } = input;
+    const root = workspace.threads.find((thread) => thread.id === threadId)?.workspacePath
+      ?? workspace.projects.find((project) => project.id === input.projectId)?.path;
     const filePreviews = files.map((file) => ({
       name: file.name,
       src: fileDisplayImageType(file) && file.size > 0 && file.size <= maxPreviewImageBytes ? URL.createObjectURL(file) : undefined,
@@ -1091,6 +1116,14 @@ export function App() {
         ...input, attachments: files.length ? await Promise.all(files.map(encodeAttachment)) : undefined,
       }, (event) => {
         if (event.type !== "text" && event.type !== "reasoning") flushText();
+        if (provider === "antigravity" && turnId) {
+          const now = Date.now();
+          updateRun((active) => {
+            if (!active.progress) return active;
+            const progress = trackProgress(active.progress, event, now, root);
+            return progress === active.progress ? active : { ...active, progress };
+          });
+        }
         switch (event.type) {
           case "preparing":
             setRuns((state) => ({ ...state, [threadId]: { pending: { ...pending, createdAt: event.startedAt, preparing: true } } }));
@@ -1100,7 +1133,10 @@ export function App() {
             break;
           case "turn":
             turnId = event.turn.id;
-            setRuns((state) => ({ ...state, [threadId]: { turnId: event.turn.id, provider, requests: [] } }));
+            setRuns((state) => ({ ...state, [threadId]: {
+              turnId: event.turn.id, provider, requests: [],
+              progress: provider === "antigravity" ? { lastActivity: event.turn.createdAt, lastResult: event.turn.createdAt } : undefined,
+            } }));
             update((value) => [...value, event.turn]);
             break;
           case "text":
@@ -1129,13 +1165,17 @@ export function App() {
           case "activity": {
             const { activity } = event;
             if (activity) updateTurn((turn) => ({ ...turn, activities: updateActivity(turn.activities, activity) }));
-            updateRun((active) => active.activity === event.label ? active : { ...active, activity: event.label });
+            updateRun((active) => active.activity === event.label && active.awaitingQuestion === event.awaitingQuestion
+              ? active : { ...active, activity: event.label, awaitingQuestion: event.awaitingQuestion });
             break;
           }
           case "interaction":
+            updateRun((active) => active.requests.some((entry) => entry.requestId === event.interaction.requestId)
+              ? active : { ...active, requests: [...active.requests, event.interaction] });
+            break;
           case "resolved":
-            updateRun((active) => ({ ...active, requests: event.type === "interaction"
-              ? [...active.requests, event.interaction] : active.requests.filter(({ requestId }) => requestId !== event.requestId) }));
+            updateRun((active) => ({ ...active, activity: undefined, awaitingQuestion: false,
+              requests: active.requests.filter(({ requestId }) => requestId !== event.requestId) }));
             break;
           case "finished":
             if (event.thread) setWorkspace((state) => ({

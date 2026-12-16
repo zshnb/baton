@@ -107,7 +107,7 @@ export type StreamMessage =
   | { type: "command"; activity: Activity }
   | { type: "steerable"; enabled: boolean }
   | { type: "steer"; message: SteeredMessage }
-  | { type: "activity"; label: string; activity?: Activity }
+  | { type: "activity"; label: string; activity?: Activity; awaitingQuestion?: boolean }
   | { type: "interaction"; interaction: Interaction }
   | { type: "resolved"; requestId: string }
   | { type: "finished"; turn: Turn; thread?: Thread; view?: ThreadView; notification?: ThreadReadState & { title: string } };
@@ -117,8 +117,5 @@ export function updateActivity(activities: Activity[], activity: Activity): Acti
     ? commandId === activity.commandId : !!activity.activityId && activityId === activity.activityId);
   if (index >= 0) return activities.map((previous, position) => position === index
     ? { ...(previous.files && { files: previous.files }), ...activity } : previous);
-  const sameGroup = activities.filter(({ commandId }) => !!commandId === !!activity.commandId);
-  const limit = activity.commandId ? 64 : 40;
-  if (sameGroup.length < limit) return [...activities, activity];
-  return activity.commandId ? [...activities.filter((entry) => entry !== sameGroup[0]), activity] : activities;
+  return [...activities, activity];
 }

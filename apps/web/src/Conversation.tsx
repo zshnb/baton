@@ -20,6 +20,7 @@ import { isHttpUrl, isHttpsImageUrl, isProjectFileLink, isWorkspaceFilePath, pro
 import { messageFileMentions, providerMention } from "./mentions.ts";
 import { stepFilePaths } from "./activity-files.ts";
 import { turnReplySections } from "./turn-reply.ts";
+import { progressWarning, type TurnProgress } from "./turn-progress.ts";
 
 export function BatonMark() {
   return <span className="brand-mark" aria-hidden="true"><i></i><i></i></span>;
@@ -39,7 +40,7 @@ type ResponsePayload = { decision: "allow" | "deny" } | { answers: Record<string
 function RequestCard({ request, respond }: {
   request: Interaction; respond: (payload: ResponsePayload) => Promise<void>;
 }) {
-  const [answers, setAnswers] = useState<Record<string, string>>({});
+  const [answers, setAnswers] = useState<Record<string, string[]>>({});
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   async function send(payload: ResponsePayload) {
@@ -76,19 +77,27 @@ function RequestCard({ request, respond }: {
         </div>
       </> : <form onSubmit={(event) => {
         event.preventDefault();
-        void send({ answers: Object.fromEntries(Object.entries(answers).filter(([, value]) => value).map(([id, value]) => [id, [value]])) });
+        void send({ answers: Object.fromEntries(Object.entries(answers).filter(([, values]) => values.length)) });
       }}>
         {request.questions.map((question) => {
           const id = `question-${request.requestId}-${question.id}`;
-          const value = answers[question.id] ?? "";
-          const onChange = (answer: string) => setAnswers((previous) => ({ ...previous, [question.id]: answer }));
+          const values = answers[question.id] ?? [];
+          const value = values[0] ?? "";
+          const setValues = (next: string[]) => setAnswers((previous) => ({ ...previous, [question.id]: next }));
+          const onChange = (answer: string) => setValues(answer ? [answer] : []);
           const options = !question.allowText ? question.options?.map(({ id, label }) => ({ value: id, label })) : undefined;
           const Choice = (options?.length ?? 0) > 4 ? Select : RadioChoices;
           return <div key={question.id} className="question-field">
             {options?.length ? <>
               <span id={id}>{question.text}</span>
-              <Choice label={question.text} labelledBy={id} value={value || null} options={options} disabled={busy}
-                onChange={onChange} placeholder="Choose an option" />
+              {question.multiple ? <div role="group" aria-labelledby={id} style={{ display: "grid", gap: 4 }}>
+                {options.map(({ value, label }) => <label key={value}>
+                  <input type="checkbox" checked={values.includes(value)} disabled={busy}
+                    onChange={(event) => setValues(event.target.checked
+                      ? [...values, value] : values.filter((item) => item !== value))} /> {label}
+                </label>)}
+              </div> : <Choice label={question.text} labelledBy={id} value={value || null} options={options} disabled={busy}
+                onChange={onChange} placeholder="Choose an option" />}
             </> : <>
               <label htmlFor={id}>{question.text}</label>
               <Input id={id} type={question.secret ? "password" : "text"} autoComplete="off"
@@ -190,6 +199,37 @@ class HighlightCode extends Component<{ fallback: ReactNode; children: ReactNode
   render() { return this.state.failed ? this.props.fallback : this.props.children; }
 }
 
+function useDiagram(source: string | null) {
+  const [result, setResult] = useState<{ source: string; url: string | null }>();
+  useEffect(() => {
+    setResult(undefined);
+    if (source === null) return;
+    let cancelled = false;
+    let url: string | undefined;
+    void (async () => {
+      try {
+        const { renderDiagram } = await import("./mermaid.ts");
+        if (cancelled) return;
+        const blob = await renderDiagram(source);
+        if (cancelled) return;
+        url = URL.createObjectURL(blob);
+        const image = new Image();
+        image.src = url;
+        await image.decode();
+        if (cancelled) return;
+        setResult({ source, url });
+      } catch {
+        if (!cancelled) setResult({ source, url: null });
+      }
+    })();
+    return () => {
+      cancelled = true;
+      if (url) URL.revokeObjectURL(url);
+    };
+  }, [source]);
+  return result?.source === source ? result?.url : undefined;
+}
+
 function CodeCard({ source, language, children }: { source: string; language: string; children: React.ReactNode }) {
   const [expanded, setExpanded] = useState(false);
   const [visible, setVisible] = useState(false);
@@ -205,21 +245,31 @@ function CodeCard({ source, language, children }: { source: string; language: st
     observer.observe(element.current);
     return () => observer.disconnect();
   }, [language, streaming, source.length > 80_000]);
+  const [showSource, setShowSource] = useState(false);
+  const isMermaid = language.toLowerCase() === "mermaid";
+  const diagram = useDiagram(isMermaid && visible && !streaming && source.length <= 50_000 ? source : null);
+  const preview = diagram && !showSource;
   const long = source.split("\n").length > 24;
   const fallback = <pre tabIndex={0} aria-label={`${language} code`}>{children}</pre>;
   return <div className="code-card" ref={element}>
     <div className="code-heading"><span>{language}</span>
-      {long && <Button variant="ghost" aria-expanded={expanded} onClick={() => setExpanded(!expanded)}>
+      {diagram && <Button variant="ghost" onClick={() => setShowSource(!showSource)}>
+        {showSource ? "Diagram" : "Source"}
+      </Button>}
+      {diagram === null && <span role="status">Unable to render diagram</span>}
+      {!preview && long && <Button variant="ghost" aria-expanded={expanded} onClick={() => setExpanded(!expanded)}>
         {expanded ? "Collapse" : "Expand"}
       </Button>}
       <CopyButton text={source} label="Copy code" showLabel />
     </div>
-    <div className={long && !expanded ? "code-viewport clipped" : "code-viewport"}>
-      {visible && !streaming && language !== "Code" && source.length <= 80_000
+    {preview ? <div className="diagram-preview" tabIndex={0}>
+      <img src={diagram} alt="Mermaid diagram" />
+    </div> : <div className={long && !expanded ? "code-viewport clipped" : "code-viewport"}>
+      {visible && !streaming && !isMermaid && language !== "Code" && source.length <= 80_000
         ? <HighlightCode key={language} fallback={fallback}><Suspense fallback={fallback}>
           <CodePreview source={source} language={language.toLowerCase()} />
         </Suspense></HighlightCode> : fallback}
-    </div>
+    </div>}
   </div>;
 }
 
@@ -398,7 +448,9 @@ function MarkdownImage({ src, alt, title, threadId, turnId, workspacePath, regis
   </span>;
 }
 
-function TurnTime({ start, end, running }: { start: number; end: number | null; running: boolean }) {
+function TurnTime({ start, end, running, progress, waiting }: {
+  start: number; end: number | null; running: boolean; progress?: TurnProgress; waiting: boolean;
+}) {
   const [now, setNow] = useState(() => running ? Date.now() : start);
   useEffect(() => {
     if (!running) return;
@@ -412,9 +464,17 @@ function TurnTime({ start, end, running }: { start: number; end: number | null; 
   const hours = Math.floor(elapsed / 3_600);
   const minutes = Math.floor(elapsed / 60) % 60;
   const seconds = elapsed % 60;
-  return <time className="turn-time" title="Elapsed time" dateTime={`PT${elapsed}S`}>
+  const last = running && progress ? new Date(progress.lastActivity) : null;
+  const idle = last ? Math.max(0, Math.floor((now - last.getTime()) / 1000)) : 0;
+  const warning = running && progress && progressWarning(progress, now, waiting);
+  return <><time className="turn-time" title="Elapsed time" dateTime={`PT${elapsed}S`}>
     {hours ? `${hours}h ` : ""}{hours || minutes ? `${minutes}m ` : ""}{seconds}s
-  </time>;
+  </time>
+    {last && <time className="turn-time" title={last.toLocaleTimeString()} dateTime={last.toISOString()}>
+      Last activity {idle < 5 ? "just now" : idle < 60 ? `${idle}s ago` : `${Math.floor(idle / 60)}m ago`}
+    </time>}
+    {warning && <span role="status" className="progress-warning">{warning}</span>}
+  </>;
 }
 
 const markdownComponents: Components = {
@@ -471,7 +531,7 @@ type ConversationProps = {
   turns: Turn[];
   pending?: PendingTurn;
   selectedDiff: string | null;
-  interactions: { turnId: string; requests: Interaction[]; activity?: string } | null;
+  interactions: { turnId: string; requests: Interaction[]; activity?: string; progress?: TurnProgress } | null;
   respond: (turnId: string, requestId: string, payload: ResponsePayload) => Promise<void>;
   showDiff: (turnId: string, path?: string) => void;
   opening: boolean;
@@ -662,6 +722,8 @@ const TurnItem = memo(function TurnItem({ turn, pending, diffSelected, matched, 
     return { defaultOpen: disclosures.get(id), onOpenChange: (open: boolean) => disclosures.set(id, open) };
   }
   const activeLabel = interactions?.activity;
+  const [stepLimit, setStepLimit] = useState(100);
+  const hiddenSteps = Math.max(0, turn.activities.length - stepLimit);
   const trackedActivity = turn.activities.findLast((activity) => activity.label === activeLabel);
   const { id, threadId, gitBranch, changes } = turn;
   const [viewer, setViewer] = useState<{ items: ViewerImage[]; index: number } | null>(null);
@@ -810,7 +872,8 @@ const TurnItem = memo(function TurnItem({ turn, pending, diffSelected, matched, 
             <div className="identity"><ProviderMark provider={turn.provider} />
               <strong>{providerName[turn.provider]}</strong>
               <span className="identity-model">{turn.modelLabel}</span>
-              {(!pending || pending.preparing) && <TurnTime start={turn.createdAt} end={turn.completedAt} running={turn.status === "running"} />}
+              {(!pending || pending.preparing) && <TurnTime start={turn.createdAt} end={turn.completedAt} running={turn.status === "running"}
+                progress={interactions?.progress} waiting={!!interactions?.requests.length} />}
               {turn.external && <span className="synced">Synced from native client</span>}</div>
             {!!turn.changes.length && <button className="inline-diff" onClick={() => showDiff(turn.id)}
               aria-label={`View changes from ${providerName[turn.provider]}`} aria-pressed={diffSelected}>
@@ -825,13 +888,17 @@ const TurnItem = memo(function TurnItem({ turn, pending, diffSelected, matched, 
               label={<>{turn.status === "running" ? <i className="working-dot running-state" /> : <Wrench size={14} />}<span>{turn.status === "running" && trackedActivity &&
                 <span className="current-step">{trackedActivity.label} · </span>}
                 {turn.activities.length} {turn.activities.length === 1 ? "step" : "steps"}</span></>}>
-              <div className="activities">{turn.activities.map((activity, index) => {
+              <div className="activities">
+              {hiddenSteps > 0 && <Button variant="ghost" onClick={() => setStepLimit((limit) => limit + 100)}>
+                Show {Math.min(100, hiddenSteps)} earlier {hiddenSteps === 1 ? "step" : "steps"}
+              </Button>}
+              {turn.activities.slice(hiddenSteps).map((activity, index) => {
                 const Icon = activityIcon[activity.kind];
                 const paths = stepFilePaths(activity);
                 const label = paths.length ? activity.kind === "file_change" ? "Edit" : activity.kind === "command" ? "Command" : "Read" : activity.label;
                 const files = paths.length ? <div className="step-files">{paths.map((path) =>
                   <Fragment key={path}>{/^file:\/\//i.test(path) ? renderFile(projectFileLocation(path), path) : renderFile({ path })}</Fragment>)}</div> : undefined;
-                const key = activity.commandId ?? (activity.activityId ? "call:" + activity.activityId : String(index));
+                const key = activity.commandId ?? (activity.activityId ? "call:" + activity.activityId : String(hiddenSteps + index));
                 return activity.detail || activity.commandId ? (
                   <Collapsible {...disclosure(key)} className="activity" key={key} aside={files}
                     label={<><Icon size={14} /><span>{label}</span></>}>
@@ -869,7 +936,8 @@ const TurnItem = memo(function TurnItem({ turn, pending, diffSelected, matched, 
           {turn.status === "running" && <div className="turn-state" role="status">
             <span className="working-dot" aria-hidden="true" />
             <span className="turn-state-label">
-              {pending ? (pending.preparing ? "Preparing checkpoint…" : "Sending…") : (!trackedActivity && activeLabel) || "Working…"}
+              {interactions?.requests.some((request) => request.kind === "question") ? "Waiting for your answer…"
+                : pending ? (pending.preparing ? "Preparing checkpoint…" : "Sending…") : (!trackedActivity && activeLabel) || "Working…"}
             </span>
           </div>}
           {interactions?.turnId === turn.id && interactions.requests.map((request) => (
