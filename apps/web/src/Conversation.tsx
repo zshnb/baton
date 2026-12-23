@@ -885,9 +885,12 @@ const TurnItem = memo(function TurnItem({ turn, pending, diffSelected, matched, 
           </Collapsible>}
           {turn.activities.length > 0 && (
             <Collapsible {...disclosure("steps")} className="activity activity-group"
-              label={<>{turn.status === "running" ? <i className="working-dot running-state" /> : <Wrench size={14} />}<span>{turn.status === "running" && trackedActivity &&
-                <span className="current-step">{trackedActivity.label} · </span>}
-                {turn.activities.length} {turn.activities.length === 1 ? "step" : "steps"}</span></>}>
+              label={<>
+                {turn.status === "running" ? <i className="working-dot running-state" /> : <Wrench size={14} />}
+                {turn.status === "running" && trackedActivity &&
+                  <span className="current-step" title={trackedActivity.label}>{trackedActivity.label}</span>}
+                <span className="step-count">{turn.activities.length} {turn.activities.length === 1 ? "step" : "steps"}</span>
+              </>}>
               <div className="activities">
               {hiddenSteps > 0 && <Button variant="ghost" onClick={() => setStepLimit((limit) => limit + 100)}>
                 Show {Math.min(100, hiddenSteps)} earlier {hiddenSteps === 1 ? "step" : "steps"}

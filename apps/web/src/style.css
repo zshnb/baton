@@ -385,6 +385,9 @@ a.file-attachment:hover { background: var(--hover); }
 [data-provider="codex"] { --provider-color: var(--codex-fg); --provider-bg: var(--codex-bg); --provider-border: var(--codex-border); }
 [data-provider="antigravity"] { --provider-color: var(--agy-fg); --provider-bg: var(--agy-bg); --provider-border: var(--agy-border); }
 [data-provider="claude"] { --provider-color: var(--claude-fg); --provider-bg: #d9775721; --provider-border: #d9775757; }
+.current-step { min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.step-count, .activity-group > .ui-disclosure > svg { flex: none; white-space: nowrap; }
+.ui-disclosure[aria-expanded="false"] .current-step + .step-count::before { content: "· "; }
 [data-provider="deepseek"] { --provider-color: var(--deepseek-fg); --provider-bg: #3b82f621; --provider-border: #3b82f657; }
 [data-provider="pi"] { --provider-color: var(--pi-fg); --provider-bg: #a855f721; --provider-border: #a855f757; }
 .provider-color-dot { flex: none; width: 6px; height: 6px; border-radius: 50%; background: var(--provider-color); }
