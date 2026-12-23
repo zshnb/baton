@@ -1,3 +1,4 @@
+import { quoteLength, quoteLimit, withQuotes, type DraftQuote } from "./quotes.ts";
 import { memo, useCallback, useEffect, useEffectEvent, lazy, Suspense, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import type { PermissionMode, Quota } from "@baton/harness";
 import { isTauri } from "@tauri-apps/api/core";
@@ -95,6 +96,7 @@ type OutgoingTurn = {
   id: string;
   text: string;
   files: File[];
+  quotes?: DraftQuote[];
   originalAttachments?: Pick<Turn, "images" | "attachments">;
   input: {
     threadId: string;
@@ -316,6 +318,8 @@ export function App() {
   const foregroundRef = useRef(foreground);
   const [detachedRoots, setDetachedRoots] = useState<Record<string, TurnVariantSummary[]>>({});
   const [drafts] = useState(createDrafts);
+  const jumpRef = useRef<((id: string) => void) | null>(null);
+  const [quoteDrafts, setQuoteDrafts] = useState<Record<string, DraftQuote[]>>({});
   const [fileDrafts, setFileDrafts] = useState<Record<string, File[]>>({});
   const fileDraftsRef = useRef(fileDrafts);
   const [model, setModel] = useState<ModelSelection>(() => storedSelection("baton.model") ?? { provider: "codex", model: "" });
@@ -414,6 +418,7 @@ export function App() {
   const draftProvider = useSyncExternalStore(drafts.subscribe, () => routePrompt(drafts.get(current.id).trim()).provider);
   const hasDraftPrompt = useSyncExternalStore(drafts.subscribe, () => !!routePrompt(drafts.get(current.id).trim()).prompt);
   const quotaProvider = draftProvider ?? model.provider;
+  const draftQuotes = quoteDrafts[current.id] ?? [];
   const draftFiles = fileDrafts[current.id] ?? noFiles;
   const setSendError = (value: string) => setSendErrors((state) => ({ ...state, [current.id]: value }));
   const visibleError = error || sendErrors[current.id];
@@ -833,6 +838,7 @@ export function App() {
       recordVisits.current.delete(id);
     }
     updateFileDrafts(keep);
+    setQuoteDrafts(keep);
     setSendErrors(keep);
     queueRef.current = keep(queueRef.current);
     setQueues(queueRef.current);
@@ -928,6 +934,26 @@ export function App() {
     void runMessage(job, true);
   }
 
+  function addQuote(quote: DraftQuote) {
+    if (composerLocked) return;
+    const text = quote.text.slice(0, quoteLength).replace(/[\uD800-\uDBFF]$/, "");
+    if (!draftQuotes.some(item => item.text === text)) {
+      if (draftQuotes.length >= quoteLimit) {
+        notify({ title: `You can add up to ${quoteLimit} quotes per message.` });
+        return;
+      }
+      if (text.length < quote.text.length) notify({ title: "Quote shortened to 4,000 characters." });
+      setQuoteDrafts(state => ({ ...state, [current.id]: [...draftQuotes, { ...quote, text }] }));
+    }
+    document.querySelector<HTMLTextAreaElement>(".composer textarea")?.focus();
+  }
+
+  function validLength(prompt: string) {
+    if (prompt.length <= 25_000) return true;
+    setSendError("Shorten your message or remove quotes to stay within 25,000 characters.");
+    return false;
+  }
+
   function send(retry?: { turn: Turn; nativeSessionId: string }) {
     const text = retry?.turn.prompt ?? drafts.get(current.id).trim();
     const sentFiles = retry ? [] : fileDraftsRef.current[current.id] ?? [];
@@ -954,7 +980,7 @@ export function App() {
       setSendError(attachmentLimit);
       return;
     }
-    const { prompt, provider: routed } = retry ? { prompt: text, provider: "codex" as const } : routePrompt(text);
+    const { prompt: body, provider: routed } = retry ? { prompt: text, provider: "codex" as const } : routePrompt(text);
     const provider = routed ?? model.provider;
     if (models?.[provider].enabled === false) {
       setSendError("Enable this provider in Settings before sending a message.");
@@ -963,10 +989,13 @@ export function App() {
     const selection: ModelSelection = retry ? { provider, model: retry.turn.model } : routedSelection(model, routed);
     const chosen = retry ? undefined : selectedModel(models, selection);
     const modelId = chosen?.id ?? (!retry && models?.[provider].hiddenModelIds?.includes(selection.model) ? "" : selection.model);
-    if (!prompt && !hasFiles) return;
+    if (!body && !hasFiles) return;
+    const quotes = retry ? [] : draftQuotes;
+    const prompt = withQuotes(body, quotes);
+    if (!validLength(prompt)) return;
     const modelLabel = retry?.turn.modelLabel ?? chosen?.label ?? "Default model";
     const job: OutgoingTurn = {
-      id: crypto.randomUUID(), text, files: sentFiles, originalAttachments: retry?.turn,
+      id: crypto.randomUUID(), text, quotes, files: sentFiles, originalAttachments: retry?.turn,
       input: {
         threadId: current.id, projectId, provider, prompt, model: modelId,
         modelLabel, permissionMode, reasoning: provider !== "antigravity" ? reasoningEffort(chosen, selection.reasoning) : undefined,
@@ -978,6 +1007,7 @@ export function App() {
     setSendError("");
     if (!retry) {
       drafts.set(current.id, "");
+      if (quotes.length) setQuoteDrafts(({ [current.id]: sent, ...state }) => state);
       if (sentFiles.length) updateFileDrafts(({ [current.id]: sent, ...state }) => state);
     }
     if (queueing) updateQueue(current.id, (items) => [...items, job]);
@@ -987,14 +1017,21 @@ export function App() {
   function steer(job?: OutgoingTurn) {
     const threadId = current.id;
     const draft = drafts.get(threadId);
-    const { prompt, provider } = job?.input ?? routePrompt(draft.trim());
-    if (!run?.steerable || (provider && provider !== run.provider) || !prompt || (job?.files ?? fileDraftsRef.current[threadId])?.length
+    const { prompt: body, provider } = job?.input ?? routePrompt(draft.trim());
+    if (!run?.steerable || (provider && provider !== run.provider) || !body || (job?.files ?? fileDraftsRef.current[threadId])?.length
       || steering.current.has(threadId) || composerLocked) return;
     setSendError("");
+    const prompt = job ? body : withQuotes(body, draftQuotes);
+    if (!validLength(prompt)) return;
     setSteeringIds((state) => ({ ...state, [threadId]: job?.id ?? "draft" }));
     const task = api(`/turns/${run.turnId}/steer`, { prompt }).then(() => {
       if (job) updateQueue(threadId, (items) => items.filter(({ id }) => id !== job.id));
-      else if (drafts.get(threadId) === draft) drafts.set(threadId, "");
+      else {
+        if (drafts.get(threadId) === draft) drafts.set(threadId, "");
+        if (draftQuotes.length) setQuoteDrafts(state => ({
+          ...state, [threadId]: state[threadId]?.filter(item => !draftQuotes.includes(item)) ?? [],
+        }));
+      }
     }).catch((failure) => setSendError(message(failure))).finally(() => {
       steering.current.delete(threadId);
       setSteeringIds(({ [threadId]: sent, ...state }) => state);
@@ -1215,6 +1252,10 @@ export function App() {
         updateQueue(threadId, (items) => [job, ...items]);
       } else if (!retryTurnId && !input.rerunOfTurnId) {
         drafts.set(threadId, [job.text, drafts.get(threadId)].filter(Boolean).join("\n\n"));
+        const sent = job.quotes;
+        if (sent?.length) setQuoteDrafts(state => ({
+          ...state, [threadId]: [...sent, ...(state[threadId] ?? []).filter(q => !sent.some(item => item.text === q.text))],
+        }));
         if (files.length) updateFileDrafts((state) => ({
           ...state, [threadId]: [...files, ...(state[threadId] ?? [])],
         }));
@@ -1360,6 +1401,7 @@ export function App() {
           <Button onClick={() => void newThread()}>New thread</Button>
           <Button variant="ghost" onClick={sidebarOpen}>Open project</Button>
         </div></div> : <Conversation key={`conversation:${current.id}`} threadId={current.id} workspacePath={workspacePath} readingPositions={readingPositions.current} disclosures={disclosures.current} findOpen={findOpen} closeFind={closeFind} turns={displayedTurns} pending={pending} opening={!records[current.id]}
+          jumpRef={jumpRef} addQuote={composerLocked ? undefined : addQuote}
           projectLabel={project?.name} branch={project?.branch} onRoute={routeDraft}
           selectedDiff={drawer === "thread" ? null : viewed?.id ?? null} interactions={run ?? null}
           retryCodex={branchLocked || branchPreview ? undefined : retryCodex}
@@ -1386,6 +1428,8 @@ export function App() {
           </div>}
           <ThreadComposer key={current.id} drafts={drafts} threadId={current.id} projectId={projectId} selection={model} setSelection={chooseModel} catalog={models}
             quota={quotas[quotaProvider]} contextTurn={contextTurn}
+            quotes={draftQuotes} jumpToQuote={id => jumpRef.current?.(id)}
+            removeQuote={quote => setQuoteDrafts(state => ({ ...state, [current.id]: draftQuotes.filter(item => item !== quote) }))}
             files={draftFiles} addFiles={addFiles}
             removeFile={(index) => updateFileDrafts((state) => ({
               ...state, [current.id]: (state[current.id] ?? []).filter((_, position) => position !== index),

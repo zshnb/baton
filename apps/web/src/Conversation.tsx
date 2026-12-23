@@ -1,3 +1,6 @@
+import { ConversationNavigator, type JumpRef } from "./ConversationNavigator.tsx";
+import { SelectionQuote } from "./SelectionQuote.tsx";
+import { splitPrompt, type DraftQuote } from "./quotes.ts";
 import { Fragment, lazy, memo, Suspense, useCallback, useEffect, useDeferredValue, useId, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { Component, createContext, useContext, type ReactNode } from "react";
 import Markdown from "react-markdown";
@@ -251,7 +254,7 @@ function CodeCard({ source, language, children }: { source: string; language: st
   const preview = diagram && !showSource;
   const long = source.split("\n").length > 24;
   const fallback = <pre tabIndex={0} aria-label={`${language} code`}>{children}</pre>;
-  return <div className="code-card" ref={element}>
+  return <div className="code-card" data-language={language} ref={element}>
     <div className="code-heading"><span>{language}</span>
       {diagram && <Button variant="ghost" onClick={() => setShowSource(!showSource)}>
         {showSource ? "Diagram" : "Source"}
@@ -548,7 +551,9 @@ type ConversationProps = {
   branchLocked: boolean;
 };
 
-export const Conversation = memo(function Conversation({ threadId, turns, pending, selectedDiff, interactions, opening, readingPositions, findOpen, closeFind, projectLabel, branch, onRoute, ...actions }: ConversationProps & {
+export const Conversation = memo(function Conversation({ threadId, turns, pending, selectedDiff, interactions, opening, readingPositions, findOpen, closeFind, projectLabel, branch, onRoute, jumpRef, addQuote, ...actions }: ConversationProps & {
+  jumpRef: JumpRef;
+  addQuote?: (quote: DraftQuote) => void;
   projectLabel?: string;
   branch?: string;
   onRoute: (provider: Provider, mention: string) => void;
@@ -558,6 +563,7 @@ export const Conversation = memo(function Conversation({ threadId, turns, pendin
   const restored = useRef(false);
   const timeline = useRef<HTMLDivElement>(null);
   const [away, setAway] = useState(false);
+  const pauseAutoScroll = useCallback(() => { stick.current = false; }, []);
   const turnHistory = useRef(turns);
   useLayoutEffect(() => { turnHistory.current = turns; }, [turns]);
   const findChangedTurn = useCallback((path: string, branch?: string) => turnHistory.current.findLast(
@@ -654,11 +660,15 @@ export const Conversation = memo(function Conversation({ threadId, turns, pendin
       ) : <div className="timeline" ref={timeline}>
         {visibleTurns.map((turn) => (
           <TurnItem key={turn.id} turn={turn} pending={turn === pending ? pending : undefined}
-            diffSelected={selectedDiff === turn.id} matched={match?.id === turn.id} interactions={interactions?.turnId === turn.id ? interactions : null}
+            diffSelected={selectedDiff === turn.id} searchQuery={match?.id === turn.id ? query.trim().toLowerCase() : ""}
+            pauseAutoScroll={pauseAutoScroll} interactions={interactions?.turnId === turn.id ? interactions : null}
             retryId={turn === latestLocalTurn ? retryId : undefined} findChangedTurn={findChangedTurn} {...actions} />
         ))}
       </div>}
     </div>
+    <ConversationNavigator scroll={scroll} turns={visibleTurns} pause={pauseAutoScroll} jumpRef={jumpRef}
+      waiting={interactions?.requests.length ? interactions.turnId : undefined} />
+    {addQuote && <SelectionQuote scroll={scroll} add={addQuote} />}
     {away && hasTurns && <Button className="jump-to-bottom" variant="secondary" onClick={() => {
       if (scroll.current) scroll.current.scrollTop = scroll.current.scrollHeight;
     }}><ArrowDown size={15} /> Latest reply</Button>}
@@ -690,6 +700,40 @@ const PromptWithFiles = memo(function PromptWithFiles({ text, renderFile }: { te
   })}{text.slice(end)}</>;
 });
 
+function PromptQuote({ text, searchQuery, pause }: { text: string; searchQuery: string; pause: () => void }) {
+  const [expanded, setExpanded] = useState(false);
+  const [long, setLong] = useState(false);
+  const ref = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    const element = ref.current!;
+    const observer = new ResizeObserver(() => setLong(element.scrollHeight > 3 * parseFloat(getComputedStyle(element).lineHeight) + 1));
+    observer.observe(element);
+    return () => observer.disconnect();
+  }, []);
+  useEffect(() => {
+    if (searchQuery && text.toLowerCase().includes(searchQuery)) setExpanded(true);
+  }, [searchQuery, text]);
+  return <blockquote className="prompt-quote">
+    <div ref={ref} style={expanded ? undefined : { maxHeight: "3lh", overflow: "hidden" }}>{text}</div>
+    {long && <Button variant="ghost" className="prompt-toggle" aria-expanded={expanded}
+      onClick={() => { pause(); setExpanded(!expanded); }}>{expanded ? "Collapse quote" : "Expand quote"}</Button>}
+  </blockquote>;
+}
+
+const PromptBubble = memo(function PromptBubble({ text, renderFile, searchQuery, pauseAutoScroll }: {
+  text: string;
+  renderFile: RenderFile;
+  searchQuery: string;
+  pauseAutoScroll: () => void;
+}) {
+  const content = useRef<HTMLDivElement>(null);
+  const { quotes, body } = splitPrompt(text);
+  return <div className="bubble">
+    {quotes.map((quote, index) => <PromptQuote key={index} text={quote} searchQuery={searchQuery} pause={pauseAutoScroll} />)}
+      <div ref={content}><PromptWithFiles text={body} renderFile={renderFile} /></div>
+  </div>;
+});
+
 const visibleChangedFiles = 4;
 function TurnChanges({ turn, showDiff, defaultOpen, onOpenChange }: {
   turn: Turn;
@@ -713,10 +757,10 @@ function TurnChanges({ turn, showDiff, defaultOpen, onOpenChange }: {
   </Collapsible>;
 }
 
-const TurnItem = memo(function TurnItem({ turn, pending, diffSelected, matched, disclosures, interactions, respond, showDiff, retryId,
+const TurnItem = memo(function TurnItem({ turn, pending, diffSelected, searchQuery, pauseAutoScroll, disclosures, interactions, respond, showDiff, retryId,
   retryCodex, retryTurn, rerun, previewVariant, compareVariants, rollback, branchLocked, workspacePath, findChangedTurn }: Omit<
   ConversationProps, "threadId" | "turns" | "selectedDiff" | "opening" | "readingPositions" | "findOpen" | "closeFind"
-> & { turn: Turn; diffSelected: boolean; matched: boolean; retryId?: string; findChangedTurn: (path: string, branch?: string) => string | undefined }) {
+> & { turn: Turn; diffSelected: boolean; searchQuery: string; pauseAutoScroll: () => void; retryId?: string; findChangedTurn: (path: string, branch?: string) => string | undefined }) {
   function disclosure(key: string) {
     const id = `${turn.threadId}:${turn.id}:${key}`;
     return { defaultOpen: disclosures.get(id), onOpenChange: (open: boolean) => disclosures.set(id, open) };
@@ -841,7 +885,7 @@ const TurnItem = memo(function TurnItem({ turn, pending, diffSelected, matched, 
   }), [findDiffForPath, id, openMarkdownGallery, registerMarkdownImage, renderFile, threadId, workspacePath]);
 
   return (
-    <article className="turn" data-turn-id={turn.id} data-search-match={matched || undefined} aria-label={`${providerName[turn.provider]} turn`}>
+    <article className="turn" data-turn-id={turn.id} data-provider={providerName[turn.provider]} data-search-match={!!searchQuery || undefined} aria-label={`${providerName[turn.provider]} turn`}>
       <div className="message-user">
         {(!!attachmentImages.length || !!attachmentFiles.length) &&
           <div className="message-attachments" role="group" aria-label="Attachments">
@@ -852,7 +896,7 @@ const TurnItem = memo(function TurnItem({ turn, pending, diffSelected, matched, 
             ))}
             {attachmentFiles.map(({ key, name, href }) => <FileAttachmentCard key={key} name={name} href={href} />)}
           </div>}
-        {turn.prompt && <div className="bubble"><PromptWithFiles text={turn.prompt} renderFile={renderFile} /></div>}
+        {turn.prompt && <PromptBubble text={turn.prompt} renderFile={renderFile} searchQuery={searchQuery} pauseAutoScroll={pauseAutoScroll} />}
         <div className="user-meta"><time dateTime={new Date(turn.createdAt).toISOString()}>{clock.format(turn.createdAt)}</time>
           {turn.prompt && <CopyButton text={turn.prompt} label="Copy message" />}</div>
       </div>
@@ -917,7 +961,7 @@ const TurnItem = memo(function TurnItem({ turn, pending, diffSelected, matched, 
           {turnReplySections(turn).map(({ answer, steer }, index) => <Fragment key={index}>
             {answer.trim() && <div className="markdown"><ReplyMarkdown streaming={turn.status === "running"} components={replyComponents} prefix={`answer-${turn.id}-${index}-`} text={answer} /></div>}
             {steer && <div className="steered-message">
-              <div className="bubble"><PromptWithFiles text={steer.prompt} renderFile={renderFile} /></div>
+              <PromptBubble text={steer.prompt} renderFile={renderFile} searchQuery={searchQuery} pauseAutoScroll={pauseAutoScroll} />
               <div className="user-meta"><span>Steered ·</span>
                 <time dateTime={new Date(steer.createdAt).toISOString()}>{clock.format(steer.createdAt)}</time>
                 <CopyButton text={steer.prompt} label="Copy steered message" />

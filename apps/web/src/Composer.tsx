@@ -1,3 +1,4 @@
+import type { DraftQuote } from "./quotes.ts";
 import { useEffect, useLayoutEffect, useId, useRef, useState, type CSSProperties, type ReactNode } from "react";
 import type { Model, PermissionMode, Quota, QuotaWindow } from "@baton/harness";
 import { Toolbar } from "@base-ui/react/toolbar";
@@ -88,10 +89,13 @@ function AttachmentPreview({ file, src, disabled, remove, preview, onError }: {
   </li>;
 }
 
-export function Composer({ projectId, draft, setDraft, files, addFiles, removeFile, selection, setSelection, routedProvider, projectPicker, catalog, quota: providerQuota, contextTurn, loadingModels, queueing, queueBlocked, queue, locked, stopTurn, steerTurn, steerByDefault, steering, submit, permissionMode, permissionSaving, onPermissionChanged }: {
+export function Composer({ quotes, removeQuote, jumpToQuote, projectId, draft, setDraft, files, addFiles, removeFile, selection, setSelection, routedProvider, projectPicker, catalog, quota: providerQuota, contextTurn, loadingModels, queueing, queueBlocked, queue, locked, stopTurn, steerTurn, steerByDefault, steering, submit, permissionMode, permissionSaving, onPermissionChanged }: {
   projectId: Thread["projectId"];
   draft: string;
   setDraft: (value: string) => void;
+  quotes: DraftQuote[];
+  removeQuote: (quote: DraftQuote) => void;
+  jumpToQuote: (id: string) => void;
   files: File[];
   addFiles: (files: File[]) => void;
   removeFile: (index: number) => void;
@@ -271,6 +275,15 @@ export function Composer({ projectId, draft, setDraft, files, addFiles, removeFi
           event.preventDefault();
           if (!locked) addFiles(Array.from(event.dataTransfer.files));
         }}>
+        {!!quotes.length && <ul className="draft-quotes" aria-label="Quotes">
+          {quotes.map(quote => <li key={quote.text}>
+            <button type="button" title={quote.text} onClick={() => jumpToQuote(quote.turnId)}>
+              <strong>{quote.source}{quote.language !== undefined && " · " + (quote.language || "Code")}</strong>
+              <span>{quote.text}</span>
+            </button>
+            <IconButton label="Remove quote" disabled={locked || steering} onClick={() => removeQuote(quote)}><X size={14} /></IconButton>
+          </li>)}
+        </ul>}
         {!!files.length && <ul className="draft-attachments" aria-label="Attachments">
           {files.map((file, index) => {
             const candidate = draftUrls[index];
@@ -288,7 +301,7 @@ export function Composer({ projectId, draft, setDraft, files, addFiles, removeFi
           setOption(undefined);
           setDismissed(undefined);
         }}
-          aria-label="Message Baton" placeholder={dropping ? "Drop files here" : "Message Baton…"}
+          aria-label="Message Baton" placeholder={dropping ? "Drop files here" : quotes.length ? "Reply to quote…" : "Message Baton…"}
           aria-autocomplete="list"
           aria-controls={optionCount ? suggestionsId : undefined}
           aria-activedescendant={activeOption >= 0 ? suggestionsId + "-" + activeOption : undefined}
