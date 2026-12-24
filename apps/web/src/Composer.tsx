@@ -1,4 +1,5 @@
 import type { DraftQuote } from "./quotes.ts";
+import { compactImeLetters, type CompositionStart } from "./composer-ime.ts";
 import { useEffect, useLayoutEffect, useId, useRef, useState, type CSSProperties, type ReactNode } from "react";
 import type { Model, PermissionMode, Quota, QuotaWindow } from "@baton/harness";
 import { Toolbar } from "@base-ui/react/toolbar";
@@ -150,6 +151,7 @@ export function Composer({ quotes, removeQuote, jumpToQuote, projectId, draft, s
   const suggestionsId = useId();
   const [cursor, setCursor] = useState<number | null>(null);
   const [composing, setComposing] = useState(false);
+  const compositionStart = useRef<CompositionStart | null>(null);
   const [dismissed, setDismissed] = useState<{ draft: string; cursor: number | null }>();
   const [option, setOption] = useState<number>();
   const suggestionsCursor = locked || composing || (dismissed?.draft === draft && dismissed.cursor === cursor) ? null : cursor;
@@ -308,8 +310,22 @@ export function Composer({ quotes, removeQuote, jumpToQuote, projectId, draft, s
           onFocus={(event) => trackCursor(event.currentTarget)}
           onSelect={(event) => trackCursor(event.currentTarget)}
           onBlur={() => setCursor(null)}
-          onCompositionStart={() => setComposing(true)}
-          onCompositionEnd={(event) => { setComposing(false); trackCursor(event.currentTarget); }}
+          onCompositionStart={({ currentTarget: input }) => {
+            const { value, selectionStart, selectionEnd } = input;
+            compositionStart.current = { value, selectionStart, selectionEnd };
+            setComposing(true);
+          }}
+          onCompositionEnd={({ currentTarget: input }) => {
+            const before = compositionStart.current;
+            compositionStart.current = null;
+            setComposing(false);
+            const replacement = before && compactImeLetters(before, input.value);
+            if (replacement) {
+              input.setRangeText(replacement.text, replacement.start, replacement.stop, "end");
+              setDraft(input.value);
+            }
+            trackCursor(input);
+          }}
           onKeyDown={(event) => {
             const { isComposing, keyCode } = event.nativeEvent;
             // WebKit can report the IME confirmation key (229) after compositionend.
