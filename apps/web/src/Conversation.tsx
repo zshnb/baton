@@ -729,17 +729,58 @@ function PromptQuote({ text, searchQuery, pause }: { text: string; searchQuery: 
   </blockquote>;
 }
 
+const promptPreviewLines = 8;
 const PromptBubble = memo(function PromptBubble({ text, renderFile, searchQuery, pauseAutoScroll }: {
   text: string;
   renderFile: RenderFile;
   searchQuery: string;
   pauseAutoScroll: () => void;
 }) {
+  const id = useId();
   const content = useRef<HTMLDivElement>(null);
+  const collapsedToggle = useRef<HTMLButtonElement | null>(null);
+  const [overflows, setOverflows] = useState(false);
+  const [expanded, setExpanded] = useState(false);
+  useEffect(() => {
+    const element = content.current;
+    if (!element) return;
+    const observer = new ResizeObserver(([entry]) => {
+      const lineHeight = Number.parseFloat(getComputedStyle(element).lineHeight);
+      setOverflows(entry.contentRect.height > promptPreviewLines * lineHeight + 0.5);
+    });
+    observer.observe(element);
+    return () => observer.disconnect();
+  }, []);
+  useEffect(() => {
+    if (overflows && searchQuery && text.toLowerCase().includes(searchQuery)) setExpanded(true);
+  }, [overflows, searchQuery, text]);
+  useLayoutEffect(() => {
+    if (expanded) return;
+    collapsedToggle.current?.scrollIntoView({ block: "nearest" });
+    collapsedToggle.current = null;
+  }, [expanded]);
+
   const { quotes, body } = splitPrompt(text);
   return <div className="bubble">
     {quotes.map((quote, index) => <PromptQuote key={index} text={quote} searchQuery={searchQuery} pause={pauseAutoScroll} />)}
+    <div id={id} className="prompt-viewport" data-clipped={(overflows && !expanded) || undefined}
+      style={expanded ? undefined : { maxHeight: `${promptPreviewLines}lh`, overflow: "clip" }}
+      onFocusCapture={(event) => {
+        if (!overflows || expanded || event.target.getBoundingClientRect().bottom <= event.currentTarget.getBoundingClientRect().bottom) return;
+        pauseAutoScroll();
+        setExpanded(true);
+      }}>
       <div ref={content}><PromptWithFiles text={body} renderFile={renderFile} /></div>
+    </div>
+    {overflows && <Button variant="ghost" className="prompt-toggle" aria-controls={id} aria-expanded={expanded}
+      onClick={(event) => {
+        pauseAutoScroll();
+        if (expanded) collapsedToggle.current = event.currentTarget;
+        setExpanded(!expanded);
+      }}>
+      {expanded ? "Collapse message" : "Expand message"}
+      {expanded ? <ChevronUp size={13} aria-hidden="true" /> : <ChevronDown size={13} aria-hidden="true" />}
+    </Button>}
   </div>;
 });
 
