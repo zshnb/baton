@@ -4,9 +4,9 @@ import type { PermissionMode, Quota } from "@baton/harness";
 import { isTauri } from "@tauri-apps/api/core";
 import { open as pickFolder } from "@tauri-apps/plugin-dialog";
 import { getCurrentWindow } from "@tauri-apps/api/window";
-import { ChevronDown, ChevronRight, Copy, Pencil, Search, FolderGit2, FolderOpen, GitBranch, GitCompareArrows, LoaderCircle, MessageSquare, PanelLeftClose, PanelLeftOpen, Plus, Settings2, Trash2, X } from "lucide-react";
+import { ChevronDown, ChevronRight, Copy, Pencil, Search, FolderGit2, FolderOpen, GitBranch, GitCompareArrows, LoaderCircle, MessageSquare, MessageSquarePlus, MessagesSquare, PanelLeftClose, PanelLeftOpen, Plus, Settings2, Trash2, X } from "lucide-react";
 import { api, ApiError, streamTurn } from "./client.ts";
-import { Composer, reasoningEffort, routedSelection, selectedModel, type ModelSelection } from "./Composer.tsx";
+import { Composer, reasoningEffort, routedSelection, selectedModel, type ModelSelection, type SessionTarget } from "./Composer.tsx";
 import { BatonMark, Conversation, ProviderMark, type PendingTurn } from "./Conversation.tsx";
 import { Stat, totals } from "./diff-stats.tsx";
 import { CommandPalette, matchesSearch, type PaletteAction } from "./CommandPalette.tsx";
@@ -18,9 +18,10 @@ import { useCopy, useNotify } from "./components/ui/Feedback.tsx";
 import { encodeAttachment, maxAttachmentBytes, maxAttachments } from "./attachments.ts";
 import { fileDisplayImageType, maxPreviewImageBytes } from "./images.ts";
 import { replaceProviderMention, routePrompt } from "./mentions.ts";
+import { projectProviderSessions, resolveContextTurn } from "./native-sessions.ts";
 import { shellWord } from "./shell.ts";
-import type { Catalog, Change, ConversationWidth, Interaction, Opened, Project, ProjectDeletion, Provider, QueueMode, Thread, ThreadReadState, ThreadView, Turn, TurnVariantSummary, Workspace, WorkspaceChange } from "./types.ts";
-import { providerIds, updateActivity } from "./types.ts";
+import type { Catalog, Change, ConversationWidth, Interaction, NativeSessionSummary, Opened, Project, ProjectDeletion, Provider, QueueMode, Thread, ThreadReadState, ThreadView, Turn, TurnVariantSummary, Workspace, WorkspaceChange } from "./types.ts";
+import { providerIds, providerName, updateActivity } from "./types.ts";
 import { trackProgress, type TurnProgress } from "./turn-progress.ts";
 
 const Diff = lazy(() => import("./Diff.tsx").then(({ Diff }) => ({ default: Diff })));
@@ -32,6 +33,7 @@ const lastThread = "baton.lastThread";
 const noTurns: Turn[] = [];
 const noFiles: File[] = [];
 const noJobs: OutgoingTurn[] = [];
+const noNativeSessions: NativeSessionSummary[] = [];
 
 function storedWidth(key: string, fallback: number, min: number, max: number) {
   const width = Number(localStorage.getItem(key));
@@ -98,6 +100,7 @@ type OutgoingTurn = {
   files: File[];
   quotes?: DraftQuote[];
   originalAttachments?: Pick<Turn, "images" | "attachments">;
+  sessionIndex?: number;
   input: {
     threadId: string;
     projectId: Thread["projectId"];
@@ -110,6 +113,8 @@ type OutgoingTurn = {
     resumeCodexThread?: string;
     retryTurnId?: string;
     rerunOfTurnId?: string;
+    freshSession?: boolean;
+    nativeSessionId?: string;
   };
 };
 type Queues = Partial<Record<string, OutgoingTurn[]>>;
@@ -317,6 +322,9 @@ export function App() {
   const [foreground, setForeground] = useState(windowIsForeground);
   const foregroundRef = useRef(foreground);
   const [detachedRoots, setDetachedRoots] = useState<Record<string, TurnVariantSummary[]>>({});
+  const [activeNativeProviders, setActiveNativeProviders] = useState<Record<string, Provider[]>>({});
+  const [nativeSessionsByThread, setNativeSessionsByThread] = useState<Record<string, NativeSessionSummary[]>>({});
+  const [sessionTargetDrafts, setSessionTargetDrafts] = useState<Partial<Record<string, Partial<Record<Provider, SessionTarget>>>>>({});
   const [drafts] = useState(createDrafts);
   const jumpRef = useRef<((id: string) => void) | null>(null);
   const [quoteDrafts, setQuoteDrafts] = useState<Record<string, DraftQuote[]>>({});
@@ -426,9 +434,32 @@ export function App() {
   const hasRecord = !!record;
   const turns = record ?? noTurns;
   const displayedTurns = branchPreview?.view.turns ?? turns;
-  const contextTurn = displayedTurns.findLast((turn) => turn.provider === quotaProvider
-    && (turn.contextUsage || turn.status === "completed"));
-  const canSteerDraft = !!(run?.steerable && hasDraftPrompt && !draftFiles.length
+  const activeRunningTurn = pending ?? (run ? turns.find((turn) => turn.id === run.turnId) : undefined);
+  const projectedSessions = useMemo(
+    () => projectProviderSessions(
+      nativeSessionsByThread[current.id] ?? noNativeSessions,
+      quotaProvider,
+      branchPreview ? undefined : activeRunningTurn,
+      branchPreview ? [] : queued.map(({ input }) => input),
+    ),
+    [nativeSessionsByThread, current.id, quotaProvider, branchPreview, activeRunningTurn, queued],
+  );
+  const providerSessions = projectedSessions.sessions;
+  const hasQueuedOrRunningProvider = run?.provider === quotaProvider
+    || pending?.provider === quotaProvider
+    || queued.some((job) => job.input.provider === quotaProvider);
+  const canStartFreshSession = !branchPreview && ((activeNativeProviders[current.id]?.includes(quotaProvider) ?? false) || hasQueuedOrRunningProvider);
+  const rawSessionTarget = !branchPreview ? sessionTargetDrafts[current.id]?.[quotaProvider] : undefined;
+  const selectedNativeSession = rawSessionTarget?.mode === "session"
+    ? providerSessions.find((session) => session.id === rawSessionTarget.id && !session.active)
+    : undefined;
+  const freshSessionArmed = canStartFreshSession && rawSessionTarget?.mode === "fresh";
+  const effectiveSessionTarget: SessionTarget | undefined = freshSessionArmed
+    ? { mode: "fresh" }
+    : selectedNativeSession ? { mode: "session", id: selectedNativeSession.id } : undefined;
+  const contextTurn = resolveContextTurn(displayedTurns, quotaProvider, projectedSessions, selectedNativeSession);
+  const canSteerDraft = !!(run?.steerable && hasDraftPrompt && !draftFiles.length && !effectiveSessionTarget
+    && !queued.some((job) => job.input.provider === run.provider && (job.input.freshSession || job.input.nativeSessionId))
     && (!draftProvider || draftProvider === run.provider));
   const steerByDefault = queueMode === "steer" && canSteerDraft && (draftProvider ?? model.provider) === run?.provider
     && (model.provider !== run.provider || !model.model || model.model === turns.at(-1)?.model);
@@ -638,6 +669,24 @@ export function App() {
 
   function rememberRoots(threadId: string, view: ThreadView) {
     setDetachedRoots((state) => ({ ...state, [threadId]: view.detachedRoots ?? [] }));
+    setActiveNativeProviders((state) => ({ ...state, [threadId]: view.activeNativeProviders ?? [] }));
+    setNativeSessionsByThread((state) => ({ ...state, [threadId]: view.nativeSessions ?? [] }));
+  }
+
+  function setSessionTarget(threadId: string, provider: Provider, target: SessionTarget | undefined) {
+    setSessionTargetDrafts((state) => {
+      const threadState = state[threadId];
+      const currentTarget = threadState?.[provider];
+      const same = currentTarget?.mode === target?.mode
+        && (currentTarget?.mode !== "session" || (target?.mode === "session" && currentTarget.id === target.id));
+      if (same) return state;
+      if (target) return { ...state, [threadId]: { ...threadState, [provider]: target } };
+      if (!threadState) return state;
+      const { [provider]: _, ...rest } = threadState;
+      if (Object.keys(rest).length) return { ...state, [threadId]: rest };
+      const { [threadId]: __, ...remaining } = state;
+      return remaining;
+    });
   }
 
   useEffect(() => {
@@ -672,6 +721,10 @@ export function App() {
         : Object.fromEntries(ids.filter((id) => keep.has(id)).map((id) => [id, previous[id]]));
     });
     setDetachedRoots((previous) => Object.keys(previous).every((id) => keep.has(id)) ? previous
+      : Object.fromEntries(Object.entries(previous).filter(([id]) => keep.has(id))));
+    setActiveNativeProviders((previous) => Object.keys(previous).every((id) => keep.has(id)) ? previous
+      : Object.fromEntries(Object.entries(previous).filter(([id]) => keep.has(id))));
+    setNativeSessionsByThread((previous) => Object.keys(previous).every((id) => keep.has(id)) ? previous
       : Object.fromEntries(Object.entries(previous).filter(([id]) => keep.has(id))));
   }, [current.id, runs]);
 
@@ -830,6 +883,9 @@ export function App() {
     setRecords(keep);
     setThreadNotifications(keep);
     setDetachedRoots(keep);
+    setActiveNativeProviders(keep);
+    setNativeSessionsByThread(keep);
+    setSessionTargetDrafts(keep);
     for (const id of ids) {
       drafts.set(id, "");
       readingPositions.current.delete(id);
@@ -994,12 +1050,29 @@ export function App() {
     const prompt = withQuotes(body, quotes);
     if (!validLength(prompt)) return;
     const modelLabel = retry?.turn.modelLabel ?? chosen?.label ?? "Default model";
+    const target = !retry ? sessionTargetDrafts[current.id]?.[provider] : undefined;
+    const projectedForSend = projectProviderSessions(
+      nativeSessionsByThread[current.id] ?? noNativeSessions,
+      provider,
+      activeRunningTurn,
+      waiting.map(({ input }) => input),
+    );
+    const freshSession = target?.mode === "fresh"
+      && ((activeNativeProviders[current.id]?.includes(provider) ?? false)
+        || run?.provider === provider || pending?.provider === provider
+        || waiting.some((entry) => entry.input.provider === provider));
+    const chosenSession = target?.mode === "session"
+      ? projectedForSend.sessions.find((session) => session.id === target.id && !session.active)
+      : undefined;
     const job: OutgoingTurn = {
       id: crypto.randomUUID(), text, quotes, files: sentFiles, originalAttachments: retry?.turn,
+      ...(chosenSession ? { sessionIndex: chosenSession.index } : {}),
       input: {
         threadId: current.id, projectId, provider, prompt, model: modelId,
         modelLabel, permissionMode, reasoning: provider !== "antigravity" ? reasoningEffort(chosen, selection.reasoning) : undefined,
         resumeCodexThread: retry?.nativeSessionId, retryTurnId: retry?.turn.id,
+        ...(freshSession ? { freshSession: true } : {}),
+        ...(chosenSession ? { nativeSessionId: chosenSession.id } : {}),
       },
     };
     chooseModel(selection);
@@ -1009,12 +1082,14 @@ export function App() {
       drafts.set(current.id, "");
       if (quotes.length) setQuoteDrafts(({ [current.id]: sent, ...state }) => state);
       if (sentFiles.length) updateFileDrafts(({ [current.id]: sent, ...state }) => state);
+      if (freshSession || chosenSession) setSessionTarget(current.id, provider, undefined);
     }
     if (queueing) updateQueue(current.id, (items) => [...items, job]);
     else void runMessage(job);
   }
 
   function steer(job?: OutgoingTurn) {
+    if (job?.input.freshSession || job?.input.nativeSessionId || (!job && effectiveSessionTarget)) return;
     const threadId = current.id;
     const draft = drafts.get(threadId);
     const { prompt: body, provider } = job?.input ?? routePrompt(draft.trim());
@@ -1114,6 +1189,8 @@ export function App() {
     }));
     const pending: PendingTurn = {
       id: `pending:${threadId}`, parentId: null, threadId, provider, model, modelLabel, prompt, filePreviews,
+      ...(input.freshSession ? { freshSession: true as const } : {}),
+      ...(input.nativeSessionId ? { nativeSessionId: input.nativeSessionId } : {}),
       images: originalAttachments?.images, attachments: originalAttachments?.attachments,
       answer: "", activities: [], changes: [], status: "running", error: null, createdAt: Date.now(), completedAt: null,
     };
@@ -1259,6 +1336,8 @@ export function App() {
         if (files.length) updateFileDrafts((state) => ({
           ...state, [threadId]: [...files, ...(state[threadId] ?? [])],
         }));
+        if (input.freshSession) setSessionTarget(threadId, provider, { mode: "fresh" });
+        else if (input.nativeSessionId) setSessionTarget(threadId, provider, { mode: "session", id: input.nativeSessionId });
       }
     } finally {
       flushText();
@@ -1400,7 +1479,7 @@ export function App() {
           <h2>Start a conversation</h2>
           <Button onClick={() => void newThread()}>New thread</Button>
           <Button variant="ghost" onClick={sidebarOpen}>Open project</Button>
-        </div></div> : <Conversation key={`conversation:${current.id}`} threadId={current.id} workspacePath={workspacePath} readingPositions={readingPositions.current} disclosures={disclosures.current} findOpen={findOpen} closeFind={closeFind} turns={displayedTurns} pending={pending} opening={!records[current.id]}
+        </div></div> : <Conversation key={`conversation:${current.id}`} threadId={current.id} workspacePath={workspacePath} readingPositions={readingPositions.current} disclosures={disclosures.current} findOpen={findOpen} closeFind={closeFind} turns={displayedTurns} nativeSessions={branchPreview?.view.nativeSessions ?? nativeSessionsByThread[current.id]} pending={pending} opening={!records[current.id]}
           jumpRef={jumpRef} addQuote={composerLocked ? undefined : addQuote}
           projectLabel={project?.name} branch={project?.branch} onRoute={routeDraft}
           selectedDiff={drawer === "thread" ? null : viewed?.id ?? null} interactions={run ?? null}
@@ -1428,6 +1507,9 @@ export function App() {
           </div>}
           <ThreadComposer key={current.id} drafts={drafts} threadId={current.id} projectId={projectId} selection={model} setSelection={chooseModel} catalog={models}
             quota={quotas[quotaProvider]} contextTurn={contextTurn}
+            canStartFreshSession={canStartFreshSession} sessions={providerSessions}
+            pendingNewSessionIndex={projectedSessions.pendingNewIndex} sessionTarget={effectiveSessionTarget}
+            onSessionTargetChange={(target) => setSessionTarget(current.id, quotaProvider, target)}
             quotes={draftQuotes} jumpToQuote={id => jumpRef.current?.(id)}
             removeQuote={quote => setQuoteDrafts(state => ({ ...state, [current.id]: draftQuotes.filter(item => item !== quote) }))}
             files={draftFiles} addFiles={addFiles}
@@ -1453,9 +1535,11 @@ export function App() {
                   <div className="queued-message">
                     <span title={job.input.prompt}>{job.input.prompt || job.files.map(({ name }) => name).join(", ")}</span>
                     <small><ProviderMark provider={job.input.provider} small labelled /> {job.input.modelLabel}
+                      {job.input.freshSession && " · New session"}
+                      {job.sessionIndex && ` · Session #${job.sessionIndex}`}
                       {!!job.files.length && ` · ${job.files.length} ${job.files.length === 1 ? "file" : "files"}`}</small>
                   </div>
-                  {run?.steerable && run.provider === job.input.provider && !job.files.length &&
+                  {run?.steerable && run.provider === job.input.provider && !job.files.length && !job.input.freshSession && !job.input.nativeSessionId &&
                     <Button variant="ghost" disabled={!!steeringId || composerLocked} onClick={() => steer(job)}>Steer now</Button>}
                   <IconButton label="Edit queued message" disabled={steeringId === job.id || composerLocked}
                     onClick={() => setQueueEdit({ threadId: current.id, job, prompt: job.input.prompt })}><Pencil size={14} /></IconButton>
@@ -1491,6 +1575,26 @@ export function App() {
         { id: "settings", label: "Settings", icon: Settings2, keyHint: modifier + ",", run: sidebarSettings },
         ...(!noThread ? [
           { id: "model", label: "Choose model", icon: ChevronDown, keyHint: modifier + (mac ? "⇧M" : "Shift+M"), run: openModels },
+          ...(canStartFreshSession ? [{
+            id: "fresh-session",
+            label: freshSessionArmed ? `Keep current ${providerName[quotaProvider]} session` : `New ${providerName[quotaProvider]} session`,
+            detail: freshSessionArmed ? "Cancel fresh native session for next message" : "Start a fresh native session in this thread",
+            icon: MessageSquarePlus,
+            run: () => {
+              setSessionTarget(current.id, quotaProvider, freshSessionArmed ? undefined : { mode: "fresh" });
+              requestAnimationFrame(() => document.querySelector<HTMLTextAreaElement>(".composer textarea")?.focus());
+            },
+          }] : []),
+          ...(providerSessions.length > 1 ? providerSessions.filter((session) => !session.active).toReversed().map((session) => ({
+            id: `session-${session.id}`,
+            label: `Use ${providerName[quotaProvider]} session #${session.index}`,
+            detail: session.label,
+            icon: MessagesSquare,
+            run: () => {
+              setSessionTarget(current.id, quotaProvider, { mode: "session", id: session.id });
+              requestAnimationFrame(() => document.querySelector<HTMLTextAreaElement>(".composer textarea")?.focus());
+            },
+          })) : []),
           { id: "diff", label: drawer ? "Close changes" : "Show changes", icon: GitCompareArrows, keyHint: modifier + "D", run: toggleDiff },
           { id: "find", label: "Find in thread", icon: Search, keyHint: modifier + "F", run: () => setFindOpen(true) },
           { id: "rename", label: "Rename current thread", icon: Pencil, run: () => startRename(current) },

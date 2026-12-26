@@ -27,6 +27,18 @@ export type NativeSessionRecord = {
   throughTurnId: string | null;
   branchAnchorId?: string;
 };
+export type NativeSessionSummary = {
+  id: string;
+  provider: Provider;
+  index: number;
+  label: string;
+  turnCount: number;
+  lastTurnId: string;
+  lastUsedAt: number;
+  active: boolean;
+  model?: string;
+  contextUsage?: ContextUsage;
+};
 export type Change = { path: string; additions: number; deletions: number; patch: string; binary: boolean; status?: "A" | "M" | "D" };
 export type Activity = { label: string; kind: "command" | "file_change" | "tool" | "plan"; detail?: string; files?: string[]; activityId?: string; commandId?: string };
 export type CommandOutput = { text: string; truncated: boolean; finished: boolean };
@@ -44,6 +56,8 @@ export type WorkspaceChange = { backupRef?: string; retainedCodexHistory?: boole
 export type ThreadView = WorkspaceChange & {
   activeLeafTurnId: string | null; initialCheckpoint: string | null; turns: Turn[];
   detachedRoots?: TurnVariantSummary[];
+  activeNativeProviders?: Provider[];
+  nativeSessions?: NativeSessionSummary[];
 };
 export type VariantDiff = { left: Change[]; right: Change[]; divergence: Change[]; applied: "left" | "right" | null };
 export type Turn = {
@@ -75,6 +89,8 @@ export type Turn = {
   error: string | null;
   createdAt: number;
   completedAt: number | null;
+  freshSession?: true;
+  nativeSessionId?: string;
   external?: true;
 };
 

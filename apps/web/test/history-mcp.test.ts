@@ -226,4 +226,9 @@ test("history MCP handles oversized default turns, strict offset guards, out-of-
   const notice = await buildHandoffNotice(project.path, [heavyTurn], [1], 0);
   assert.match(notice!, /Changed files \(1\): use get_diff\./);
   assert.doesNotMatch(notice!, /\+1 more/);
+
+  // Fresh-session notice highlights the clean start and on-demand history usage.
+  const freshNotice = await buildHandoffNotice(project.path, [heavyTurn, secondTurn], [1, 2], 0, { freshSession: true });
+  assert.match(freshNotice!, /starts a fresh native session.*2 completed turns \(#1–#2\)/);
+  assert.match(freshNotice!, /Only consult the baton_history tools if this request depends/);
 });

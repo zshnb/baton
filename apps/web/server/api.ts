@@ -39,6 +39,8 @@ const newTurn = z.object({
   resumeCodexThread: z.uuid().optional(),
   retryTurnId: z.uuid().optional(),
   rerunOfTurnId: z.uuid().optional(),
+  freshSession: z.boolean().optional(),
+  nativeSessionId: z.string().trim().min(1).max(250).optional(),
   prompt: z.string().trim().max(25_000),
   images: z.array(z.object({
     name: z.string().trim().min(1).max(255),
@@ -573,6 +575,14 @@ export function createApi(options: {
         canRerun: !turn.external && !!turn.baseCheckpoint }),
     }));
     if (result.detachedRoots) result.detachedRoots = result.detachedRoots.map(normalize);
+    const completed = result.turns.filter(({ status }) => status === "completed");
+    const branchAnchorId = result.turns.at(-1)?.branchAnchorId ?? "";
+    const activeNativeProviders = providerId.options.filter((provider) =>
+      store.hasActiveNativeSession(threadId, provider, profileFor(provider), branchAnchorId, completed));
+    if (activeNativeProviders.length) result.activeNativeProviders = activeNativeProviders;
+    const nativeSessions = providerId.options.flatMap((provider) =>
+      store.branchNativeSessions(threadId, provider, profileFor(provider), branchAnchorId, completed));
+    if (nativeSessions.length) result.nativeSessions = nativeSessions;
     return result;
   }
 
@@ -699,10 +709,11 @@ export function createApi(options: {
       throw new HttpError(409, "The global permission mode changed. Review the displayed mode and send again.", "permission_mode_changed");
     }
     const profile = profileFor(input.provider);
-    const linkedSession = input.rerunOfTurnId ? undefined : store.nativeSession(thread.id, input.provider, profile);
-    if (input.resumeCodexThread && (input.provider !== "codex"
-      || linkedSession?.nativeSessionId !== input.resumeCodexThread)) {
-      throw new HttpError(409, "This Baton thread is no longer linked to the Codex conversation you are retrying.");
+    if (input.freshSession && (input.retryTurnId || input.resumeCodexThread || input.nativeSessionId)) {
+      throw new HttpError(400, "Cannot combine freshSession with a specific native session or retry.");
+    }
+    if (input.nativeSessionId && (input.retryTurnId || input.resumeCodexThread || input.rerunOfTurnId)) {
+      throw new HttpError(400, "Cannot select a native session while retrying or rerunning a turn.");
     }
     const original = input.rerunOfTurnId && store.turn(input.rerunOfTurnId);
     if (input.rerunOfTurnId && (!original || original.threadId !== thread.id || original.external || !original.baseCheckpoint
@@ -711,6 +722,25 @@ export function createApi(options: {
     }
     const rerun = original || undefined;
     let chain = rerun && !rerun.parentId ? [] : store.view(thread.id, rerun?.parentId ?? undefined).turns;
+    const completedBefore = chain.filter(({ status }) => status === "completed");
+    const activeBranchAnchor = store.branchAnchor(thread.id);
+    const parentBranchAnchor = chain.at(-1)?.branchAnchorId ?? "";
+    const selectedSession = input.nativeSessionId
+      ? store.nativeSessionById(thread.id, input.provider, profile, activeBranchAnchor, input.nativeSessionId)
+      : undefined;
+    if (input.nativeSessionId && !selectedSession) {
+      throw new HttpError(409, "The selected native session is no longer available on this branch.");
+    }
+    const existingSession = rerun ? undefined : store.activeNativeSession(thread.id, input.provider, profile, activeBranchAnchor, completedBefore);
+    const hadNativeSession = store.hasActiveNativeSession(thread.id, input.provider, profile, rerun ? parentBranchAnchor : activeBranchAnchor, completedBefore);
+    const freshSession = rerun
+      ? Boolean((input.freshSession || (rerun.freshSession && input.provider === rerun.provider)) && hadNativeSession)
+      : Boolean(input.freshSession && (hadNativeSession || warm.has(`${thread.id}:${activeBranchAnchor}:${input.provider}`)));
+    const linkedSession = freshSession ? undefined : (selectedSession ?? existingSession);
+    if (input.resumeCodexThread && (input.provider !== "codex"
+      || linkedSession?.nativeSessionId !== input.resumeCodexThread)) {
+      throw new HttpError(409, "This Baton thread is no longer linked to the Codex conversation you are retrying.");
+    }
     const restoreAttachments = (id: string) => {
       images = store.turnImages(id).map((image) => ({ ...image, id: randomUUID() }));
       attachments = store.turnAttachments(id).map((file) => ({ ...file, id: randomUUID() }));
@@ -728,6 +758,8 @@ export function createApi(options: {
     const turn: Turn = {
       id, variantGroupId: rerun?.variantGroupId ?? id, branchAnchorId: rerun ? id : store.branchAnchor(thread.id), parentId: chain.at(-1)?.id ?? null, threadId: thread.id,
       provider: input.provider, model: input.model, modelLabel: input.modelLabel, prompt: input.prompt,
+      ...(freshSession ? { freshSession: true as const } : {}),
+      ...(linkedSession ? { nativeSessionId: linkedSession.nativeSessionId } : {}),
       ...(images.length ? { images: images.map(({ id, name, mimeType }) => ({ id, name, mimeType })) } : {}),
       ...(attachments.length ? { attachments: attachments.map(({ id, name }) => ({ id, name })) } : {}),
       answer: "", activities: [], changes: [], status: "running", error: null,
@@ -810,7 +842,10 @@ export function createApi(options: {
     let staged: Awaited<ReturnType<typeof stageAttachments>> | undefined;
     try {
       run.signal.signal.throwIfAborted();
-      if (entry && (entry.permissionMode !== permissionMode
+      if (entry && (freshSession
+        || (linkedSession && entry.session.nativeSessionId !== linkedSession.nativeSessionId)
+        || (!linkedSession && entry.record.throughTurnId !== null)
+        || entry.permissionMode !== permissionMode
         || (imageModel !== undefined && entry.imageModel !== imageModel)
         || (input.resumeCodexThread && entry.session.nativeSessionId !== input.resumeCodexThread))) {
         const previousEntry = entry;
@@ -825,7 +860,7 @@ export function createApi(options: {
         let history = openingHistory = await historyMcp.issue();
         const sessionOptions = () => ({ restoreArchived: !!input.resumeCodexThread, imageModel, historyMcp: history.config });
         let forked: HarnessSession | undefined;
-        if (previous.length && !saved && input.provider === "codex" && harness.forkSession) {
+        if (previous.length && !saved && !freshSession && input.provider === "codex" && harness.forkSession) {
           const common = store.latestNativeCodexTurn(previous, profile);
           if (common) {
             forked = await harness.forkSession(project.path, common.nativeSessionId, common.nativeKey, permissionMode, sessionOptions());
@@ -849,6 +884,7 @@ export function createApi(options: {
           }
           if (!saved || !(error instanceof NativeSessionUnavailableError)) throw error;
           run.signal.signal.throwIfAborted();
+          store.retireNativeSession(thread.id, saved.nativeSessionId);
           saved = undefined;
           await history.close();
           history = openingHistory = await historyMcp.issue();
@@ -868,7 +904,7 @@ export function createApi(options: {
         openingHistory = undefined;
         warm.set(key, entry);
         // Claude and Pi preselect their IDs and create the native session during the turn.
-        if (!saved && !rerun && input.provider !== "claude" && input.provider !== "pi") store.saveNativeSession(entry.record);
+        if (!saved && !rerun && !freshSession && input.provider !== "claude" && input.provider !== "pi") store.saveNativeSession(entry.record);
       }
       run.session = entry.session;
       run.history = entry.history;
@@ -882,7 +918,7 @@ export function createApi(options: {
       if (unseen.length && input.provider !== "claude" && !await entry.history.waitForTools(run.signal.signal)) {
         throw new Error(`The Baton history tools did not connect. Update ${providerExecutable[input.provider]} to a version that supports Streamable HTTP MCP.`);
       }
-      const handoffNotice = await buildHandoffNotice(project.path, previous, unseen, seen);
+      const handoffNotice = await buildHandoffNotice(project.path, previous, unseen, seen, { freshSession });
       run.signal.signal.throwIfAborted();
       entry.history.bind({
         projectPath: project.path, turns: previous, unseen,
@@ -1045,6 +1081,12 @@ export function createApi(options: {
           warm.delete(key);
           const recovery = store.recovery(project.id)!;
           await restoreCheckpoint(project.path, await snapshot(project.path), recovery);
+        }
+        if (entry && origin && (turn.status === "completed"
+          || (turn.provider === "antigravity" && turn.status === "interrupted" && turn.answer.trim()))) {
+          turn.nativeSessionId = entry.record.nativeSessionId;
+        } else {
+          delete turn.nativeSessionId;
         }
         const notification = store.finish(turn, entry?.record, origin, rerun ? project.id : undefined);
         quotaReads.delete(input.provider);

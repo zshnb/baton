@@ -358,3 +358,234 @@ test("Changes uses the thread's Git branch and retains edits committed after che
   assert.deepEqual(await diff(threadQuery), [["external-thread-work.txt", 1, 0]]);
   assert.deepEqual(await diff(`${threadQuery}&leafId=${followup.id}`), [["feature-work.txt", 2, 0]]);
 });
+
+test("freshSession opens a new native session for one provider, preserves rollback recovery, and handles failures", async (t) => {
+  const directory = await mkdtemp(join(tmpdir(), "baton-fresh-session-"));
+  const starts: { provider: Provider; id: string; prompt: string; context?: string; history?: string[] }[] = [];
+  const forks: { source: string; turn: string }[] = [];
+  const closed = new Set<string>();
+  const deleted: string[] = [];
+  function makeSession(provider: Provider, id: string = randomUUID(), mcp?: HistoryMcpConfig): HarnessSession {
+    return {
+      nativeSessionId: id,
+      async setModel() {},
+      async *startTurn({ prompt, handoffNotice }) {
+        let history: string[] | undefined;
+        if (mcp && prompt === "Fresh Codex") {
+          const result = await historyRequest(mcp, "tools/call", {
+            name: "get_turns", arguments: { fields: ["prompt"] },
+          });
+          history = JSON.parse(result.content[0].text).turns.map(({ prompt }: { prompt: string }) => prompt);
+        }
+        starts.push({ provider, id, prompt, context: handoffNotice, history });
+        if (prompt === "Fail fresh") throw new Error("Simulated fresh-session failure.");
+        yield { kind: "assistant_text", text: "Reply to " + prompt };
+        yield { kind: "done", status: "completed", nativeTurnId: "native-" + prompt };
+      },
+      respondApproval() {}, respondUserInput() {}, async interrupt() {}, async close() { closed.add(id); },
+    };
+  }
+  const driver = (kind: Provider): HarnessDriver => ({
+    kind,
+    async probe() { return { available: true, signedIn: true, models: [] }; },
+    async openSession(_cwd, id, _mode, options) {
+      await historyRequest(options!.historyMcp!, "tools/list");
+      return makeSession(kind, id, options?.historyMcp);
+    },
+    async forkSession(_cwd, source, turn, _mode, options) {
+      forks.push({ source, turn });
+      await historyRequest(options!.historyMcp!, "tools/list");
+      return makeSession(kind, undefined, options?.historyMcp);
+    },
+    async deleteNativeSession(_cwd, id) {
+      deleted.push(id);
+    },
+  });
+  const service = createApi({ directory, drivers: {
+    codex: driver("codex"), antigravity: driver("antigravity"), claude: driver("claude"), deepseek: driver("deepseek"), pi: driver("pi"),
+  } });
+  const server = createServer((req, res) => service.handle(req, res, () => res.writeHead(404).end()));
+  server.listen(0, "127.0.0.1");
+  await once(server, "listening");
+  t.after(async () => {
+    await service.close();
+    server.closeAllConnections();
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+    await rm(directory, { recursive: true, force: true });
+  });
+  const address = server.address();
+  assert.ok(address && typeof address !== "string");
+  const url = `http://127.0.0.1:${address.port}/api`;
+  const post = (path: string, body: unknown = {}) => fetch(url + path, {
+    method: "POST", headers: { "Content-Type": "application/json", "X-Baton": "1" }, body: JSON.stringify(body),
+  });
+  const { thread, project } = await (await post("/scratch")).json() as Opened;
+  t.after(() => rm(project.path, { recursive: true, force: true }));
+  const view = async () => await (await fetch(`${url}/threads/${thread.id}`)).json() as ThreadView;
+  async function run(prompt: string, options: { provider?: Provider; freshSession?: boolean; nativeSessionId?: string; rerunOfTurnId?: string } = {}) {
+    const provider = options.provider ?? "codex";
+    const response = await post("/turns", {
+      threadId: thread.id, provider, modelLabel: provider, prompt,
+      ...(options.freshSession ? { freshSession: true } : {}),
+      ...(options.nativeSessionId ? { nativeSessionId: options.nativeSessionId } : {}),
+      ...(options.rerunOfTurnId ? { rerunOfTurnId: options.rerunOfTurnId } : {}),
+    });
+    const data = await response.text();
+    assert.equal(response.status, 200, data);
+    const messages = data.trimEnd().split("\n").map((row) => JSON.parse(row) as StreamMessage);
+    const end = messages.at(-1);
+    assert.ok(end?.type === "finished", data);
+    return end;
+  }
+
+  // Fresh flag on the very first turn of a provider with no prior session is ignored cleanly.
+  assert.equal((await view()).activeNativeProviders, undefined);
+  const first = await run("First Codex", { freshSession: true });
+  assert.equal(first.turn.freshSession, undefined);
+  assert.deepEqual(first.view?.activeNativeProviders, ["codex"]);
+  const codexSession1 = starts.at(-1)!.id;
+
+  // Another provider starts its own session independently.
+  await run("First Agy", { provider: "antigravity" });
+  const agySession1 = starts.at(-1)!.id;
+  assert.deepEqual((await view()).activeNativeProviders, ["codex", "antigravity"]);
+
+  // Explicit fresh session on Codex opens a new native session without forking and leaves Antigravity untouched.
+  const freshCodex = await run("Fresh Codex", { freshSession: true });
+  const freshStart = starts.at(-1)!;
+  const codexSession2 = freshStart.id;
+  assert.equal(freshCodex.turn.freshSession, true);
+  assert.notEqual(codexSession2, codexSession1);
+  assert.ok(closed.has(codexSession1), "fresh session must close the previous warm session for the same provider");
+  assert.ok(!closed.has(agySession1), "fresh session must not affect other providers' warm sessions");
+  assert.equal(forks.length, 0, "fresh session must skip Codex forkSession");
+  assert.match(freshStart.context ?? "", /starts a fresh native session.*#1–#2/);
+  assert.deepEqual(freshStart.history, ["First Codex", "First Agy"]);
+  assert.equal((await view()).turns.find(({ id }) => id === freshCodex.turn.id)?.freshSession, true);
+
+  // Subsequent turns continue on the new Codex session while Antigravity keeps its original session.
+  const followCodex = await run("Continue Codex");
+  assert.equal(starts.at(-1)!.id, codexSession2);
+  assert.equal(followCodex.turn.freshSession, undefined);
+  await run("Continue Agy", { provider: "antigravity" });
+  assert.equal(starts.at(-1)!.id, agySession1);
+
+  // ThreadView exposes selectable native sessions for each provider in chronological index order.
+  const listed = (await view()).nativeSessions ?? [];
+  const codexListed = listed.filter(({ provider }) => provider === "codex");
+  assert.deepEqual(
+    codexListed.map(({ id, index, label, turnCount, active }) => ({ id, index, label, turnCount, active })),
+    [
+      { id: codexSession1, index: 1, label: "First Codex", turnCount: 1, active: false },
+      { id: codexSession2, index: 2, label: "Fresh Codex", turnCount: 2, active: true },
+    ],
+  );
+
+  // Selecting an earlier native session resumes it with unseen-turn handoff and makes it the active default.
+  const backToS1 = await run("Back to S1 explicitly", { nativeSessionId: codexSession1 });
+  assert.equal(starts.at(-1)!.id, codexSession1);
+  assert.equal(backToS1.turn.freshSession, undefined);
+  assert.match(starts.at(-1)!.context ?? "", /Since your turn #1.*#2–#5/);
+  assert.equal(backToS1.view?.turns.at(-1)?.nativeSessionId, codexSession1);
+  const afterSwitchToS1 = (backToS1.view?.nativeSessions ?? []).filter(({ provider }) => provider === "codex");
+  assert.deepEqual(
+    afterSwitchToS1.map(({ id, turnCount, active }) => ({ id, turnCount, active })),
+    [
+      { id: codexSession1, turnCount: 2, active: true },
+      { id: codexSession2, turnCount: 2, active: false },
+    ],
+  );
+  // Next turn without explicit nativeSessionId continues on S1.
+  await run("Stay on S1");
+  assert.equal(starts.at(-1)!.id, codexSession1);
+
+  // Switching back to S2 resumes S2 with unseen-turn handoff covering the turns run on S1.
+  const backToS2 = await run("Switch back to S2", { nativeSessionId: codexSession2 });
+  assert.equal(starts.at(-1)!.id, codexSession2);
+  assert.match(starts.at(-1)!.context ?? "", /Since your turn #4.*#5–#7/);
+  await run("Stay on S2");
+  assert.equal(starts.at(-1)!.id, codexSession2);
+
+  // Invalid nativeSessionId combinations and wrong-provider/unknown IDs are rejected.
+  const conflictFresh = await post("/turns", {
+    threadId: thread.id, provider: "codex", modelLabel: "codex", prompt: "x",
+    freshSession: true, nativeSessionId: codexSession1,
+  });
+  assert.equal(conflictFresh.status, 400);
+  const conflictRerun = await post("/turns", {
+    threadId: thread.id, provider: "codex", modelLabel: "codex", prompt: "x",
+    rerunOfTurnId: followCodex.turn.id, nativeSessionId: codexSession1,
+  });
+  assert.equal(conflictRerun.status, 400);
+  const wrongProvider = await post("/turns", {
+    threadId: thread.id, provider: "codex", modelLabel: "codex", prompt: "x",
+    nativeSessionId: agySession1,
+  });
+  assert.equal(wrongProvider.status, 409);
+
+  // Invalid combination with retry fields is rejected.
+  const invalid = await post("/turns", {
+    threadId: thread.id, provider: "codex", modelLabel: "codex", prompt: "x",
+    freshSession: true, resumeCodexThread: codexSession2,
+  });
+  assert.equal(invalid.status, 400);
+
+  // A failed fresh session does not hijack the active native session.
+  const failedFresh = await run("Fail fresh", { freshSession: true });
+  assert.equal(failedFresh.turn.status, "failed");
+  assert.equal(failedFresh.turn.freshSession, true);
+  const failedSessionId = starts.at(-1)!.id;
+  assert.notEqual(failedSessionId, codexSession2);
+  const afterFailure = await run("After failed fresh");
+  assert.equal(starts.at(-1)!.id, codexSession2, "subsequent turns must stay on the last completed session");
+
+  // Rolling back a turn inside S2 retires S2 (removing it from selectable sessions); next turn forks S2 instead of resurrecting S1.
+  const partialRollback = await post(`/turns/${afterFailure.turn.id}/rollback`);
+  assert.equal(partialRollback.status, 200);
+  const retiredCheck = await post("/turns", {
+    threadId: thread.id, provider: "codex", modelLabel: "codex", prompt: "x",
+    nativeSessionId: codexSession2,
+  });
+  assert.equal(retiredCheck.status, 409);
+  const afterPartialView = await view();
+  assert.deepEqual(
+    (afterPartialView.nativeSessions ?? []).filter(({ provider }) => provider === "codex").map(({ id, active }) => ({ id, active })),
+    [{ id: codexSession1, active: false }],
+  );
+  await run("After partial rollback");
+  assert.equal(forks.length, 1);
+  assert.deepEqual(forks[0], { source: codexSession2, turn: "native-Stay on S2" });
+  const codexSessionForked = starts.at(-1)!.id;
+  assert.notEqual(codexSessionForked, codexSession1);
+
+  // Rolling back the fresh session turn itself removes S2 and restores S1 (retiring S1 since S1 had later rolled-back turns).
+  const fullRollback = await post(`/turns/${freshCodex.turn.id}/rollback`);
+  assert.equal(fullRollback.status, 200);
+  assert.ok(deleted.includes(codexSession2));
+  assert.ok(!deleted.includes(codexSession1));
+  // Because S1 was also used on turns after freshCodex (which were rolled back), S1 was retired to avoid stale disk history;
+  // Codex cleanly forks S1 at the surviving turn #1 instead of mutating or leaking rolled-back turns.
+  const forksBeforeS1Fork = forks.length;
+  await run("After rolling back shared S1");
+  assert.equal(forks.length, forksBeforeS1Fork + 1);
+  assert.deepEqual(forks.at(-1), { source: codexSession1, turn: "native-First Codex" });
+  const postRollbackSession = starts.at(-1)!.id;
+
+  // Retrying a failed fresh session via rerunOfTurnId preserves freshSession and skips forkSession.
+  const secondFail = await run("Fail fresh", { freshSession: true });
+  assert.equal(secondFail.turn.status, "failed");
+  const forksBeforeRetry = forks.length;
+  const retried = await run("Retried fresh", { rerunOfTurnId: secondFail.turn.id });
+  assert.equal(retried.turn.status, "completed");
+  assert.equal(retried.turn.freshSession, true);
+  assert.equal(forks.length, forksBeforeRetry, "retrying a fresh-session turn must not fork the prior session");
+  assert.notEqual(starts.at(-1)!.id, postRollbackSession);
+
+  // Rolling back an unshared fresh session restores the untouched prior session directly without forking.
+  const cleanRollback = await post(`/turns/${retried.turn.id}/rollback`);
+  assert.equal(cleanRollback.status, 200);
+  const forksBeforeCleanResume = forks.length;
+  await run("Back on untouched session");
+  assert.equal(forks.length, forksBeforeCleanResume);
+  assert.equal(starts.at(-1)!.id, postRollbackSession);
+});

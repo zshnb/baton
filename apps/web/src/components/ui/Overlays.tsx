@@ -32,18 +32,19 @@ export function Dialog({ title, close, pending = false, className, initialFocus,
 
 export const DialogClose = BaseDialog.Close;
 
-export function Popover({ open, onOpenChange, trigger, label, children }: {
+export function Popover({ open, onOpenChange, trigger, label, className = "model-menu", children }: {
   open: boolean;
   onOpenChange: (open: boolean) => void;
   trigger: React.ReactElement;
   label: string;
+  className?: string;
   children: ReactNode;
 }) {
   return <BasePopover.Root open={open} onOpenChange={onOpenChange}>
     <BasePopover.Trigger render={trigger} />
     <BasePopover.Portal>
       <BasePopover.Positioner side="top" sideOffset={8} align="start" collisionPadding={10} className="ui-positioner">
-        <BasePopover.Popup aria-label={label} className="model-menu ui-floating">{children}</BasePopover.Popup>
+        <BasePopover.Popup aria-label={label} className={`${className} ui-floating`}>{children}</BasePopover.Popup>
       </BasePopover.Positioner>
     </BasePopover.Portal>
   </BasePopover.Root>;

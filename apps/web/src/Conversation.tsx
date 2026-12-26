@@ -14,8 +14,9 @@ import { ImageViewer, type ViewerImage } from "./components/ui/ImageViewer.tsx";
 import { Collapsible } from "./components/ui/Overlays.tsx";
 import { useCopy } from "./components/ui/Feedback.tsx";
 import { apiUrl, streamCommandOutput, threadImageUrl } from "./client.ts";
-import type { CommandOutput, Interaction, Provider, Turn } from "./types.ts";
+import type { CommandOutput, Interaction, NativeSessionSummary, Provider, Turn } from "./types.ts";
 import { providerIds, providerName } from "./types.ts";
+import { timelineSessionMeta } from "./native-sessions.ts";
 import { Stat, totals } from "./diff-stats.tsx";
 import { imageMimeTypeForName, isDisplayImagePath } from "./images.ts";
 import { conversationMarkdown } from "./markdown.ts";
@@ -532,6 +533,7 @@ type ConversationProps = {
   threadId: string;
   workspacePath?: string;
   turns: Turn[];
+  nativeSessions?: readonly NativeSessionSummary[];
   pending?: PendingTurn;
   selectedDiff: string | null;
   interactions: { turnId: string; requests: Interaction[]; activity?: string; progress?: TurnProgress } | null;
@@ -551,7 +553,7 @@ type ConversationProps = {
   branchLocked: boolean;
 };
 
-export const Conversation = memo(function Conversation({ threadId, turns, pending, selectedDiff, interactions, opening, readingPositions, findOpen, closeFind, projectLabel, branch, onRoute, jumpRef, addQuote, ...actions }: ConversationProps & {
+export const Conversation = memo(function Conversation({ threadId, turns, nativeSessions = [], pending, selectedDiff, interactions, opening, readingPositions, findOpen, closeFind, projectLabel, branch, onRoute, jumpRef, addQuote, ...actions }: ConversationProps & {
   jumpRef: JumpRef;
   addQuote?: (quote: DraftQuote) => void;
   projectLabel?: string;
@@ -586,6 +588,10 @@ export const Conversation = memo(function Conversation({ threadId, turns, pendin
     if (stick.current) scroll.current.scrollTop = scroll.current.scrollHeight;
   }, [opening, turns, pending, interactions, threadId, readingPositions]);
   const hasTurns = visibleTurns.length > 0;
+  const sessionMeta = useMemo(
+    () => timelineSessionMeta(visibleTurns, nativeSessions),
+    [visibleTurns, nativeSessions],
+  );
   useEffect(() => {
     if (!timeline.current) return;
     const observer = new ResizeObserver(() => {
@@ -658,8 +664,11 @@ export const Conversation = memo(function Conversation({ threadId, turns, pendin
           </>}
         </div>
       ) : <div className="timeline" ref={timeline}>
-        {visibleTurns.map((turn) => (
+        {visibleTurns.map((turn, index) => (
           <TurnItem key={turn.id} turn={turn} pending={turn === pending ? pending : undefined}
+            sessionNumber={sessionMeta[index]?.sessionNumber}
+            multiSession={!!sessionMeta[index]?.multiSession}
+            switchedSession={!!sessionMeta[index]?.switchedSession}
             diffSelected={selectedDiff === turn.id} searchQuery={match?.id === turn.id ? query.trim().toLowerCase() : ""}
             pauseAutoScroll={pauseAutoScroll} interactions={interactions?.turnId === turn.id ? interactions : null}
             retryId={turn === latestLocalTurn ? retryId : undefined} findChangedTurn={findChangedTurn} {...actions} />
@@ -757,10 +766,10 @@ function TurnChanges({ turn, showDiff, defaultOpen, onOpenChange }: {
   </Collapsible>;
 }
 
-const TurnItem = memo(function TurnItem({ turn, pending, diffSelected, searchQuery, pauseAutoScroll, disclosures, interactions, respond, showDiff, retryId,
+const TurnItem = memo(function TurnItem({ turn, pending, sessionNumber, multiSession, switchedSession, diffSelected, searchQuery, pauseAutoScroll, disclosures, interactions, respond, showDiff, retryId,
   retryCodex, retryTurn, rerun, previewVariant, compareVariants, rollback, branchLocked, workspacePath, findChangedTurn }: Omit<
   ConversationProps, "threadId" | "turns" | "selectedDiff" | "opening" | "readingPositions" | "findOpen" | "closeFind"
-> & { turn: Turn; diffSelected: boolean; searchQuery: string; pauseAutoScroll: () => void; retryId?: string; findChangedTurn: (path: string, branch?: string) => string | undefined }) {
+> & { turn: Turn; sessionNumber?: number; multiSession: boolean; switchedSession: boolean; diffSelected: boolean; searchQuery: string; pauseAutoScroll: () => void; retryId?: string; findChangedTurn: (path: string, branch?: string) => string | undefined }) {
   function disclosure(key: string) {
     const id = `${turn.threadId}:${turn.id}:${key}`;
     return { defaultOpen: disclosures.get(id), onOpenChange: (open: boolean) => disclosures.set(id, open) };
@@ -884,8 +893,17 @@ const TurnItem = memo(function TurnItem({ turn, pending, diffSelected, searchQue
     ),
   }), [findDiffForPath, id, openMarkdownGallery, registerMarkdownImage, renderFile, threadId, workspacePath]);
 
+  const dividerLabel = turn.freshSession
+    ? `New ${providerName[turn.provider]} session${sessionNumber ? ` #${sessionNumber}` : ""}`
+    : switchedSession && sessionNumber
+      ? `Resumed ${providerName[turn.provider]} session #${sessionNumber}`
+      : undefined;
+
   return (
     <article className="turn" data-turn-id={turn.id} data-provider={providerName[turn.provider]} data-search-match={!!searchQuery || undefined} aria-label={`${providerName[turn.provider]} turn`}>
+      {dividerLabel && <div className="session-divider" data-provider={turn.provider} role="separator" aria-label={dividerLabel}>
+        <span><ProviderMark provider={turn.provider} small />{dividerLabel}</span>
+      </div>}
       <div className="message-user">
         {(!!attachmentImages.length || !!attachmentFiles.length) &&
           <div className="message-attachments" role="group" aria-label="Attachments">
@@ -916,6 +934,7 @@ const TurnItem = memo(function TurnItem({ turn, pending, diffSelected, searchQue
             <div className="identity"><ProviderMark provider={turn.provider} />
               <strong>{providerName[turn.provider]}</strong>
               <span className="identity-model">{turn.modelLabel}</span>
+              {multiSession && sessionNumber && <span className="session-badge">Session #{sessionNumber}</span>}
               {(!pending || pending.preparing) && <TurnTime start={turn.createdAt} end={turn.completedAt} running={turn.status === "running"}
                 progress={interactions?.progress} waiting={!!interactions?.requests.length} />}
               {turn.external && <span className="synced">Synced from native client</span>}</div>

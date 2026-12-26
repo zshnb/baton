@@ -4,7 +4,7 @@ import { join } from "node:path";
 import { DatabaseSync, type StatementSync } from "node:sqlite";
 import type { PermissionMode } from "@baton/harness";
 import type { DisplayImageType } from "../src/images.ts";
-import type { Activity, AssistantImage, Change, ConversationWidth, FileAttachment, ImageAttachment, NativeSessionRecord, Opened, Project, Provider, ProviderSettings, QueueMode, SteeredMessage, Thread, ThreadReadState, ThreadView, Turn, Workspace } from "../src/types.ts";
+import type { Activity, AssistantImage, Change, ConversationWidth, FileAttachment, ImageAttachment, NativeSessionRecord, NativeSessionSummary, Opened, Project, Provider, ProviderSettings, QueueMode, SteeredMessage, Thread, ThreadReadState, ThreadView, Turn, Workspace } from "../src/types.ts";
 
 export type StoredImage = ImageAttachment & { data: Uint8Array };
 export type StoredAssistantImage = AssistantImage & { data: Uint8Array };
@@ -18,11 +18,13 @@ const selectThreads = "SELECT threads.*, projects.standalone, projects.path FROM
 function publicThread({ standalone, path, customTitle: _customTitle, ...thread }: ThreadRow): Thread {
   return standalone ? { ...thread, projectId: null, workspacePath: path } : thread;
 }
-type TurnRow = Omit<Turn, "activities" | "changes" | "external" | "images" | "assistantImages" | "attachments" | "steers" | "variants" | "canRerun" | "contextUsage"> & {
+type TurnRow = Omit<Turn, "activities" | "changes" | "external" | "freshSession" | "nativeSessionId" | "images" | "assistantImages" | "attachments" | "steers" | "variants" | "canRerun" | "contextUsage"> & {
   activities: string;
   changes: string;
   contextUsage: string | null;
   external: number | null;
+  freshSession: number;
+  nativeSessionId: string | null;
   images: string;
   assistantImages: string;
   attachments: string;
@@ -95,7 +97,7 @@ export class Store {
         status TEXT NOT NULL, error TEXT, createdAt INTEGER NOT NULL, completedAt INTEGER,
         reasoning TEXT NOT NULL DEFAULT '', steers TEXT NOT NULL DEFAULT '[]',
         variantGroupId TEXT NOT NULL, branchAnchorId TEXT NOT NULL, preferred INTEGER NOT NULL DEFAULT 1,
-        baseCheckpoint TEXT, afterCheckpoint TEXT, contextUsage TEXT
+        baseCheckpoint TEXT, afterCheckpoint TEXT, contextUsage TEXT, freshSession INTEGER NOT NULL DEFAULT 0
       );
       CREATE INDEX IF NOT EXISTS turns_parent ON turns(parentId);
       CREATE INDEX IF NOT EXISTS turns_variant ON turns(variantGroupId);
@@ -174,6 +176,9 @@ export class Store {
     }
     if (!turnColumns.includes("contextUsage")) {
       this.#db.exec("ALTER TABLE turns ADD COLUMN contextUsage TEXT");
+    }
+    if (!turnColumns.includes("freshSession")) {
+      this.#db.exec("ALTER TABLE turns ADD COLUMN freshSession INTEGER NOT NULL DEFAULT 0");
     }
   }
 
@@ -275,7 +280,7 @@ export class Store {
 
   #readTurns(selection: string, id: string): Turn[] {
     const reader = this.#turnReaders.get(selection) ?? this.#db.prepare(`
-      SELECT turns.*, native_turn_origins.external, (
+      SELECT turns.*, native_turn_origins.external, native_turn_origins.sessionId AS nativeSessionId, (
         SELECT json_group_array(json_object('id', id, 'name', name, 'mimeType', mimeType))
         FROM (SELECT id, name, mimeType FROM turn_images WHERE turnId = turns.id ORDER BY rowid)
       ) AS images, (
@@ -289,7 +294,7 @@ export class Store {
       WHERE ${selection} ORDER BY turns.rowid
     `);
     this.#turnReaders.set(selection, reader);
-    return (reader.all(id) as TurnRow[]).map(({ external, images, assistantImages, attachments, steers, reasoning, contextUsage, gitBranch, changesBaseCheckpoint, preferred: _, additions: _added, deletions: _removed, ...row }) => {
+    return (reader.all(id) as TurnRow[]).map(({ external, freshSession, nativeSessionId, images, assistantImages, attachments, steers, reasoning, contextUsage, gitBranch, changesBaseCheckpoint, preferred: _, additions: _added, deletions: _removed, ...row }) => {
       const parsedAssistantImages = assistantImages !== "[]"
         ? (JSON.parse(assistantImages) as (AssistantImage & { alt: string | null })[]).map(({ alt, ...item }) => (
           alt ? { ...item, alt } : item
@@ -301,6 +306,8 @@ export class Store {
         ...(changesBaseCheckpoint ? { changesBaseCheckpoint } : {}),
         activities: readActivities(row.activities, row.provider),
         changes: (JSON.parse(row.changes) as Change[]).map(({ patch: _, ...change }) => ({ ...change, patch: "" })),
+        ...(freshSession ? { freshSession: true as const } : {}),
+        ...(nativeSessionId ? { nativeSessionId } : {}),
         ...(external ? { external: true as const } : {}),
         ...(images !== "[]" ? { images: JSON.parse(images) as ImageAttachment[] } : {}),
         ...(parsedAssistantImages?.length ? { assistantImages: parsedAssistantImages } : {}),
@@ -516,6 +523,113 @@ export class Store {
       .get(threadId, provider, profile, branchAnchorId) as NativeSessionRecord | undefined;
   }
 
+  #latestOriginSessionId(chain: readonly Turn[], provider: Provider, profile: string): string | undefined {
+    const lookup = this.#db.prepare(`
+      SELECT o.sessionId
+      FROM native_turn_origins o JOIN harness_sessions s ON s.nativeSessionId = o.sessionId
+      WHERE o.turnId = ? AND s.threadId = ? AND s.provider = ? AND s.profile = ?
+      LIMIT 1
+    `);
+    for (let index = chain.length - 1; index >= 0; index--) {
+      const turn = chain[index];
+      if (turn.provider !== provider) continue;
+      const row = lookup.get(turn.id, turn.threadId, provider, profile) as { sessionId: string } | undefined;
+      if (row) return row.sessionId;
+    }
+  }
+
+  nativeSessionById(
+    threadId: string,
+    provider: Provider,
+    profile: string,
+    branchAnchorId: string,
+    nativeSessionId: string,
+  ): NativeSessionRecord | undefined {
+    return this.#db.prepare(`
+      SELECT * FROM harness_sessions
+      WHERE threadId = ? AND provider = ? AND profile = ? AND branchAnchorId = ? AND nativeSessionId = ? AND retired = 0
+      LIMIT 1
+    `).get(threadId, provider, profile, branchAnchorId, nativeSessionId) as NativeSessionRecord | undefined;
+  }
+
+  retireNativeSession(threadId: string, nativeSessionId: string): void {
+    this.#db.prepare("UPDATE harness_sessions SET retired = 1, throughTurnId = NULL WHERE threadId = ? AND nativeSessionId = ?")
+      .run(threadId, nativeSessionId);
+  }
+
+  activeNativeSession(
+    threadId: string,
+    provider: Provider,
+    profile: string,
+    branchAnchorId: string,
+    completedTurns: readonly Turn[],
+  ): NativeSessionRecord | undefined {
+    const latestOrigin = this.#latestOriginSessionId(completedTurns, provider, profile);
+    if (latestOrigin) {
+      return this.nativeSessionById(threadId, provider, profile, branchAnchorId, latestOrigin);
+    }
+    return this.nativeSession(threadId, provider, profile, branchAnchorId);
+  }
+
+  hasActiveNativeSession(
+    threadId: string,
+    provider: Provider,
+    profile: string,
+    branchAnchorId: string,
+    completedTurns: readonly Turn[],
+  ): boolean {
+    if (this.activeNativeSession(threadId, provider, profile, branchAnchorId, completedTurns)) return true;
+    return provider === "codex" && !!this.latestNativeCodexTurn(completedTurns, profile);
+  }
+
+  branchNativeSessions(
+    threadId: string,
+    provider: Provider,
+    profile: string,
+    branchAnchorId: string,
+    completedTurns: readonly Turn[],
+  ): NativeSessionSummary[] {
+    const active = this.activeNativeSession(threadId, provider, profile, branchAnchorId, completedTurns);
+    const available = this.#db.prepare(`
+      SELECT nativeSessionId FROM harness_sessions
+      WHERE threadId = ? AND provider = ? AND profile = ? AND branchAnchorId = ? AND retired = 0
+      ORDER BY rowid ASC
+    `).all(threadId, provider, profile, branchAnchorId) as { nativeSessionId: string }[];
+    if (!available.length) return [];
+    const turnsBySession = new Map<string, Turn[]>();
+    for (const turn of completedTurns) {
+      if (turn.provider !== provider || !turn.nativeSessionId) continue;
+      const list = turnsBySession.get(turn.nativeSessionId) ?? [];
+      list.push(turn);
+      turnsBySession.set(turn.nativeSessionId, list);
+    }
+    const summaries: NativeSessionSummary[] = [];
+    for (const { nativeSessionId } of available) {
+      const list = turnsBySession.get(nativeSessionId);
+      if (!list?.length) continue;
+      const index = summaries.length + 1;
+      const first = list[0];
+      const last = list.at(-1)!;
+      const contextSource = list.findLast((turn) => turn.contextUsage || turn.status === "completed");
+      const rawLabel = first.prompt.replace(/\s+/g, " ").trim()
+        || first.images?.[0]?.name || first.attachments?.[0]?.name || `Session #${index}`;
+      const label = rawLabel.length > 72 ? rawLabel.slice(0, 71) + "…" : rawLabel;
+      summaries.push({
+        id: nativeSessionId,
+        provider,
+        index,
+        label,
+        turnCount: list.length,
+        lastTurnId: last.id,
+        lastUsedAt: last.completedAt ?? last.createdAt,
+        active: active?.nativeSessionId === nativeSessionId,
+        ...(contextSource?.model ? { model: contextSource.model } : {}),
+        ...(contextSource?.contextUsage ? { contextUsage: contextSource.contextUsage } : {}),
+      });
+    }
+    return summaries;
+  }
+
   nativeSessions(threadId: string): NativeSessionRecord[] {
     return this.#db.prepare("SELECT * FROM harness_sessions WHERE threadId = ? ORDER BY provider, profile")
       .all(threadId) as NativeSessionRecord[];
@@ -538,7 +652,7 @@ export class Store {
     return new Set(rows.map(({ id }) => id));
   }
 
-  latestNativeCodexTurn(chain: Turn[], profile: string): { id: string; nativeSessionId: string; nativeKey: string } | undefined {
+  latestNativeCodexTurn(chain: readonly Turn[], profile: string): { id: string; nativeSessionId: string; nativeKey: string } | undefined {
     const lookup = this.#db.prepare(`
       SELECT o.turnId AS id, o.sessionId AS nativeSessionId, o.nativeKey
       FROM native_turn_origins o JOIN harness_sessions s ON s.nativeSessionId = o.sessionId
@@ -695,10 +809,11 @@ export class Store {
       }
       this.#db.prepare(`
         INSERT INTO turns (id, parentId, threadId, provider, model, modelLabel, prompt, answer, activities,
-          changes, status, error, createdAt, completedAt, variantGroupId, branchAnchorId, baseCheckpoint, preferred)
-          VALUES (?, ?, ?, ?, ?, ?, ?, '', '[]', '[]', ?, NULL, ?, NULL, ?, ?, ?, ?)
+          changes, status, error, createdAt, completedAt, variantGroupId, branchAnchorId, baseCheckpoint, preferred, freshSession)
+          VALUES (?, ?, ?, ?, ?, ?, ?, '', '[]', '[]', ?, NULL, ?, NULL, ?, ?, ?, ?, ?)
       `).run(turn.id, turn.parentId, turn.threadId, turn.provider, turn.model, turn.modelLabel,
-        turn.prompt, turn.status, turn.createdAt, turn.variantGroupId, turn.branchAnchorId, turn.baseCheckpoint, rerun ? 0 : 1);
+        turn.prompt, turn.status, turn.createdAt, turn.variantGroupId, turn.branchAnchorId, turn.baseCheckpoint,
+        rerun ? 0 : 1, turn.freshSession ? 1 : 0);
       this.#db.prepare("UPDATE threads SET lastActivityAt = ? WHERE id = ?").run(turn.createdAt, turn.threadId);
       if (!rerun) this.#activate(turn.threadId, turn.id);
       if (turn.baseCheckpoint) this.#db.prepare("UPDATE threads SET initialCheckpoint = coalesce(initialCheckpoint, ?) WHERE id = ?")
@@ -748,7 +863,7 @@ export class Store {
       }
       if (session && turn.status === "completed") {
         this.saveNativeSession({ ...session, throughTurnId: turn.id });
-      } else if (session && rerunProjectId && origin) {
+      } else if (session && (rerunProjectId || turn.freshSession) && (origin || (session.provider !== "claude" && session.provider !== "pi"))) {
         this.saveNativeSession({ ...session, throughTurnId: null });
         this.#db.prepare("UPDATE harness_sessions SET retired = 1 WHERE threadId = ? AND nativeSessionId = ?")
           .run(session.threadId, session.nativeSessionId);

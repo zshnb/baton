@@ -133,7 +133,13 @@ function checkpointRange(turns: readonly Turn[]) {
   return before && after ? { before, after } : undefined;
 }
 
-export async function buildHandoffNotice(path: string, turns: readonly Turn[], unseen: readonly number[], seen: number) {
+export async function buildHandoffNotice(
+  path: string,
+  turns: readonly Turn[],
+  unseen: readonly number[],
+  seen: number,
+  options?: { freshSession?: boolean },
+) {
   if (!unseen.length) return undefined;
   const from = unseen[0], to = unseen.at(-1)!;
   const bounds = from === to ? `#${from}` : `#${from}–#${to}`;
@@ -144,12 +150,18 @@ export async function buildHandoffNotice(path: string, turns: readonly Turn[], u
   const files = displayed.map((file) => JSON.stringify(file)).join(", ");
   const more = paths.length - displayed.length;
   const suffix = more ? (files ? `+${more} more (get_diff)` : "use get_diff") : "";
-  const previous = seen > 0 ? `Since your turn #${seen}, see` : "Prior context is available for";
+  const turnLabel = `${unseen.length} completed ${unseen.length === 1 ? "turn" : "turns"} (${bounds})`;
+  const summary = options?.freshSession
+    ? `This turn starts a fresh native session in an ongoing Baton thread with ${turnLabel}.`
+    : `${seen > 0 ? `Since your turn #${seen}, see` : "Prior context is available for"} ${turnLabel}.`;
+  const guidance = options?.freshSession
+    ? "Only consult the baton_history tools if this request depends on earlier messages, attachments, or code changes."
+    : "If this request depends on earlier messages, attachments, or code changes, consult the baton_history tools before proceeding.";
   return [
     "[Baton thread context]",
-    `${previous} ${unseen.length} completed ${unseen.length === 1 ? "turn" : "turns"} (${bounds}).`,
+    summary,
     paths.length ? `Changed files (${paths.length}): ${[files, suffix].filter(Boolean).join(", ")}.` : "",
-    "If this request depends on earlier messages, attachments, or code changes, consult the baton_history tools before proceeding.",
+    guidance,
   ].filter(Boolean).join("\n");
 }
 
