@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import { pathToFileURL } from "node:url";
-import { externalLink, resolveProjectFile } from "../server/links.ts";
+import { externalLink, openProjectFile, openProjectFileArgs, resolveProjectFile } from "../server/links.ts";
 
 test("opens website links without routing local Baton URLs to the browser", () => {
   assert.equal(externalLink("https://example.com/docs"), "https://example.com/docs");
@@ -39,4 +39,64 @@ test("resolves Markdown file links inside the project, including line suffixes a
   } finally {
     await rm(directory, { recursive: true, force: true });
   }
+});
+
+test("opens safe file extensions with the system default app and guards extensionless or executable files", () => {
+  for (const file of [
+    "/project/README.md",
+    "/project/NOTES.MD",
+    "/project/src/app.ts",
+    "/project/index.html",
+    "/project/logo.svg",
+    "/project/report.docx",
+    "/project/sheet.xlsx",
+    "/project/manual.pdf",
+    "/project/.eslintrc.json",
+  ]) {
+    assert.deepEqual(openProjectFileArgs(file), [file], file);
+  }
+
+  for (const file of [
+    "/project/Makefile",
+    "/project/.gitignore",
+    "/project/trailing.",
+    "/project/run.command",
+    "/project/RUN.COMMAND",
+    "/project/setup.tool",
+    "/project/profile.terminal",
+    "/project/tool.jar",
+    "/project/installer.pkg",
+    "/project/archive.dmg",
+    "/project/shortcut.webloc",
+    "/project/link.url",
+    "/project/script.ps1",
+    "/project/app.exe",
+  ]) {
+    assert.deepEqual(openProjectFileArgs(file), ["-t", file], file);
+  }
+});
+
+test("falls back to the default text editor only when no app is registered for an extension", async () => {
+  const calls: { command: string; args: string[] }[] = [];
+  await openProjectFile("/project/config.customext", async (command, args) => {
+    calls.push({ command, args });
+    if (args.length === 1) {
+      throw Object.assign(new Error("Command failed"), {
+        stderr: 'No application knows how to open URL file:///project/config.customext (Error Domain=NSOSStatusErrorDomain Code=-10814 "kLSApplicationNotFoundErr")',
+      });
+    }
+  });
+  assert.deepEqual(calls, [
+    { command: "/usr/bin/open", args: ["/project/config.customext"] },
+    { command: "/usr/bin/open", args: ["-t", "/project/config.customext"] },
+  ]);
+
+  const otherCalls: { command: string; args: string[] }[] = [];
+  await assert.rejects(
+    openProjectFile("/project/README.md", async (command, args) => {
+      otherCalls.push({ command, args });
+      throw Object.assign(new Error("Command failed"), { stderr: "LSOpenURLsWithRole() failed with error -10810" });
+    }),
+  );
+  assert.deepEqual(otherCalls, [{ command: "/usr/bin/open", args: ["/project/README.md"] }]);
 });

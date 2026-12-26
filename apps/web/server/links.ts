@@ -50,11 +50,45 @@ export async function resolveProjectFile(projectPath: string, href: string): Pro
   } catch { /* The link does not resolve to an accessible file. */ }
 }
 
-const mediaExtensions = new Set([".avif", ".gif", ".heic", ".jpeg", ".jpg", ".pdf", ".png", ".tiff", ".webp", ".mov", ".mp4", ".mp3", ".wav"]);
+const unsafeDefaultOpenExtensions = new Set([
+  ".action", ".afploc", ".app", ".bat", ".cmd", ".com", ".command", ".configurationprofile",
+  ".dmg", ".exe", ".fileloc", ".ftploc", ".hta", ".img", ".inetloc", ".iso", ".jar", ".jnlp",
+  ".lnk", ".mailloc", ".mobileconfig", ".mpkg", ".msi", ".news", ".osa", ".osas", ".pif",
+  ".pkg", ".prefpane", ".provisionprofile", ".ps1", ".qlgenerator", ".saver", ".scpt",
+  ".scptd", ".scr", ".sparsebundle", ".sparseimage", ".terminal", ".tool", ".url", ".vbe",
+  ".vbs", ".wdgt", ".webloc", ".workflow", ".wsf", ".wsh",
+]);
 
-export async function openProjectFile(file: string): Promise<void> {
-  const args = mediaExtensions.has(extname(file).toLowerCase()) ? [file] : ["-t", file];
-  await exec("/usr/bin/open", args);
+export function openProjectFileArgs(file: string): string[] {
+  const extension = extname(file).toLowerCase();
+  if (extension.length <= 1 || unsafeDefaultOpenExtensions.has(extension)) {
+    return ["-t", file];
+  }
+  return [file];
+}
+
+function hasNoDefaultApplication(error: unknown): boolean {
+  const stderr = error && typeof error === "object" && "stderr" in error && typeof error.stderr === "string"
+    ? error.stderr
+    : "";
+  const message = error instanceof Error ? error.message : String(error);
+  return /kLSApplicationNotFoundErr|-10814|No application knows how to open/i.test(`${stderr}\n${message}`);
+}
+
+export async function openProjectFile(
+  file: string,
+  run: (command: string, args: string[]) => Promise<unknown> = (command, args) => exec(command, args),
+): Promise<void> {
+  const args = openProjectFileArgs(file);
+  try {
+    await run("/usr/bin/open", args);
+  } catch (error) {
+    if (args.length === 1 && hasNoDefaultApplication(error)) {
+      await run("/usr/bin/open", ["-t", file]);
+      return;
+    }
+    throw error;
+  }
 }
 
 export async function revealProjectFile(file: string): Promise<void> {
