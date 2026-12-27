@@ -18,6 +18,40 @@ import type { LoginState, Opened, Provider, ProviderSettings, ProvidersResponse,
 
 const exec = promisify(execFile);
 
+test("desktop opens local preview links in the browser and keeps the Baton service private", async () => {
+  const directory = await mkdtemp(join(tmpdir(), "baton-open-link-"));
+  const opened: string[] = [];
+  const service = createApi({ directory, desktop: true, openUrl: (url) => { opened.push(url); } });
+  const server = createServer((req, res) => service.handle(req, res, () => { res.writeHead(404).end(); }));
+  try {
+    server.listen(0, "127.0.0.1");
+    await once(server, "listening");
+    const address = server.address();
+    assert.ok(address && typeof address !== "string");
+    const origin = `http://127.0.0.1:${address.port}`;
+    const previewPort = address.port === 8784 ? 8785 : 8784;
+    const preview = `http://127.0.0.1:${previewPort}/#cli=http%3A%2F%2F127.0.0.1%3A50012%2F__sim%2Fsession%2Fdemo%2F&scene=feed`;
+    const openLink = (href: string, from = origin) => fetch(`${origin}/api/open-link`, {
+      method: "POST", headers: { "Content-Type": "application/json", "X-Baton": "1", Origin: from },
+      body: JSON.stringify({ href }),
+    });
+
+    for (const href of [preview, `http://localhost:${previewPort}/`, `http://[::1]:${previewPort}/`]) {
+      assert.equal((await openLink(href)).status, 200, href);
+    }
+    for (const host of ["127.0.0.1", "localhost", "[::ffff:127.0.0.1]"]) {
+      assert.equal((await openLink(`http://${host}:${address.port}/`)).status, 400, host);
+    }
+    assert.equal((await openLink("javascript:123")).status, 400);
+    assert.equal((await openLink(preview, "http://example.test")).status, 403);
+    assert.deepEqual(opened, [preview, `http://localhost:${previewPort}/`, `http://[::1]:${previewPort}/`]);
+  } finally {
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+    await service.close();
+    await rm(directory, { recursive: true, force: true });
+  }
+});
+
 test("streams edits and resumes provider sessions after restarting Baton without replaying their own turns", { timeout: 15_000 }, async () => {
   const directory = await mkdtemp(join(tmpdir(), "baton-web-test-"));
   const repo = join(directory, "repo's trailing space ");

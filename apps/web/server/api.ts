@@ -400,8 +400,9 @@ export function createApi(options: {
           publishUrl: (url) => {
             if (signal.aborted) return;
             job.state = { status: "waiting", url };
-            if (url.startsWith("https:")) {
-              void Promise.resolve().then(() => options.openUrl?.(url)).catch(() => {});
+            const target = url.startsWith("https:") ? externalLink(url) : undefined;
+            if (target) {
+              void Promise.resolve().then(() => options.openUrl?.(target)).catch(() => {});
             }
           },
         });
@@ -1361,7 +1362,7 @@ export function createApi(options: {
         const { href, projectId, threadId } = z.object({
           href: z.string().trim().min(1).max(16_384), projectId: z.uuid().optional(), threadId: z.uuid().optional(),
         }).parse(data);
-        const target = externalLink(href);
+        const target = externalLink(href, { localPreviewFromPort: req.socket.localPort });
         if (target && options.openUrl) {
           try { await options.openUrl(target); }
           catch { throw new HttpError(502, "Could not open this link."); }

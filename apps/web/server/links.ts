@@ -6,7 +6,7 @@ import { promisify } from "node:util";
 
 const exec = promisify(execFile);
 
-export function externalLink(href: string): string | undefined {
+export function externalLink(href: string, { localPreviewFromPort }: { localPreviewFromPort?: number } = {}): string | undefined {
   let url: URL;
   try { url = new URL(href.startsWith("//") ? `https:${href}` : href); }
   catch { return; }
@@ -16,14 +16,16 @@ export function externalLink(href: string): string | undefined {
   }
   if (!["http:", "https:"].includes(url.protocol) || url.username || url.password) return;
   const host = url.hostname.replace(/\.+$/, "").replace(/^\[|\]$/g, "");
-  if (!host || host === "localhost" || host.endsWith(".localhost") || /^127\./.test(host)
-    || ["0.0.0.0", "::", "::1", "::ffff:0:0"].includes(host) || /^::ffff:7f[\da-f]{2}:/.test(host)) return;
+  if (!host || ["0.0.0.0", "::", "::ffff:0:0"].includes(host)) return;
+  const loopback = host === "localhost" || host.endsWith(".localhost") || /^127\./.test(host)
+    || host === "::1" || /^::ffff:7f[\da-f]{2}:/.test(host);
+  const port = Number(url.port || (url.protocol === "http:" ? 80 : 443));
+  if (loopback && (localPreviewFromPort === undefined || port === localPreviewFromPort)) return;
   return url.href;
 }
 
-export async function openExternalUrl(href: string): Promise<void> {
-  const url = externalLink(href);
-  if (url && process.platform === "darwin") await exec("/usr/bin/open", [url]);
+export async function openExternalUrl(url: string): Promise<void> {
+  if (process.platform === "darwin") await exec("/usr/bin/open", [url]);
 }
 
 async function fileInsideProject(root: string, file: string): Promise<string | undefined> {
