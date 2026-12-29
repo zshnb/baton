@@ -12,6 +12,8 @@ type Range = { from: number; to: number };
 type Scope = {
   projectPath: string;
   turns: readonly Turn[];
+  // ID lookups also cover messages in interrupted and active turns on this branch.
+  branchTurns?: readonly Turn[];
   unseen: readonly number[];
   stageImages?: boolean;
   onRead?: (label: string) => void;
@@ -46,7 +48,7 @@ const attachmentKinds = ["file", "image", "assistant_image"] as const;
 const schema = {
   list_turns: z.strictObject({ ...range, unseen_only: z.boolean().default(false), limit: number.max(200).default(100) }),
   get_turns: z.strictObject({
-    ...range, turns: z.array(number).min(1).max(20).optional(),
+    ...range, turns: z.array(number).min(1).max(20).optional(), turn_id: z.uuid().optional(),
     fields: z.array(z.enum(fields)).min(1).max(fields.length).default([...fields]),
     char_offset: offset, steer_offset: offset, change_offset: offset,
     max_chars_per_field: number.max(40_000).default(12_000),
@@ -67,7 +69,7 @@ const schema = {
 type ToolName = keyof typeof schema;
 const descriptions: Record<ToolName, string> = {
   list_turns: "List completed turns on the current Baton branch. Use unseen_only to find turns run since this session last completed a turn. Continue from next_from_turn.",
-  get_turns: "Read original user messages, steer messages, and assistant replies by turn number. Select a single field and use its next_char_offset to continue long text. Steer and change lists also have continuation offsets.",
+  get_turns: "Read original user messages, steer messages, and assistant replies by turn number or by turn_id from a Baton quote. A quote's steer_offset selects the first steer returned. Select a single field and use its next_char_offset to continue long text. Steer and change lists also have continuation offsets.",
   search_turns: "Find a literal substring in prior user messages, steer messages, assistant replies, or changed paths. Use next_to_turn and next_field_offset to continue searching older turns.",
   get_diff: "Read the Git patch or file stats for one turn or a range of completed turns. Continue patches with next_char_offset and file stats with next_file_offset.",
   get_attachment: "Read a prior user attachment or assistant image by turn and name. Use attachment_id when names repeat. Text attachments can be read in pages. Binary attachments and some images include a temporary read-only path.",
@@ -173,8 +175,8 @@ function attachments(turn: Turn) {
   ];
 }
 
-function identity(turn: Turn, index: number) {
-  return { turn: index, turn_id: turn.id, provider: turn.provider, model: turn.modelLabel || turn.model, created_at: turn.createdAt };
+function identity(turn: Turn) {
+  return { turn_id: turn.id, provider: turn.provider, model: turn.modelLabel || turn.model, created_at: turn.createdAt };
 }
 
 function stat({ path, additions, deletions, binary, status }: Change) {
@@ -187,7 +189,7 @@ function listTurns(scope: Scope, args: z.infer<typeof schema.list_turns>) {
   const entries = selected.slice(0, args.limit).map((index) => {
     const turn = turnAt(scope, index);
     return {
-      ...identity(turn, index), prompt_preview: turn.prompt.slice(0, 400).replace(/\s+/g, " ").trim().slice(0, 200),
+      turn: index, ...identity(turn), prompt_preview: turn.prompt.slice(0, 400).replace(/\s+/g, " ").trim().slice(0, 200),
       prompt_chars: turn.prompt.length, answer_chars: turn.answer.length, steers_count: turn.steers?.length ?? 0,
       changed_files: fitItems(turn.changes.map(({ path }) => path), 2000, 20), changed_files_count: turn.changes.length,
       attachments: fitItems(attachments(turn), 4000),
@@ -203,10 +205,11 @@ function listTurns(scope: Scope, args: z.infer<typeof schema.list_turns>) {
 }
 
 function getTurns(scope: Scope, args: z.infer<typeof schema.get_turns>) {
-  if (args.turns && (args.from_turn !== undefined || args.to_turn !== undefined)) {
-    throw new Error("Provide turns or a range.");
+  const hasRange = args.from_turn !== undefined || args.to_turn !== undefined;
+  if ((args.turns && hasRange) || (args.turn_id && (args.turns || hasRange))) {
+    throw new Error("Provide turn_id, turns, or a range.");
   }
-  const selected = args.turns ? [...new Set(args.turns)] : indexes(scope, args.from_turn, args.to_turn);
+  const selected = args.turn_id ? [args.turn_id] : args.turns ? [...new Set(args.turns)] : indexes(scope, args.from_turn, args.to_turn);
   const fieldSet = new Set(args.fields);
   const textFields = Number(fieldSet.has("prompt")) + Number(fieldSet.has("answer")) + Number(fieldSet.has("steers"));
   if ((args.char_offset || args.steer_offset || args.change_offset) && selected.length !== 1) {
@@ -219,9 +222,11 @@ function getTurns(scope: Scope, args: z.infer<typeof schema.get_turns>) {
   const textBudget = singleField ? textLimit - 3000 : textFields >= 3 ? 10_000 : 12_000;
   const changesBudget = singleField ? textLimit - 3000 : 5000;
   const attachmentsBudget = singleField ? textLimit - 3000 : 4000;
-  const turns = fitItems(selected.slice(0, 20).map((index) => {
-    const turn = turnAt(scope, index);
-    const data: Record<string, unknown> = identity(turn, index);
+  const turns = fitItems(selected.slice(0, 20).map((selection) => {
+    const index = typeof selection === "number" ? selection : scope.turns.findIndex(({ id }) => id === selection) + 1;
+    const turn = index ? turnAt(scope, index) : scope.branchTurns?.find(({ id }) => id === selection);
+    if (!turn) throw new Error(`Turn ${selection} is outside the current branch history.`);
+    const data: Record<string, unknown> = { turn: index || undefined, ...identity(turn) };
     for (const field of ["prompt", "answer"] as const) {
       if (!fieldSet.has(field)) continue;
       const page = textPage(turn[field], args.char_offset, args.max_chars_per_field, textBudget);
@@ -263,7 +268,7 @@ function getTurns(scope: Scope, args: z.infer<typeof schema.get_turns>) {
     throw new Error("Turn exceeds page size; request fewer fields or a smaller max_chars_per_field.");
   }
   return result({ turns, remaining_turns: selected.slice(turns.length, turns.length + 20),
-    next_from_turn: args.turns ? undefined : selected[turns.length] });
+    next_from_turn: args.turn_id || args.turns ? undefined : selected[turns.length] });
 }
 
 function searchTurns(scope: Scope, args: z.infer<typeof schema.search_turns>) {

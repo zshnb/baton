@@ -1,4 +1,4 @@
-import type { DraftQuote } from "./quotes.ts";
+import { quoteKey, type DraftQuote } from "./quotes.ts";
 import { compactImeLetters, type CompositionStart } from "./composer-ime.ts";
 import { useEffect, useLayoutEffect, useId, useRef, useState, type CSSProperties, type ReactNode } from "react";
 import type { Model, PermissionMode, Quota, QuotaWindow } from "@baton/harness";
@@ -312,7 +312,7 @@ export function Composer({ quotes, removeQuote, jumpToQuote, projectId, draft, s
             onClick={() => onSessionTargetChange(undefined)}><X size={13} /></IconButton>
         </div>}
         {!!quotes.length && <ul className="draft-quotes" aria-label="Quotes">
-          {quotes.map(quote => <li key={quote.text}>
+          {quotes.map(quote => <li key={quoteKey(quote)}>
             <button type="button" title={quote.text} onClick={() => jumpToQuote(quote.turnId)}>
               <strong>{quote.source}{quote.language !== undefined && " · " + (quote.language || "Code")}</strong>
               <span>{quote.text}</span>

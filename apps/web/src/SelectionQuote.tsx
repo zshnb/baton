@@ -1,6 +1,6 @@
 import { useEffect, useState, type RefObject } from "react";
 import { Quote } from "lucide-react";
-import type { DraftQuote } from "./quotes.ts";
+import type { DraftQuote, QuoteLocation } from "./quotes.ts";
 
 function content(node: Node) {
   const root = node.getRootNode();
@@ -8,6 +8,14 @@ function content(node: Node) {
   const element = node instanceof Element ? node : node.parentElement;
   if (element?.closest("button, input, textarea, [contenteditable], [role=dialog], .code-heading")) return;
   return element?.closest(".bubble, pre, .markdown, .activity-note");
+}
+
+function messageLocation(start: Element, end: Element): QuoteLocation | undefined {
+  const message = start.closest<HTMLElement>("[data-quote-field]");
+  if (!message?.contains(end)) return;
+  const field = message.dataset.quoteField;
+  if (field === "prompt" || field === "answer") return { field };
+  if (field === "steers") return { field, steerOffset: Number(message.dataset.quoteSteerOffset) };
 }
 
 export function SelectionQuote({ scroll, add }: {
@@ -47,11 +55,13 @@ export function SelectionQuote({ scroll, add }: {
       const code = start.closest(".code-card");
       const language = code?.contains(end) ? code.getAttribute("data-language") : null;
       const source = start.closest(".bubble") ? "You" : turn.dataset.provider!;
+      const turnId = turn.dataset.turnId!;
+      const location = turnId.startsWith("pending:") ? undefined : messageLocation(start, end);
       const above = rect.top - bounds.top - 38;
       setPill({
         top: above >= 0 ? above : Math.min(bounds.height - 32, rect.bottom - bounds.top + 8),
         left: Math.max(46, Math.min(bounds.width - 46, rect.left + rect.width / 2 - bounds.left)),
-        quote: { text, turnId: turn.dataset.turnId!, source,
+        quote: { text, turnId, source, location,
           language: language === null ? undefined : language === "Code" ? "" : language },
       });
     }

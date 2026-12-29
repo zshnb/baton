@@ -1,4 +1,4 @@
-import { quoteLength, quoteLimit, withQuotes, type DraftQuote } from "./quotes.ts";
+import { quoteKey, quoteLength, quoteLimit, withQuotes, type DraftQuote } from "./quotes.ts";
 import { memo, useCallback, useEffect, useEffectEvent, lazy, Suspense, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import type { PermissionMode, Quota } from "@baton/harness";
 import { isTauri } from "@tauri-apps/api/core";
@@ -993,13 +993,15 @@ export function App() {
   function addQuote(quote: DraftQuote) {
     if (composerLocked) return;
     const text = quote.text.slice(0, quoteLength).replace(/[\uD800-\uDBFF]$/, "");
-    if (!draftQuotes.some(item => item.text === text)) {
+    const trimmed = { ...quote, text };
+    const key = quoteKey(trimmed);
+    if (!draftQuotes.some(item => quoteKey(item) === key)) {
       if (draftQuotes.length >= quoteLimit) {
         notify({ title: `You can add up to ${quoteLimit} quotes per message.` });
         return;
       }
       if (text.length < quote.text.length) notify({ title: "Quote shortened to 4,000 characters." });
-      setQuoteDrafts(state => ({ ...state, [current.id]: [...draftQuotes, { ...quote, text }] }));
+      setQuoteDrafts(state => ({ ...state, [current.id]: [...draftQuotes, trimmed] }));
     }
     document.querySelector<HTMLTextAreaElement>(".composer textarea")?.focus();
   }

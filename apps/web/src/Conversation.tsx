@@ -945,7 +945,7 @@ const TurnItem = memo(function TurnItem({ turn, pending, sessionNumber, multiSes
       {dividerLabel && <div className="session-divider" data-provider={turn.provider} role="separator" aria-label={dividerLabel}>
         <span><ProviderMark provider={turn.provider} small />{dividerLabel}</span>
       </div>}
-      <div className="message-user">
+      <div className="message-user" data-quote-field="prompt">
         {(!!attachmentImages.length || !!attachmentFiles.length) &&
           <div className="message-attachments" role="group" aria-label="Attachments">
             {attachmentImages.map(({ key, src, name, loading, attachmentId }, index) => (
@@ -1019,8 +1019,8 @@ const TurnItem = memo(function TurnItem({ turn, pending, sessionNumber, multiSes
             </Collapsible>
           )}
           {turnReplySections(turn).map(({ answer, steer }, index) => <Fragment key={index}>
-            {answer.trim() && <div className="markdown"><ReplyMarkdown streaming={turn.status === "running"} components={replyComponents} prefix={`answer-${turn.id}-${index}-`} text={answer} /></div>}
-            {steer && <div className="steered-message">
+            {answer.trim() && <div className="markdown" data-quote-field="answer"><ReplyMarkdown streaming={turn.status === "running"} components={replyComponents} prefix={`answer-${turn.id}-${index}-`} text={answer} /></div>}
+            {steer && <div className="steered-message" data-quote-field="steers" data-quote-steer-offset={index}>
               <PromptBubble text={steer.prompt} renderFile={renderFile} searchQuery={searchQuery} pauseAutoScroll={pauseAutoScroll} />
               <div className="user-meta"><span>Steered ·</span>
                 <time dateTime={new Date(steer.createdAt).toISOString()}>{clock.format(steer.createdAt)}</time>

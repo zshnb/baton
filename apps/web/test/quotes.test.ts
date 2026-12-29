@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { routePrompt } from "../src/mentions.ts";
-import { promptTitle, splitPrompt, withQuotes } from "../src/quotes.ts";
+import { promptTitle, quoteKey, splitPrompt, withQuotes } from "../src/quotes.ts";
 
 const quote = { turnId: "one", source: "You", text: "First\n\n> second" };
 
@@ -24,4 +24,21 @@ test("only parse complete leading blocks and preserve unquoted prompts", () => {
 
 test("code quotes use fences longer than embedded backticks", () => {
   assert.equal(withQuotes("", [{ ...quote, language: "", text: "```" }]), "> ````\n> ```\n> ````");
+});
+
+test("send history locations with quotes while preserving the displayed excerpts", () => {
+  const turnId = "12345678-1234-4234-8234-123456789abc";
+  const original = { ...quote, turnId, location: { field: "prompt" as const } };
+  const response = { ...original, location: { field: "answer" as const }, language: "ts" };
+  const steer = { ...original, location: { field: "steers" as const, steerOffset: 1 } };
+  const prompt = withQuotes("Explain", [original, response, steer]);
+  assert.match(prompt, /> \[Baton quote source: baton_history\.get_turns\([^\n]+\)\]\n/);
+  assert.deepEqual([...prompt.matchAll(/baton_history\.get_turns\(([^\n]+)\)/g)].map(([, args]) => JSON.parse(args)), [
+    { turn_id: turnId, fields: ["prompt"] },
+    { turn_id: turnId, fields: ["answer"] },
+    { turn_id: turnId, fields: ["steers"], steer_offset: 1 },
+  ]);
+  assert.deepEqual(splitPrompt(prompt), { quotes: [quote.text, `\`\`\`ts\n${quote.text}\n\`\`\``, quote.text], body: "Explain" });
+  assert.equal(promptTitle(withQuotes("", [original]), 0), "First > second");
+  assert.notEqual(quoteKey(original), quoteKey(steer));
 });

@@ -924,7 +924,7 @@ export function createApi(options: {
       const handoffNotice = await buildHandoffNotice(project.path, previous, unseen, seen, { freshSession });
       run.signal.signal.throwIfAborted();
       entry.history.bind({
-        projectPath: project.path, turns: previous, unseen,
+        projectPath: project.path, turns: previous, branchTurns: [...chain, turn], unseen,
         // These providers can run text-only models that omit MCP image blocks.
         stageImages: input.provider === "deepseek" || input.provider === "pi",
         onRead(label) {

@@ -77,13 +77,16 @@ test("history MCP authenticates, isolates active branches, pages content and ret
   const answer = "\\\"\n😀".repeat(20_000);
   const ancestor = {
     ...turn("A phrase from the first turn"), baseCheckpoint: base, afterCheckpoint: middle, answer,
-    steers: [{ id: randomUUID(), prompt: "literal [needle]", createdAt: 2 }],
+    steers: [{ id: randomUUID(), prompt: "literal [needle]", createdAt: 2 },
+      { id: randomUUID(), prompt: "Follow-up clarification", createdAt: 3 }],
     attachments, assistantImages: [{ id: imageId, name: "reply.png", mimeType: "image/png" as const }],
   };
-  const selected = { ...turn("Selected variant"), parentId: ancestor.id, baseCheckpoint: middle, afterCheckpoint: tip };
+  const interrupted = { ...turn("Interrupted request"), parentId: ancestor.id, status: "interrupted" as const };
+  const selected = { ...turn("Selected variant"), parentId: interrupted.id, baseCheckpoint: middle, afterCheckpoint: tip };
+  const active = { ...turn("Active request"), parentId: selected.id, status: "running" as const, completedAt: null };
   const sibling = { ...turn("Sibling only"), parentId: ancestor.id };
   const turns = [ancestor, selected];
-  first.bind({ projectPath: project.path, turns, unseen: [2] });
+  first.bind({ projectPath: project.path, turns, branchTurns: [ancestor, interrupted, selected, active], unseen: [2] });
   second.bind({ projectPath: project.path, turns: [sibling], unseen: [1] });
   const notice = await buildHandoffNotice(project.path, turns, [2], 1);
   assert.match(notice!, /Since your turn #1.*#2/);
@@ -96,13 +99,24 @@ test("history MCP authenticates, isolates active branches, pages content and ret
   assert.equal((await call("list_turns", {}, second.config.token)).data.turns[0].turn_id, sibling.id);
   assert.equal((await call("get_turns", { turns: [3] })).isError, true);
   assert.equal((await call("get_turns", { turns: [1], fields: ["activities"] })).isError, true);
+  assert.equal((await call("get_turns", { turn_id: sibling.id, fields: ["prompt"] })).isError, true);
+  assert.equal((await call("get_turns", { turn_id: ancestor.id, turns: [1] })).isError, true);
+  for (const turn of [interrupted, active]) {
+    const { data } = await call("get_turns", { turn_id: turn.id, fields: ["prompt"] });
+    assert.equal(data.turns[0].turn_id, turn.id);
+    assert.equal(data.turns[0].prompt, turn.prompt);
+    assert.equal(data.turns[0].turn, undefined);
+  }
+  const { data: steer } = await call("get_turns", { turn_id: ancestor.id, fields: ["steers"], steer_offset: 1 });
+  assert.equal(steer.turns[0].steers[0].prompt, "Follow-up clarification");
   assert.equal((await call("search_turns", { query: "Sibling only" })).data.matches.length, 0);
   assert.equal((await call("search_turns", { query: "[needle]", scope: ["steers"] })).data.matches[0].turn, 1);
   let restored = "";
   let offset: number | undefined = 0;
   do {
-    const { data } = await call("get_turns", { turns: [1], fields: ["answer"], char_offset: offset, max_chars_per_field: 40_000 });
+    const { data } = await call("get_turns", { turn_id: ancestor.id, fields: ["answer"], char_offset: offset, max_chars_per_field: 40_000 });
     const entry = data.turns[0];
+    assert.equal(entry.turn, 1);
     assert.ok(entry.answer.length);
     restored += entry.answer;
     offset = entry.next_char_offset;
