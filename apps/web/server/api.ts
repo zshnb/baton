@@ -19,7 +19,7 @@ import { ProjectFileSearch } from "./file-search.ts";
 import { currentBranch, changesBetween, checkpointTree, deleteCheckpoints, deleteThreadCheckpoints, gitCheckouts, locateProject, restoreCheckpoint, saveCheckpoint, saveSafetyCheckpoint, scratchProject, snapshot } from "./git.ts";
 import { buildHandoffNotice, HistoryMcpServer, type HistoryLease } from "./history-mcp.ts";
 import { loadThreadImage, sendImageResponse, sniffDisplayImageType } from "./images.ts";
-import { externalLink, openProjectFile, openProjectFolder, resolveProjectFile, resolveWorkspaceFile, revealProjectFile } from "./links.ts";
+import { externalLink, openProjectFile, openProjectFolder, resolveLocalFile, resolveProjectFile, revealProjectFile } from "./links.ts";
 import { configuredDriver, defaultProviderSettings, modelVisibility, providerConfig, providerConnection, providerDirectory, providerId, providerProfile } from "./providers.ts";
 import { SkillSearch } from "./skills.ts";
 import { Store, type StoredAttachment, type StoredImage } from "./store.ts";
@@ -239,6 +239,8 @@ export function createApi(options: {
   desktop?: boolean;
   onActiveTurnsChanged?: (count: number) => void;
   openUrl?: (url: string) => void | Promise<void>;
+  openFile?: (file: string) => void | Promise<void>;
+  revealFile?: (file: string) => void | Promise<void>;
 } = {}) {
   const directory = options.directory ?? process.env.BATON_DATA_DIR ?? join(homedir(), ".baton");
   const store = new Store(directory);
@@ -1343,10 +1345,10 @@ export function createApi(options: {
           ]),
         }).parse(data);
         const { project } = projectsThread(threadId);
-        const resolved = "path" in file ? await resolveWorkspaceFile(project.path, file.path)
+        const resolved = "path" in file ? await resolveLocalFile(file.path, project.path)
           : await resolveProjectFile(project.path, file.href);
-        if (!resolved) throw new HttpError(404, "Could not find this file in the project.");
-        try { await revealProjectFile(resolved); }
+        if (!resolved) throw new HttpError(404, "Could not find this file.");
+        try { await (options.revealFile ?? revealProjectFile)(resolved); }
         catch { throw new HttpError(502, "Could not show this file in Finder."); }
         return json(res, {});
       }
@@ -1366,12 +1368,12 @@ export function createApi(options: {
         if (target && options.openUrl) {
           try { await options.openUrl(target); }
           catch { throw new HttpError(502, "Could not open this link."); }
-        } else if ((projectId || threadId) && isProjectFileLink(href)) {
-          const project = threadId ? store.workspaceForThread(threadId) : store.project(projectId!);
-          const file = project && await resolveProjectFile(project.path, href);
-          if (!file) throw new HttpError(404, "Could not find this file in the project.");
-          try { await openProjectFile(file); }
-          catch { throw new HttpError(502, "Could not open this project file."); }
+        } else if (isProjectFileLink(href)) {
+          const project = threadId ? store.workspaceForThread(threadId) : projectId ? store.project(projectId) : undefined;
+          const file = await resolveProjectFile(project?.path, href);
+          if (!file) throw new HttpError(404, "Could not find this file.");
+          try { await (options.openFile ?? openProjectFile)(file); }
+          catch { throw new HttpError(502, "Could not open this file."); }
         } else {
           throw new HttpError(400, "This link cannot be opened in Baton.");
         }

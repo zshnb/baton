@@ -41,14 +41,13 @@ function FileGlyph({ name, size = 16 }: { name: string; size?: number }) {
 
 export type FileLocation = { path: string; line?: string };
 
-export function FileChip({ file, href, threadId, workspacePath, showDirectory, deleted, inProject = true, previewImage, viewDiff, findViewDiff }: {
+export function FileChip({ file, href, threadId, workspacePath, showDirectory, deleted, previewImage, viewDiff, findViewDiff }: {
   file: FileLocation;
   href?: string;
   threadId: string;
   workspacePath?: string;
   showDirectory?: boolean;
   deleted?: boolean;
-  inProject?: boolean;
   previewImage?: () => void;
   viewDiff?: () => void;
   findViewDiff?: () => (() => void) | undefined;
@@ -58,7 +57,7 @@ export function FileChip({ file, href, threadId, workspacePath, showDirectory, d
   const name = displayPath.split("/").at(-1) || displayPath;
   const destination = href ?? projectFileHref(path);
   const contents = <><FileGlyph name={name} size={15} /><span className="file-chip-name">{showDirectory ? displayPath : name}</span></>;
-  return <FileContextMenu threadId={threadId} workspacePath={workspacePath} deleted={deleted} inProject={inProject}
+  return <FileContextMenu threadId={threadId} workspacePath={workspacePath} deleted={deleted}
     file={href ? { href } : { path }} tooltip={displayPath + (line ? ":" + line : "")}
     previewImage={previewImage} viewDiff={viewDiff} findViewDiff={findViewDiff}>
     {deleted

@@ -18,10 +18,29 @@ import type { LoginState, Opened, Provider, ProviderSettings, ProvidersResponse,
 
 const exec = promisify(execFile);
 
-test("desktop opens local preview links in the browser and keeps the Baton service private", async () => {
+test("desktop opens local preview links and local files at any path while keeping the Baton service private", async () => {
   const directory = await mkdtemp(join(tmpdir(), "baton-open-link-"));
+  const workspace = join(directory, "workspace");
+  const outsideDir = join(directory, "outside");
+  const insideFile = join(workspace, "notes.txt");
+  const outsideFile = join(outsideDir, "转写文稿.txt");
+  await mkdir(workspace);
+  await mkdir(outsideDir);
+  await writeFile(insideFile, "inside");
+  await writeFile(outsideFile, "outside");
   const opened: string[] = [];
-  const service = createApi({ directory, desktop: true, openUrl: (url) => { opened.push(url); } });
+  const openedFiles: string[] = [];
+  const revealedFiles: string[] = [];
+  const service = createApi({
+    directory: join(directory, "data"),
+    desktop: true,
+    openUrl: (url) => { opened.push(url); },
+    openFile: (file) => { openedFiles.push(file); },
+    revealFile: (file) => { revealedFiles.push(file); },
+  });
+  const store = new Store(join(directory, "data"));
+  const { thread } = store.openProject({ name: "Workspace", path: await realpath(workspace), branch: "main" });
+  store.close();
   const server = createServer((req, res) => service.handle(req, res, () => { res.writeHead(404).end(); }));
   try {
     server.listen(0, "127.0.0.1");
@@ -31,9 +50,13 @@ test("desktop opens local preview links in the browser and keeps the Baton servi
     const origin = `http://127.0.0.1:${address.port}`;
     const previewPort = address.port === 8784 ? 8785 : 8784;
     const preview = `http://127.0.0.1:${previewPort}/#cli=http%3A%2F%2F127.0.0.1%3A50012%2F__sim%2Fsession%2Fdemo%2F&scene=feed`;
-    const openLink = (href: string, from = origin) => fetch(`${origin}/api/open-link`, {
+    const openLink = (href: string, from = origin, threadId?: string) => fetch(`${origin}/api/open-link`, {
       method: "POST", headers: { "Content-Type": "application/json", "X-Baton": "1", Origin: from },
-      body: JSON.stringify({ href }),
+      body: JSON.stringify({ href, ...(threadId ? { threadId } : {}) }),
+    });
+    const revealFile = (file: { path: string } | { href: string }, from = origin) => fetch(`${origin}/api/reveal-file`, {
+      method: "POST", headers: { "Content-Type": "application/json", "X-Baton": "1", Origin: from },
+      body: JSON.stringify({ threadId: thread.id, file }),
     });
 
     for (const href of [preview, `http://localhost:${previewPort}/`, `http://[::1]:${previewPort}/`]) {
@@ -44,7 +67,16 @@ test("desktop opens local preview links in the browser and keeps the Baton servi
     }
     assert.equal((await openLink("javascript:123")).status, 400);
     assert.equal((await openLink(preview, "http://example.test")).status, 403);
+    assert.equal((await openLink("notes.txt", origin, thread.id)).status, 200);
+    assert.equal((await openLink(outsideFile, origin, thread.id)).status, 200);
+    assert.equal((await openLink(outsideFile)).status, 200);
+    assert.equal((await openLink(outsideDir, origin, thread.id)).status, 404);
+    assert.equal((await revealFile({ path: outsideFile })).status, 200);
+    assert.equal((await revealFile({ href: outsideFile })).status, 200);
+    assert.equal((await revealFile({ path: outsideDir })).status, 404);
     assert.deepEqual(opened, [preview, `http://localhost:${previewPort}/`, `http://[::1]:${previewPort}/`]);
+    assert.deepEqual(openedFiles, [await realpath(insideFile), await realpath(outsideFile), await realpath(outsideFile)]);
+    assert.deepEqual(revealedFiles, [await realpath(outsideFile), await realpath(outsideFile)]);
   } finally {
     await new Promise<void>((resolve) => server.close(() => resolve()));
     await service.close();

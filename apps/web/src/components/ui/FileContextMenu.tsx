@@ -7,13 +7,12 @@ import { projectFileHref, projectFileLocation, relativeProjectPath } from "../..
 import { Tooltip } from "./Controls.tsx";
 import { useCopy, useNotify } from "./Feedback.tsx";
 
-export function FileContextMenu({ threadId, file, workspacePath, tooltip, deleted, inProject = true, previewImage, viewDiff, findViewDiff, children }: {
+export function FileContextMenu({ threadId, file, workspacePath, tooltip, deleted, previewImage, viewDiff, findViewDiff, children }: {
   threadId: string;
   file: { path: string } | { href: string };
   workspacePath?: string;
   tooltip?: string;
   deleted?: boolean;
-  inProject?: boolean;
   previewImage?: () => void;
   viewDiff?: () => void;
   findViewDiff?: () => (() => void) | undefined;
@@ -48,10 +47,10 @@ export function FileContextMenu({ threadId, file, workspacePath, tooltip, delete
           {previewImage && !deleted && <ContextMenu.Item className="file-menu-item" onClick={previewImage}>
             <Eye size={15} aria-hidden="true" /> Preview image
           </ContextMenu.Item>}
-          {desktop && inProject && !deleted && <ContextMenu.Item className="file-menu-item" onClick={() => run("open")}>
+          {desktop && !deleted && <ContextMenu.Item className="file-menu-item" onClick={() => run("open")}>
             <ExternalLink size={15} aria-hidden="true" /> Open file
           </ContextMenu.Item>}
-          {finder && inProject && !deleted && <ContextMenu.Item className="file-menu-item" onClick={() => run("reveal")}>
+          {finder && !deleted && <ContextMenu.Item className="file-menu-item" onClick={() => run("reveal")}>
             <FolderOpen size={15} aria-hidden="true" /> Show in Finder
           </ContextMenu.Item>}
           <ContextMenu.Item className="file-menu-item" onClick={() => void copy(copyPath, "Path copied")}>

@@ -1,6 +1,7 @@
 import { execFile } from "node:child_process";
 import { realpath, stat } from "node:fs/promises";
-import { extname, isAbsolute, relative, resolve, sep } from "node:path";
+import { homedir } from "node:os";
+import { extname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 
@@ -40,15 +41,45 @@ export async function resolveWorkspaceFile(root: string, path: string): Promise<
   } catch { /* The candidate may have been removed since the file listing was built. */ }
 }
 
-export async function resolveProjectFile(projectPath: string, href: string): Promise<string | undefined> {
+function expandHomePath(path: string): string {
+  return path.startsWith("~/") ? join(homedir(), path.slice(2)) : path;
+}
+
+async function resolveTargetPath(path: string, projectPath?: string, allowHomeExpansion = true): Promise<string | undefined> {
+  if (!path || path.includes("\0")) return;
+  const candidate = allowHomeExpansion ? expandHomePath(path) : path;
+  if (isAbsolute(candidate)) return resolve(candidate);
+  if (!projectPath) return;
+  return resolve(await realpath(projectPath), candidate);
+}
+
+export async function resolveLocalFile(filePath: string, projectPath?: string): Promise<string | undefined> {
   try {
-    const path = /^file:\/\//i.test(href)
-      ? fileURLToPath(new URL(href))
-      : decodeURIComponent(href.split(/[?#]/, 1)[0]);
-    const root = await realpath(projectPath);
-    const target = resolve(root, path);
+    const target = await resolveTargetPath(filePath, projectPath);
+    if (!target) return;
+    const file = await realpath(target);
+    if ((await stat(file)).isFile()) return file;
+  } catch { /* The candidate does not resolve to an accessible local file. */ }
+}
+
+export async function resolveProjectFile(projectPath: string | undefined, href: string): Promise<string | undefined> {
+  try {
+    let path: string;
+    let allowHomeExpansion = true;
+    if (/^file:\/\//i.test(href)) {
+      const url = new URL(href);
+      if (url.hostname && url.hostname.toLowerCase() !== "localhost") return;
+      path = fileURLToPath(url);
+      allowHomeExpansion = false;
+    } else {
+      const stripped = href.split(/[?#]/, 1)[0];
+      try { path = decodeURIComponent(stripped); }
+      catch { path = stripped; }
+    }
+    const target = await resolveTargetPath(path, projectPath, allowHomeExpansion);
+    if (!target) return;
     const file = await realpath(target).catch(() => realpath(target.replace(/:\d+(?::\d+)?$/, "")));
-    return await fileInsideProject(root, file);
+    if ((await stat(file)).isFile()) return file;
   } catch { /* The link does not resolve to an accessible file. */ }
 }
 

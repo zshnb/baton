@@ -161,7 +161,7 @@ function buildLocalViewerImage(options: {
     alt: options.alt || options.title,
     mimeType: imageMimeTypeForName(displayPath),
     copyPath: displayPath,
-    ...(inProject ? { projectFile: { threadId: options.threadId, path: displayPath } } : {}),
+    projectFile: { threadId: options.threadId, path: displayPath },
   };
 }
 
@@ -411,7 +411,7 @@ function MarkdownImage({ src, alt, title, threadId, turnId, workspacePath, regis
     </span>;
     return <span className="markdown-image">
       {kind === "local"
-        ? <FileContextMenu threadId={threadId} workspacePath={workspacePath} inProject={inProject}
+        ? <FileContextMenu threadId={threadId} workspacePath={workspacePath}
           file={{ path: displayPath }} findViewDiff={inProject ? () => findViewDiff(displayPath) : undefined}>
           {fallback}
         </FileContextMenu>
@@ -442,7 +442,7 @@ function MarkdownImage({ src, alt, title, threadId, turnId, workspacePath, regis
       <span>{label}</span>
     </span>}
     {kind === "local"
-      ? <FileContextMenu threadId={threadId} workspacePath={workspacePath} inProject={inProject}
+      ? <FileContextMenu threadId={threadId} workspacePath={workspacePath}
         file={{ path: displayPath }} previewImage={() => openGallery(galleryKey, viewer)}
         findViewDiff={inProject ? () => findViewDiff(displayPath) : undefined}>
         {trigger}
@@ -904,7 +904,7 @@ const TurnItem = memo(function TurnItem({ turn, pending, sessionNumber, multiSes
       })
       : undefined;
     return <FileChip file={file} href={href} threadId={threadId} workspacePath={workspacePath} deleted={deleted}
-      inProject={inProject} showDirectory={showDirectory || !!sameName} previewImage={previewImage}
+      showDirectory={showDirectory || !!sameName} previewImage={previewImage}
       viewDiff={changed ? () => showDiff(id, path) : undefined}
       findViewDiff={inProject ? () => {
         const target = findChangedTurn(path, gitBranch);

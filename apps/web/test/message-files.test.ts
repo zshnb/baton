@@ -23,6 +23,7 @@ test("preserves link line ranges and literal path punctuation", () => {
   assert.deepEqual(projectFileLocation("file:///repo/Read%20Me.md#L8-L12"), { path: "/repo/Read Me.md", line: "8-12" });
   assert.deepEqual(projectFileLocation("src/main.ts:42:8"), { path: "src/main.ts", line: "42:8" });
   assert.deepEqual(projectFileLocation(projectFileHref("src/a#b:8")), { path: "./src/a#b:8", line: undefined });
+  assert.equal(projectFileHref("~/Downloads/note.txt"), "~/Downloads/note.txt");
   assert.equal(relativeProjectPath("/repo/src/main.ts", "/repo"), "src/main.ts");
   assert.equal(relativeProjectPath("/repo-other/src/main.ts", "/repo"), "/repo-other/src/main.ts");
 });

@@ -6,7 +6,7 @@ export function isProjectFileLink(href: string): boolean {
 
 export function projectFileHref(path: string): string {
   const encoded = path.replace(/^\/+/, "/").split("/").map(encodeURIComponent).join("/");
-  return path.startsWith("/") ? encoded : "./" + encoded;
+  return path.startsWith("/") || path.startsWith("~/") ? encoded : "./" + encoded;
 }
 
 export function projectFileLocation(href: string) {

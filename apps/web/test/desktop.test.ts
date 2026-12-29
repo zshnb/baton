@@ -119,7 +119,7 @@ test("the desktop service gates requests, checks updates, persists appearance an
       assert.equal((await reveal({ path: "missing.txt" }, false)).status, 403);
       assert.equal((await reveal({ path: "missing.txt" })).status, 404);
       assert.equal((await reveal({ href: "https://example.com" })).status, 400);
-      assert.equal((await reveal({ path: join(root, "web", "index.html") })).status, 404);
+      assert.equal((await reveal({ path: join(root, "web") })).status, 404);
     });
     await run(async (_, prefix, theme) => {
       assert.equal(theme, "dark");
