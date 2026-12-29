@@ -81,3 +81,27 @@ export function isTransparentImage(nameOrMime?: string): boolean {
   const fromName = imageMimeTypeForName(nameOrMime);
   return fromName ? transparentImageTypes.has(fromName) : true;
 }
+
+export function viewerPanBounds(
+  natural: { width: number; height: number },
+  stage: { width: number; height: number },
+  scale: number,
+  padding = 32,
+): { x: number; y: number } {
+  const renderedWidth = Math.max(1, Math.round(natural.width * scale));
+  const renderedHeight = Math.max(1, Math.round(natural.height * scale));
+  return {
+    x: Math.max(0, (renderedWidth - Math.max(0, stage.width - padding)) / 2),
+    y: Math.max(0, (renderedHeight - Math.max(0, stage.height - padding)) / 2),
+  };
+}
+
+export function clampViewerPan(
+  pan: { x: number; y: number },
+  bounds: { x: number; y: number },
+): { x: number; y: number } {
+  return {
+    x: Math.min(bounds.x, Math.max(-bounds.x, pan.x)),
+    y: Math.min(bounds.y, Math.max(-bounds.y, pan.y)),
+  };
+}

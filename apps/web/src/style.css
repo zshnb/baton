@@ -976,9 +976,10 @@ a.file-attachment:hover { background: var(--hover); }
   width: 120px; min-width: 0; max-width: 100%; border: 0; padding: 0;
   border-radius: 14px; background: transparent; cursor: zoom-in;
 }
-.image-dialog {
+.ui-dialog.image-dialog {
   width: min(94vw, 1180px); height: min(88dvh, 860px); max-width: 94vw; max-height: 90dvh;
-  padding: 0; overflow: hidden; display: grid; grid-template-rows: auto minmax(0, 1fr) auto;
+  padding: 0; overflow: hidden; display: grid;
+  grid-template-columns: minmax(0, 1fr); grid-template-rows: auto minmax(0, 1fr) auto;
 }
 .image-viewer-bar {
   display: flex; align-items: center; justify-content: space-between; gap: 10px; min-width: 0;
@@ -1002,7 +1003,8 @@ a.file-attachment:hover { background: var(--hover); }
 .image-zoom-pill { min-height: 26px; padding: 0 7px; font: 550 11.5px var(--mono); color: var(--muted); }
 .image-tool-active { background: var(--accent-soft); color: var(--accent); }
 .image-viewer-stage {
-  position: relative; display: grid; place-items: center; min-width: 0; min-height: 0;
+  position: relative; display: grid; grid-template-columns: minmax(0, 1fr); grid-template-rows: minmax(0, 1fr);
+  place-items: center; min-width: 0; min-height: 0;
   overflow: hidden; padding: 16px; background: var(--canvas); user-select: none;
 }
 .image-viewer-stage.pannable { cursor: grab; touch-action: none; }
@@ -1013,7 +1015,9 @@ a.file-attachment:hover { background: var(--hover); }
   background-size: 16px 16px;
 }
 .image-viewer-media { display: block; max-width: none; max-height: none; border-radius: 4px; }
-.image-viewer-media.fit { max-width: 100%; max-height: 100%; width: auto; height: auto; object-fit: contain; }
+.image-viewer-media.fit {
+  min-width: 0; min-height: 0; max-width: 100%; max-height: 100%; width: auto; height: auto; object-fit: contain;
+}
 .image-viewer-media.manual-sized {
   width: var(--viewer-w); height: var(--viewer-h);
   transform: translate3d(var(--viewer-x, 0px), var(--viewer-y, 0px), 0);

@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { once } from "node:events";
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdtemp, readFile, rm } from "node:fs/promises";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -8,6 +8,7 @@ import { test } from "node:test";
 import { AntigravityDriver, ClaudeDriver, CodexDriver, DeepSeekDriver, PiDriver } from "@baton/harness";
 import { createApi } from "../server/api.ts";
 import { Store } from "../server/store.ts";
+import { clampViewerPan, viewerPanBounds } from "../src/images.ts";
 import type { Opened, StreamMessage, Turn } from "../src/types.ts";
 
 const screenshot = {
@@ -179,3 +180,27 @@ for (const provider of ["codex", "antigravity", "deepseek"] as const) {
     } finally { reopened.close(); }
   });
 }
+
+test("image viewer clamps pan bounds to keep images reachable and re-centered when zoomed out", () => {
+  const stage = { width: 1178, height: 667 };
+  const bounds = viewerPanBounds({ width: 2400, height: 1600 }, stage, 1);
+  assert.deepEqual(bounds, { x: 627, y: 482.5 });
+  assert.deepEqual(clampViewerPan({ x: 900, y: -900 }, bounds), { x: 627, y: -482.5 });
+  assert.deepEqual(clampViewerPan({ x: -120, y: 80 }, bounds), { x: -120, y: 80 });
+
+  const fittedBounds = viewerPanBounds({ width: 2400, height: 1600 }, stage, 0.25);
+  assert.deepEqual(fittedBounds, { x: 0, y: 0 });
+  assert.deepEqual(clampViewerPan({ x: 400, y: 300 }, fittedBounds), { x: 0, y: 0 });
+});
+
+test("image viewer stage constrains grid tracks so fit-mode images are not clipped", async () => {
+  const css = await readFile(new URL("../src/style.css", import.meta.url), "utf8");
+  const stageRule = css.match(/\.image-viewer-stage\s*\{[^}]+\}/)?.[0] ?? "";
+  assert.match(stageRule, /grid-template-columns:\s*minmax\(0,\s*1fr\)/);
+  assert.match(stageRule, /grid-template-rows:\s*minmax\(0,\s*1fr\)/);
+  const fitRule = css.match(/\.image-viewer-media\.fit\s*\{[^}]+\}/)?.[0] ?? "";
+  assert.match(fitRule, /min-width:\s*0/);
+  assert.match(fitRule, /min-height:\s*0/);
+  const dialogRule = css.match(/\.ui-dialog\.image-dialog\s*\{[^}]+\}/)?.[0] ?? "";
+  assert.match(dialogRule, /overflow:\s*hidden/);
+});

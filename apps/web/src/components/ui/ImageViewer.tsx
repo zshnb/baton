@@ -5,7 +5,7 @@ import {
   Grid2x2, ImageOff, LoaderCircle, RotateCw, X, ZoomIn, ZoomOut,
 } from "lucide-react";
 import { api } from "../../client.ts";
-import { isTransparentImage } from "../../images.ts";
+import { clampViewerPan, isTransparentImage, viewerPanBounds } from "../../images.ts";
 import { projectFileHref } from "../../links.ts";
 import { Button, IconButton, Tooltip } from "./Controls.tsx";
 import { useCopy, useNotify } from "./Feedback.tsx";
@@ -116,7 +116,7 @@ export function ImageViewer({ items, initialIndex = 0, close }: {
   }, []);
 
   const fitScale = natural && stageSize && natural.width > 0 && natural.height > 0
-    ? Math.min(1, Math.max(0.05, Math.min(
+    ? Math.min(1, Math.max(0.01, Math.min(
       Math.max(40, stageSize.width - 32) / natural.width,
       Math.max(40, stageSize.height - 32) / natural.height,
     )))
@@ -196,24 +196,28 @@ export function ImageViewer({ items, initialIndex = 0, close }: {
   if (!current) return null;
 
   const canCopyRaster = status === "loaded" && !current.externalUrl && !isSvgImage(current);
-  const canPan = status === "loaded" && (zoomMode === "manual" && (
-    !natural || !stageSize
-    || natural.width * scale > stageSize.width - 16
-    || natural.height * scale > stageSize.height - 16
-  ));
+  const panBounds = zoomMode === "manual" && natural && stageSize && natural.width > 0 && natural.height > 0
+    ? viewerPanBounds(natural, stageSize, scale)
+    : null;
+  const effectivePan = panBounds
+    ? clampViewerPan(pan, panBounds)
+    : zoomMode === "manual" && scale > 1 ? pan : { x: 0, y: 0 };
+  const canPan = status === "loaded" && zoomMode === "manual" && (
+    panBounds ? (panBounds.x > 0 || panBounds.y > 0) : scale > 1
+  );
 
   const mediaStyle: CSSProperties | undefined = zoomMode === "manual"
     ? natural && natural.width > 0 && natural.height > 0
       ? {
         "--viewer-w": `${Math.max(1, Math.round(natural.width * scale))}px`,
         "--viewer-h": `${Math.max(1, Math.round(natural.height * scale))}px`,
-        "--viewer-x": `${pan.x}px`,
-        "--viewer-y": `${pan.y}px`,
+        "--viewer-x": `${effectivePan.x}px`,
+        "--viewer-y": `${effectivePan.y}px`,
       } as CSSProperties
       : {
         "--viewer-scale": String(scale),
-        "--viewer-x": `${pan.x}px`,
-        "--viewer-y": `${pan.y}px`,
+        "--viewer-x": `${effectivePan.x}px`,
+        "--viewer-y": `${effectivePan.y}px`,
       } as CSSProperties
     : undefined;
 
@@ -341,13 +345,20 @@ export function ImageViewer({ items, initialIndex = 0, close }: {
         onPointerDown={(event) => {
           if (!canPan || event.button !== 0 || (event.target instanceof Element && event.target.closest("button"))) return;
           event.currentTarget.setPointerCapture(event.pointerId);
-          dragRef.current = { pointerId: event.pointerId, startX: event.clientX, startY: event.clientY, originX: pan.x, originY: pan.y };
+          dragRef.current = {
+            pointerId: event.pointerId,
+            startX: event.clientX,
+            startY: event.clientY,
+            originX: effectivePan.x,
+            originY: effectivePan.y,
+          };
           setDragging(true);
         }}
         onPointerMove={(event) => {
           const drag = dragRef.current;
           if (!drag || drag.pointerId !== event.pointerId) return;
-          setPan({ x: drag.originX + (event.clientX - drag.startX), y: drag.originY + (event.clientY - drag.startY) });
+          const next = { x: drag.originX + (event.clientX - drag.startX), y: drag.originY + (event.clientY - drag.startY) };
+          setPan(panBounds ? clampViewerPan(next, panBounds) : next);
         }}
         onPointerUp={(event) => {
           if (dragRef.current?.pointerId === event.pointerId) {
