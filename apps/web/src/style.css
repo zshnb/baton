@@ -1281,11 +1281,8 @@ a.file-attachment:hover { background: var(--hover); }
 }
 .outline-list small { flex: none; min-width: 2ch; color: var(--quiet); font-variant-numeric: tabular-nums; }
 .outline-list button[aria-current] { background: var(--accent-soft); box-shadow: inset 3px 0 var(--accent); }
-.outline-list button:hover, .draft-quotes button:hover { background: var(--hover); }
+.outline-list button:hover { background: var(--hover); }
 .outline-list span { min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-.draft-quotes span {
-  display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow: hidden; overflow-wrap: anywhere;
-}
 @container (width < 720px) { .conversation-outline { display: none; } }
 @container (width >= 850px) {
   .app[data-conversation-width="standard"] .conversation-outline { inset-inline-start: 10px; }
@@ -1300,16 +1297,25 @@ a.file-attachment:hover { background: var(--hover); }
   height: 30px; width: 84px; border-radius: 16px; gap: 6px; font-size: 13px; font-weight: 550;
 }
 .selection-quote:hover { color: var(--accent); border-color: var(--accent-border); }
-.draft-quotes { list-style: none; margin: 10px 12px 0; padding: 0; max-height: 112px; overflow: auto; }
-.draft-quotes li, .prompt-quote {
+.draft-quotes {
+  list-style: none; display: grid; gap: 8px; margin: 10px 12px 0; padding: 0;
+  max-height: min(42dvh, 340px); overflow: auto; overscroll-behavior: contain;
+}
+.draft-quotes li { min-width: 0; border: 1px solid var(--line); border-radius: var(--r-md); }
+.draft-quotes li:focus-within { border-color: var(--accent-border); }
+.draft-quote-preview, .prompt-quote {
   border-inline-start: 3px solid var(--accent); background: var(--accent-soft); border-radius: 5px;
   font-size: 13px; line-height: 1.45;
 }
-.draft-quotes li { display: flex; align-items: center; padding-right: 4px; }
-.draft-quotes li + li { margin-top: 5px; }
-.draft-quotes li > button:first-child {
+.draft-quote-preview { display: flex; align-items: center; padding-inline-end: 4px; }
+.draft-quote-preview > button:first-child {
   min-width: 0; flex: 1; padding: 5px 9px; border: 0; background: transparent; text-align: start;
 }
-.draft-quotes li > button:first-child:hover { background: var(--hover); }
-.draft-quotes strong { font-size: 11px; color: var(--muted); }
+.draft-quote-preview > button:first-child:hover { background: var(--hover); }
+.draft-quote-preview strong { font-size: 11px; color: var(--muted); }
+.draft-quote-preview span {
+  display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow: hidden; overflow-wrap: anywhere;
+}
+.composer .quote-reply-input { min-height: 38px; max-height: 120px; padding: 8px 11px; scroll-margin: 6px; }
 .prompt-quote { margin: 0 0 6px; padding: 5px 9px; }
+.prompt-quote-reply { margin: 0 0 10px; padding-inline: 9px; }

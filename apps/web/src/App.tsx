@@ -1,4 +1,4 @@
-import { quoteKey, quoteLength, quoteLimit, withQuotes, type DraftQuote } from "./quotes.ts";
+import { promptSummary, quoteKey, quoteLength, quoteLimit, withQuotes, type DraftQuote } from "./quotes.ts";
 import { memo, useCallback, useEffect, useEffectEvent, lazy, Suspense, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import type { PermissionMode, Quota } from "@baton/harness";
 import { isTauri } from "@tauri-apps/api/core";
@@ -428,6 +428,7 @@ export function App() {
   const hasDraftPrompt = useSyncExternalStore(drafts.subscribe, () => !!routePrompt(drafts.get(current.id).trim()).prompt);
   const quotaProvider = draftProvider ?? model.provider;
   const draftQuotes = quoteDrafts[current.id] ?? [];
+  const hasQuoteReply = draftQuotes.some(({ reply }) => reply?.trim());
   const draftFiles = fileDrafts[current.id] ?? noFiles;
   const setSendError = (value: string) => setSendErrors((state) => ({ ...state, [current.id]: value }));
   const visibleError = error || sendErrors[current.id];
@@ -459,7 +460,7 @@ export function App() {
     ? { mode: "fresh" }
     : selectedNativeSession ? { mode: "session", id: selectedNativeSession.id } : undefined;
   const contextTurn = resolveContextTurn(displayedTurns, quotaProvider, projectedSessions, selectedNativeSession);
-  const canSteerDraft = !!(run?.steerable && hasDraftPrompt && !draftFiles.length && !effectiveSessionTarget
+  const canSteerDraft = !!(run?.steerable && (hasDraftPrompt || hasQuoteReply) && !draftFiles.length && !effectiveSessionTarget
     && !queued.some((job) => job.input.provider === run.provider && (job.input.freshSession || job.input.nativeSessionId))
     && (!draftProvider || draftProvider === run.provider));
   const steerByDefault = queueMode === "steer" && canSteerDraft && (draftProvider ?? model.provider) === run?.provider
@@ -828,7 +829,7 @@ export function App() {
       case "KeyF": if (shift || noThread) return false; setFindOpen(true); break;
       case "KeyL":
         if (shift || noThread) return false;
-        document.querySelector<HTMLTextAreaElement>(".composer textarea")?.focus();
+        document.querySelector<HTMLTextAreaElement>(".composer-message-input")?.focus();
         break;
       case "KeyM": if (!shift || noThread) return false; openModels(); break;
       case "BracketLeft":
@@ -991,21 +992,27 @@ export function App() {
     void runMessage(job, true);
   }
 
-  function addQuote(quote: DraftQuote) {
+  const addQuote = useLatestCallback((quote: DraftQuote) => {
     if (composerLocked) return;
     const text = quote.text.slice(0, quoteLength).replace(/[\uD800-\uDBFF]$/, "");
     const trimmed = { ...quote, text };
     const key = quoteKey(trimmed);
-    if (!draftQuotes.some(item => quoteKey(item) === key)) {
+    const existing = draftQuotes.findIndex(item => quoteKey(item) === key);
+    if (existing < 0) {
       if (draftQuotes.length >= quoteLimit) {
         notify({ title: `You can add up to ${quoteLimit} quotes per message.` });
         return;
       }
       if (text.length < quote.text.length) notify({ title: "Quote shortened to 4,000 characters." });
-      setQuoteDrafts(state => ({ ...state, [current.id]: [...draftQuotes, trimmed] }));
+      setQuoteDrafts(state => ({ ...state, [current.id]: [...(state[current.id] ?? []), trimmed] }));
     }
-    document.querySelector<HTMLTextAreaElement>(".composer textarea")?.focus();
-  }
+    const index = existing < 0 ? draftQuotes.length : existing;
+    requestAnimationFrame(() => {
+      if (selectedThread.current === current.id) {
+        document.querySelectorAll<HTMLTextAreaElement>(".quote-reply-input")[index]?.focus();
+      }
+    });
+  });
 
   function validLength(prompt: string) {
     if (prompt.length <= 25_000) return true;
@@ -1017,7 +1024,8 @@ export function App() {
     const text = retry?.turn.prompt ?? drafts.get(current.id).trim();
     const sentFiles = retry ? [] : fileDraftsRef.current[current.id] ?? [];
     const hasFiles = retry ? !!(retry.turn.images?.length || retry.turn.attachments?.length) : sentFiles.length > 0;
-    if (composerLocked || branchBusy.current || noThread || steering.current.has(current.id) || (!text && !hasFiles)) return;
+    const hasReply = !retry && hasQuoteReply;
+    if (composerLocked || branchBusy.current || noThread || steering.current.has(current.id) || (!text && !hasReply && !hasFiles)) return;
     const waiting = queueRef.current[current.id] ?? [];
     const queueing = inFlight.current.has(current.id) || waiting.length > 0;
     if (retry && queueing) return;
@@ -1048,7 +1056,7 @@ export function App() {
     const selection: ModelSelection = retry ? { provider, model: retry.turn.model } : routedSelection(model, routed);
     const chosen = retry ? undefined : selectedModel(models, selection);
     const modelId = chosen?.id ?? (!retry && models?.[provider].hiddenModelIds?.includes(selection.model) ? "" : selection.model);
-    if (!body && !hasFiles) return;
+    if (!body && !hasReply && !hasFiles) return;
     const quotes = retry ? [] : draftQuotes;
     const prompt = withQuotes(body, quotes);
     if (!validLength(prompt)) return;
@@ -1096,7 +1104,8 @@ export function App() {
     const threadId = current.id;
     const draft = drafts.get(threadId);
     const { prompt: body, provider } = job?.input ?? routePrompt(draft.trim());
-    if (!run?.steerable || (provider && provider !== run.provider) || !body || (job?.files ?? fileDraftsRef.current[threadId])?.length
+    if (!run?.steerable || (provider && provider !== run.provider) || (!body && (job || !hasQuoteReply))
+      || (job?.files ?? fileDraftsRef.current[threadId])?.length
       || steering.current.has(threadId) || composerLocked) return;
     setSendError("");
     const prompt = job ? body : withQuotes(body, draftQuotes);
@@ -1333,9 +1342,16 @@ export function App() {
       } else if (!retryTurnId && !input.rerunOfTurnId) {
         drafts.set(threadId, [job.text, drafts.get(threadId)].filter(Boolean).join("\n\n"));
         const sent = job.quotes;
-        if (sent?.length) setQuoteDrafts(state => ({
-          ...state, [threadId]: [...sent, ...(state[threadId] ?? []).filter(q => !sent.some(item => item.text === q.text))],
-        }));
+        if (sent?.length) setQuoteDrafts(state => {
+          const remaining = new Map((state[threadId] ?? []).map(quote => [quoteKey(quote), quote]));
+          const restored = sent.map(quote => {
+            const key = quoteKey(quote);
+            const existing = remaining.get(key);
+            remaining.delete(key);
+            return existing?.reply ? { ...quote, reply: [quote.reply, existing.reply].filter(Boolean).join("\n\n") } : quote;
+          });
+          return { ...state, [threadId]: [...restored, ...remaining.values()] };
+        });
         if (files.length) updateFileDrafts((state) => ({
           ...state, [threadId]: [...files, ...(state[threadId] ?? [])],
         }));
@@ -1427,7 +1443,7 @@ export function App() {
       drafts.set(current.id, next);
       if (model.provider !== provider) chooseModel({ provider, model: "" });
     }
-    document.querySelector<HTMLTextAreaElement>(".composer textarea")?.focus();
+    document.querySelector<HTMLTextAreaElement>(".composer-message-input")?.focus();
   });
   const closeFind = useCallback(() => setFindOpen(false), []);
   const retryCodex = useLatestCallback((turn: Turn, nativeSessionId: string) => send({ turn, nativeSessionId }));
@@ -1514,7 +1530,12 @@ export function App() {
             pendingNewSessionIndex={projectedSessions.pendingNewIndex} sessionTarget={effectiveSessionTarget}
             onSessionTargetChange={(target) => setSessionTarget(current.id, quotaProvider, target)}
             quotes={draftQuotes} jumpToQuote={id => jumpRef.current?.(id)}
-            removeQuote={quote => setQuoteDrafts(state => ({ ...state, [current.id]: draftQuotes.filter(item => item !== quote) }))}
+            setQuoteReply={(key, reply) => setQuoteDrafts(state => ({
+              ...state, [current.id]: (state[current.id] ?? []).map(quote => quoteKey(quote) === key ? { ...quote, reply } : quote),
+            }))}
+            removeQuote={quote => setQuoteDrafts(state => ({
+              ...state, [current.id]: (state[current.id] ?? []).filter(item => item !== quote),
+            }))}
             files={draftFiles} addFiles={addFiles}
             removeFile={(index) => updateFileDrafts((state) => ({
               ...state, [current.id]: (state[current.id] ?? []).filter((_, position) => position !== index),
@@ -1534,21 +1555,24 @@ export function App() {
                   onClick={() => startNext(current.id, permissionMode ?? undefined)}>Resume queue</Button>}
               </div>
               <ol>
-                {queued.map((job) => <li key={job.id}>
-                  <div className="queued-message">
-                    <span title={job.input.prompt}>{job.input.prompt || job.files.map(({ name }) => name).join(", ")}</span>
-                    <small><ProviderMark provider={job.input.provider} small labelled /> {job.input.modelLabel}
-                      {job.input.freshSession && " · New session"}
-                      {job.sessionIndex && ` · Session #${job.sessionIndex}`}
-                      {!!job.files.length && ` · ${job.files.length} ${job.files.length === 1 ? "file" : "files"}`}</small>
-                  </div>
-                  {run?.steerable && run.provider === job.input.provider && !job.files.length && !job.input.freshSession && !job.input.nativeSessionId &&
-                    <Button variant="ghost" disabled={!!steeringId || composerLocked} onClick={() => steer(job)}>Steer now</Button>}
-                  <IconButton label="Edit queued message" disabled={steeringId === job.id || composerLocked}
-                    onClick={() => setQueueEdit({ threadId: current.id, job, prompt: job.input.prompt })}><Pencil size={14} /></IconButton>
-                  <IconButton label="Remove queued message" disabled={steeringId === job.id || composerLocked}
-                    onClick={() => updateQueue(current.id, (items) => items.filter(({ id }) => id !== job.id))}><X size={15} /></IconButton>
-                </li>)}
+                {queued.map((job) => {
+                  const summary = promptSummary(job.input.prompt) || job.files.map(({ name }) => name).join(", ");
+                  return <li key={job.id}>
+                    <div className="queued-message">
+                      <span title={summary}>{summary}</span>
+                      <small><ProviderMark provider={job.input.provider} small labelled /> {job.input.modelLabel}
+                        {job.input.freshSession && " · New session"}
+                        {job.sessionIndex && ` · Session #${job.sessionIndex}`}
+                        {!!job.files.length && ` · ${job.files.length} ${job.files.length === 1 ? "file" : "files"}`}</small>
+                    </div>
+                    {run?.steerable && run.provider === job.input.provider && !job.files.length && !job.input.freshSession && !job.input.nativeSessionId &&
+                      <Button variant="ghost" disabled={!!steeringId || composerLocked} onClick={() => steer(job)}>Steer now</Button>}
+                    <IconButton label="Edit queued message" disabled={steeringId === job.id || composerLocked}
+                      onClick={() => setQueueEdit({ threadId: current.id, job, prompt: job.input.prompt })}><Pencil size={14} /></IconButton>
+                    <IconButton label="Remove queued message" disabled={steeringId === job.id || composerLocked}
+                      onClick={() => updateQueue(current.id, (items) => items.filter(({ id }) => id !== job.id))}><X size={15} /></IconButton>
+                  </li>;
+                })}
               </ol>
             </section>}
             stopTurn={run ? stopTurn : undefined} submit={() => send()} onManageSkills={() => setSettingsOpen("skills")} />
@@ -1585,7 +1609,7 @@ export function App() {
             icon: MessageSquarePlus,
             run: () => {
               setSessionTarget(current.id, quotaProvider, freshSessionArmed ? undefined : { mode: "fresh" });
-              requestAnimationFrame(() => document.querySelector<HTMLTextAreaElement>(".composer textarea")?.focus());
+              requestAnimationFrame(() => document.querySelector<HTMLTextAreaElement>(".composer-message-input")?.focus());
             },
           }] : []),
           ...(providerSessions.length > 1 ? providerSessions.filter((session) => !session.active).toReversed().map((session) => ({
@@ -1595,7 +1619,7 @@ export function App() {
             icon: MessagesSquare,
             run: () => {
               setSessionTarget(current.id, quotaProvider, { mode: "session", id: session.id });
-              requestAnimationFrame(() => document.querySelector<HTMLTextAreaElement>(".composer textarea")?.focus());
+              requestAnimationFrame(() => document.querySelector<HTMLTextAreaElement>(".composer-message-input")?.focus());
             },
           })) : []),
           { id: "diff", label: drawer ? "Close changes" : "Show changes", icon: GitCompareArrows, keyHint: modifier + "D", run: toggleDiff },

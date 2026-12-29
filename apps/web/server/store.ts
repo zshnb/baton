@@ -4,6 +4,7 @@ import { join } from "node:path";
 import { DatabaseSync, type StatementSync } from "node:sqlite";
 import type { PermissionMode } from "@baton/harness";
 import type { DisplayImageType } from "../src/images.ts";
+import { promptSummary } from "../src/quotes.ts";
 import type { Activity, AssistantImage, Change, ConversationWidth, FileAttachment, ImageAttachment, McpServerConfig, NativeSessionRecord, NativeSessionSummary, Opened, Project, Provider, ProviderSettings, QueueMode, SteeredMessage, Thread, ThreadReadState, ThreadView, Turn, Workspace } from "../src/types.ts";
 
 export type StoredMcpServer = {
@@ -731,7 +732,7 @@ export class Store {
       const first = list[0];
       const last = list.at(-1)!;
       const contextSource = list.findLast((turn) => turn.contextUsage || turn.status === "completed");
-      const rawLabel = first.prompt.replace(/\s+/g, " ").trim()
+      const rawLabel = promptSummary(first.prompt).replace(/\s+/g, " ").trim()
         || first.images?.[0]?.name || first.attachments?.[0]?.name || `Session #${index}`;
       const label = rawLabel.length > 72 ? rawLabel.slice(0, 71) + "…" : rawLabel;
       summaries.push({
@@ -923,7 +924,7 @@ export class Store {
       turn.baseCheckpoint ??= null;
       turn.afterCheckpoint ??= null;
       if (!rerun && !turn.parentId) {
-        const title = turn.prompt.replace(/\s+/g, " ").trim() || images[0]?.name || attachments[0]?.name || "New thread";
+        const title = promptSummary(turn.prompt).replace(/\s+/g, " ").trim() || images[0]?.name || attachments[0]?.name || "New thread";
         this.#db.prepare("UPDATE threads SET title = ? WHERE id = ? AND customTitle = 0")
           .run(title.length > 38 ? title.slice(0, 37) + "…" : title, turn.threadId);
       }

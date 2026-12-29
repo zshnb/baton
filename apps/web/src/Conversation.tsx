@@ -730,12 +730,14 @@ function PromptQuote({ text, searchQuery, pause }: { text: string; searchQuery: 
 }
 
 const promptPreviewLines = 8;
-const PromptBubble = memo(function PromptBubble({ text, renderFile, searchQuery, pauseAutoScroll }: {
+type PromptContentProps = {
   text: string;
   renderFile: RenderFile;
   searchQuery: string;
   pauseAutoScroll: () => void;
-}) {
+};
+
+function PromptBody({ text, renderFile, searchQuery, pauseAutoScroll }: PromptContentProps) {
   const id = useId();
   const content = useRef<HTMLDivElement>(null);
   const collapsedToggle = useRef<HTMLButtonElement | null>(null);
@@ -760,9 +762,7 @@ const PromptBubble = memo(function PromptBubble({ text, renderFile, searchQuery,
     collapsedToggle.current = null;
   }, [expanded]);
 
-  const { quotes, body } = splitPrompt(text);
-  return <div className="bubble">
-    {quotes.map((quote, index) => <PromptQuote key={index} text={quote} searchQuery={searchQuery} pause={pauseAutoScroll} />)}
+  return <>
     <div id={id} className="prompt-viewport" data-clipped={(overflows && !expanded) || undefined}
       style={expanded ? undefined : { maxHeight: `${promptPreviewLines}lh`, overflow: "clip" }}
       onFocusCapture={(event) => {
@@ -770,7 +770,7 @@ const PromptBubble = memo(function PromptBubble({ text, renderFile, searchQuery,
         pauseAutoScroll();
         setExpanded(true);
       }}>
-      <div ref={content}><PromptWithFiles text={body} renderFile={renderFile} /></div>
+      <div ref={content}><PromptWithFiles text={text} renderFile={renderFile} /></div>
     </div>
     {overflows && <Button variant="ghost" className="prompt-toggle" aria-controls={id} aria-expanded={expanded}
       onClick={(event) => {
@@ -781,6 +781,17 @@ const PromptBubble = memo(function PromptBubble({ text, renderFile, searchQuery,
       {expanded ? "Collapse message" : "Expand message"}
       {expanded ? <ChevronUp size={13} aria-hidden="true" /> : <ChevronDown size={13} aria-hidden="true" />}
     </Button>}
+  </>;
+}
+
+const PromptBubble = memo(function PromptBubble({ text, ...props }: PromptContentProps) {
+  const { quotes, body } = splitPrompt(text);
+  return <div className="bubble">
+    {quotes.map((quote, index) => <div className="prompt-quote-group" key={index}>
+      <PromptQuote text={quote.text} searchQuery={props.searchQuery} pause={props.pauseAutoScroll} />
+      {quote.reply && <div className="prompt-quote-reply"><PromptBody text={quote.reply} {...props} /></div>}
+    </div>)}
+    {body && <PromptBody text={body} {...props} />}
   </div>;
 });
 

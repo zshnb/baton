@@ -10,7 +10,7 @@ test("route the reply before adding multiple quotes and preserve blank lines", (
   assert.equal(provider, "antigravity");
   const text = withQuotes(prompt, [quote, { ...quote, language: "ts", text: "  foo()" }]);
   assert.equal(text, "> First\n> \n> > second\n\n> ```ts\n>   foo()\n> ```\n\nExplain\n  this");
-  assert.deepEqual(splitPrompt(text), { quotes: [quote.text, "```ts\n  foo()\n```"], body: prompt });
+  assert.deepEqual(splitPrompt(text), { quotes: [{ text: quote.text }, { text: "```ts\n  foo()\n```" }], body: prompt });
   assert.equal(promptTitle(text, 0), "Explain this");
 });
 
@@ -38,7 +38,30 @@ test("send history locations with quotes while preserving the displayed excerpts
     { turn_id: turnId, fields: ["answer"] },
     { turn_id: turnId, fields: ["steers"], steer_offset: 1 },
   ]);
-  assert.deepEqual(splitPrompt(prompt), { quotes: [quote.text, `\`\`\`ts\n${quote.text}\n\`\`\``, quote.text], body: "Explain" });
+  assert.deepEqual(splitPrompt(prompt), {
+    quotes: [{ text: quote.text }, { text: `\`\`\`ts\n${quote.text}\n\`\`\`` }, { text: quote.text }],
+    body: "Explain",
+  });
   assert.equal(promptTitle(withQuotes("", [original]), 0), "First > second");
   assert.notEqual(quoteKey(original), quoteKey(steer));
+});
+
+test("keep each reply directly below its quote through sending and editing", () => {
+  const first = { ...quote, reply: "  看这里\n\n> A blockquote in my reply\n\n<!-- baton:quote:1 -->\n\nText  " };
+  const second = { ...quote, text: "const n = 1;", language: "js", reply: "Explain this line" };
+  const third = { ...quote, text: "For context\n" };
+  const body = "> General note\n\nDetails";
+  const prompt = withQuotes(body, [first, second, third]);
+  const edited = prompt.replace("Explain this line", "Explain the variable");
+  assert.match(edited, /> First[\s\S]+看这里[\s\S]+> const n = 1;[\s\S]+Explain the variable[\s\S]+> For context[\s\S]+> General note/);
+  assert.deepEqual(splitPrompt(edited), {
+    quotes: [
+      { text: first.text, reply: first.reply.trim() },
+      { text: "```js\nconst n = 1;\n```", reply: "Explain the variable" },
+      { text: third.text, reply: "" },
+    ],
+    body,
+  });
+  assert.equal(promptTitle(withQuotes("", [first, third]).trim(), 0), "看这里 > A blockquote in my reply <!-- baton:quote:1 --> Text");
+  assert.equal(quoteKey(first), quoteKey(quote));
 });

@@ -91,11 +91,12 @@ function AttachmentPreview({ file, src, disabled, remove, preview, onError }: {
   </li>;
 }
 
-export function Composer({ quotes, removeQuote, jumpToQuote, projectId, draft, setDraft, files, addFiles, removeFile, selection, setSelection, routedProvider, projectPicker, catalog, quota: providerQuota, contextTurn, canStartFreshSession, sessions, pendingNewSessionIndex, sessionTarget, onSessionTargetChange, loadingModels, queueing, queueBlocked, queue, locked, stopTurn, steerTurn, steerByDefault, steering, submit, permissionMode, permissionSaving, onPermissionChanged, onManageSkills }: {
+export function Composer({ quotes, setQuoteReply, removeQuote, jumpToQuote, projectId, draft, setDraft, files, addFiles, removeFile, selection, setSelection, routedProvider, projectPicker, catalog, quota: providerQuota, contextTurn, canStartFreshSession, sessions, pendingNewSessionIndex, sessionTarget, onSessionTargetChange, loadingModels, queueing, queueBlocked, queue, locked, stopTurn, steerTurn, steerByDefault, steering, submit, permissionMode, permissionSaving, onPermissionChanged, onManageSkills }: {
   projectId: Thread["projectId"];
   draft: string;
   setDraft: (value: string) => void;
   quotes: DraftQuote[];
+  setQuoteReply: (key: string, reply: string) => void;
   removeQuote: (quote: DraftQuote) => void;
   jumpToQuote: (id: string) => void;
   files: File[];
@@ -155,20 +156,26 @@ export function Composer({ quotes, removeQuote, jumpToQuote, projectId, draft, s
     return [{ src, name: file.name || "Attachment", mimeType }];
   });
   const previewIndex = previewSrc ? draftViewerItems.findIndex((item) => item.src === previewSrc) : -1;
+  const form = useRef<HTMLFormElement>(null);
   const editor = useRef<HTMLTextAreaElement>(null);
+  const activeEditor = useRef<HTMLTextAreaElement>(null);
   const suggestionsId = useId();
+  const [activeQuoteKey, setActiveQuoteKey] = useState<string>();
+  const activeQuote = activeQuoteKey === undefined ? undefined : quotes.find((quote) => quoteKey(quote) === activeQuoteKey);
+  const activeDraft = activeQuote ? activeQuote.reply ?? "" : draft;
   const [cursor, setCursor] = useState<number | null>(null);
   const [composing, setComposing] = useState(false);
   const compositionStart = useRef<CompositionStart | null>(null);
   const [dismissed, setDismissed] = useState<{ draft: string; cursor: number | null }>();
   const [option, setOption] = useState<number>();
-  const suggestionsCursor = locked || composing || (dismissed?.draft === draft && dismissed.cursor === cursor) ? null : cursor;
-  const agent = routedProvider && suggestionsCursor !== null && isProviderMentionAtCursor(draft, suggestionsCursor)
+  const suggestionsCursor = locked || composing || (activeQuoteKey !== undefined && !activeQuote)
+    || (dismissed?.draft === activeDraft && dismissed.cursor === cursor) ? null : cursor;
+  const agent = !activeQuote && routedProvider && suggestionsCursor !== null && isProviderMentionAtCursor(activeDraft, suggestionsCursor)
     ? routedProvider : undefined;
-  const skillMention = !agent && suggestionsCursor !== null ? activeSkillMention(draft, suggestionsCursor) : undefined;
-  const mention = !agent && !skillMention && suggestionsCursor !== null ? activeFileMention(draft, suggestionsCursor) : undefined;
+  const skillMention = !agent && suggestionsCursor !== null ? activeSkillMention(activeDraft, suggestionsCursor) : undefined;
+  const mention = !agent && !skillMention && suggestionsCursor !== null ? activeFileMention(activeDraft, suggestionsCursor) : undefined;
   const suggestions = useFileSuggestions(projectId, mention?.query);
-  const routeOptions = mention && !draft.slice(0, mention.start).trim() && !draft.slice(mention.start).startsWith('@"')
+  const routeOptions = !activeQuote && mention && !draft.slice(0, mention.start).trim() && !draft.slice(mention.start).startsWith('@"')
     ? Object.values(providerMention).filter((name) => name.startsWith(mention.query.toLowerCase()))
     : [];
   const paths = [...routeOptions.map((name) => "@" + name), ...(suggestions?.paths ?? [])];
@@ -213,14 +220,19 @@ export function Composer({ quotes, removeQuote, jumpToQuote, projectId, draft, s
   useEffect(() => { setSessionMenuOpen(false); }, [provider]);
   const sendLabel = steerByDefault ? "Steer message" : queueing ? "Queue message" : "Send message";
   const sendDraft = steerByDefault ? steerTurn : submit;
-  const draftUnavailable = (!routePrompt(draft.trim()).prompt && !files.length) || locked || steering;
+  const draftUnavailable = (!routePrompt(draft.trim()).prompt && !quotes.some(({ reply }) => reply?.trim()) && !files.length)
+    || locked || steering;
 
   useLayoutEffect(() => {
-    if (CSS.supports("field-sizing", "content") || !editor.current) return;
-    const input = editor.current;
-    input.style.height = "auto";
-    input.style.height = `${input.scrollHeight}px`;
-  }, [draft]);
+    if (activeEditor.current && !activeEditor.current.isConnected) {
+      editor.current?.focus();
+    }
+    if (CSS.supports("field-sizing", "content")) return;
+    for (const input of form.current?.querySelectorAll("textarea") ?? []) {
+      input.style.height = "auto";
+      input.style.height = `${input.scrollHeight}px`;
+    }
+  }, [draft, quotes]);
 
   function trackCursor(input: HTMLTextAreaElement) {
     const next = input.selectionStart === input.selectionEnd ? input.selectionStart : null;
@@ -230,8 +242,11 @@ export function Composer({ quotes, removeQuote, jumpToQuote, projectId, draft, s
 
   function applySuggestion(next: { draft: string; cursor: number }) {
     setDismissed(next);
-    if (next.draft !== draft) setDraft(next.draft);
-    const input = editor.current;
+    if (next.draft !== activeDraft) {
+      if (activeQuoteKey !== undefined) setQuoteReply(activeQuoteKey, next.draft);
+      else setDraft(next.draft);
+    }
+    const input = activeEditor.current;
     requestAnimationFrame(() => {
       if (!input?.isConnected || document.activeElement !== input || input.value !== next.draft) return;
       input.setSelectionRange(next.cursor, next.cursor);
@@ -247,13 +262,13 @@ export function Composer({ quotes, removeQuote, jumpToQuote, projectId, draft, s
       if (next.length <= 25_000) applySuggestion({ draft: next, cursor: prefix.length });
       return;
     }
-    const next = insertFileMention(draft, mention, path);
+    const next = insertFileMention(activeDraft, mention, path);
     if (next.draft.length <= 25_000) applySuggestion(next);
   }
 
   function chooseSkill(name: string) {
     if (!skillMention) return;
-    const next = insertSkillMention(draft, skillMention, name);
+    const next = insertSkillMention(activeDraft, skillMention, name);
     if (next.draft.length <= 25_000) applySuggestion(next);
   }
 
@@ -268,10 +283,82 @@ export function Composer({ quotes, removeQuote, jumpToQuote, projectId, draft, s
     setSelection(effectiveModel?.id === model.id ? { ...effectiveSelection, model: model.id } : { provider, model: model.id });
   }
 
+  function renderEditor(value: string, label: string, placeholder: string, key?: string) {
+    const update = key === undefined ? setDraft : (reply: string) => setQuoteReply(key, reply);
+    return <textarea ref={key === undefined ? editor : undefined} rows={key === undefined ? 2 : 1}
+      className={key === undefined ? "composer-message-input" : "quote-reply-input"}
+      value={value} maxLength={25_000} aria-label={label} placeholder={placeholder}
+      aria-autocomplete="list"
+      aria-controls={key === activeQuoteKey && optionCount ? suggestionsId : undefined}
+      aria-activedescendant={key === activeQuoteKey && activeOption >= 0 ? suggestionsId + "-" + activeOption : undefined}
+      onChange={(event) => {
+        update(event.currentTarget.value);
+        trackCursor(event.currentTarget);
+        setOption(undefined);
+        setDismissed(undefined);
+      }}
+      onFocus={(event) => {
+        activeEditor.current = event.currentTarget;
+        setActiveQuoteKey(key);
+        setOption(undefined);
+        setDismissed(undefined);
+        trackCursor(event.currentTarget);
+      }}
+      onSelect={(event) => trackCursor(event.currentTarget)}
+      onBlur={() => setCursor(null)}
+      onCompositionStart={({ currentTarget: input }) => {
+        const { value, selectionStart, selectionEnd } = input;
+        compositionStart.current = { value, selectionStart, selectionEnd };
+        setComposing(true);
+      }}
+      onCompositionEnd={({ currentTarget: input }) => {
+        const before = compositionStart.current;
+        compositionStart.current = null;
+        setComposing(false);
+        const replacement = before && compactImeLetters(before, input.value);
+        if (replacement) {
+          input.setRangeText(replacement.text, replacement.start, replacement.stop, "end");
+          update(input.value);
+        }
+        trackCursor(input);
+      }}
+      onKeyDown={(event) => {
+        const { isComposing, keyCode } = event.nativeEvent;
+        // WebKit can report the IME confirmation key (229) after compositionend.
+        if (isComposing || keyCode === 229) return;
+        if ((skillMention || mention || agent) && event.key === "Escape") {
+          event.preventDefault();
+          setDismissed({ draft: activeDraft, cursor });
+          return;
+        }
+        if (activeOption >= 0 && !event.shiftKey && !event.metaKey && !event.ctrlKey && !event.altKey) {
+          if (event.key === "ArrowDown" || event.key === "ArrowUp") {
+            event.preventDefault();
+            const next = (activeOption + (event.key === "ArrowDown" ? 1 : -1) + optionCount) % optionCount;
+            setOption(next);
+            document.getElementById(suggestionsId + "-" + next)?.scrollIntoView({ block: "nearest" });
+            return;
+          }
+          if (event.key === "Enter" || event.key === "Tab") {
+            event.preventDefault();
+            if (agent) chooseAgentModel(agentModels[activeOption]);
+            else if (skillMention) chooseSkill(skills[activeOption].name);
+            else chooseFile(paths[activeOption], activeOption);
+            return;
+          }
+        }
+        if (event.key === "Enter" && !event.shiftKey) {
+          event.preventDefault();
+          if ((skillMention && !skillSuggestions) || (showSuggestions && projectId && !suggestions && !routeOptions.length)) return;
+          sendDraft?.();
+        }
+      }} />;
+  }
+
   return (
     <div className="composer-area">
       {queue}
-      <form className={`composer${dropping ? " composer-dropping" : ""}`} onSubmit={(event) => {
+      <form ref={form} className={`composer${dropping ? " composer-dropping" : ""}`} onSubmit={(event) => {
         event.preventDefault();
         editor.current?.focus();
         sendDraft?.();
@@ -312,15 +399,21 @@ export function Composer({ quotes, removeQuote, jumpToQuote, projectId, draft, s
           <IconButton label={`Return to active ${providerName[provider]} session`} disabled={locked || steering}
             onClick={() => onSessionTargetChange(undefined)}><X size={13} /></IconButton>
         </div>}
-        {!!quotes.length && <ul className="draft-quotes" aria-label="Quotes">
-          {quotes.map(quote => <li key={quoteKey(quote)}>
-            <button type="button" title={quote.text} onClick={() => jumpToQuote(quote.turnId)}>
-              <strong>{quote.source}{quote.language !== undefined && " · " + (quote.language || "Code")}</strong>
-              <span>{quote.text}</span>
-            </button>
-            <IconButton label="Remove quote" disabled={locked || steering} onClick={() => removeQuote(quote)}><X size={14} /></IconButton>
-          </li>)}
-        </ul>}
+        {!!quotes.length && <ol className="draft-quotes" aria-label="Quotes">
+          {quotes.map((quote, index) => {
+            const key = quoteKey(quote);
+            return <li key={key}>
+              <div className="draft-quote-preview">
+                <button type="button" title={quote.text} onClick={() => jumpToQuote(quote.turnId)}>
+                  <strong>{quote.source}{quote.language !== undefined && " · " + (quote.language || "Code")}</strong>
+                  <span>{quote.text}</span>
+                </button>
+                <IconButton label="Remove quote" disabled={locked || steering} onClick={() => removeQuote(quote)}><X size={14} /></IconButton>
+              </div>
+              {renderEditor(quote.reply ?? "", `Reply to quote ${index + 1}`, "Reply to this quote…", key)}
+            </li>;
+          })}
+        </ol>}
         {!!files.length && <ul className="draft-attachments" aria-label="Attachments">
           {files.map((file, index) => {
             const candidate = draftUrls[index];
@@ -332,69 +425,10 @@ export function Composer({ quotes, removeQuote, jumpToQuote, projectId, draft, s
           })}
         </ul>}
         {previewIndex >= 0 && <ImageViewer items={draftViewerItems} initialIndex={previewIndex} close={() => setPreviewSrc(null)} />}
-        <textarea ref={editor} rows={2} value={draft} maxLength={25_000} onChange={(event) => {
-          setDraft(event.currentTarget.value);
-          trackCursor(event.currentTarget);
-          setOption(undefined);
-          setDismissed(undefined);
-        }}
-          aria-label="Message Baton" placeholder={dropping ? "Drop files here" : quotes.length ? "Reply to quote…" : "Message Baton…"}
-          aria-autocomplete="list"
-          aria-controls={optionCount ? suggestionsId : undefined}
-          aria-activedescendant={activeOption >= 0 ? suggestionsId + "-" + activeOption : undefined}
-          onFocus={(event) => trackCursor(event.currentTarget)}
-          onSelect={(event) => trackCursor(event.currentTarget)}
-          onBlur={() => setCursor(null)}
-          onCompositionStart={({ currentTarget: input }) => {
-            const { value, selectionStart, selectionEnd } = input;
-            compositionStart.current = { value, selectionStart, selectionEnd };
-            setComposing(true);
-          }}
-          onCompositionEnd={({ currentTarget: input }) => {
-            const before = compositionStart.current;
-            compositionStart.current = null;
-            setComposing(false);
-            const replacement = before && compactImeLetters(before, input.value);
-            if (replacement) {
-              input.setRangeText(replacement.text, replacement.start, replacement.stop, "end");
-              setDraft(input.value);
-            }
-            trackCursor(input);
-          }}
-          onKeyDown={(event) => {
-            const { isComposing, keyCode } = event.nativeEvent;
-            // WebKit can report the IME confirmation key (229) after compositionend.
-            if (isComposing || keyCode === 229) return;
-            if ((skillMention || mention || agent) && event.key === "Escape") {
-              event.preventDefault();
-              setDismissed({ draft, cursor });
-              return;
-            }
-            if (activeOption >= 0 && !event.shiftKey && !event.metaKey && !event.ctrlKey && !event.altKey) {
-              if (event.key === "ArrowDown" || event.key === "ArrowUp") {
-                event.preventDefault();
-                const next = (activeOption + (event.key === "ArrowDown" ? 1 : -1) + optionCount) % optionCount;
-                setOption(next);
-                document.getElementById(suggestionsId + "-" + next)?.scrollIntoView({ block: "nearest" });
-                return;
-              }
-              if (event.key === "Enter" || event.key === "Tab") {
-                event.preventDefault();
-                if (agent) chooseAgentModel(agentModels[activeOption]);
-                else if (skillMention) chooseSkill(skills[activeOption].name);
-                else chooseFile(paths[activeOption], activeOption);
-                return;
-              }
-            }
-            if (event.key === "Enter" && !event.shiftKey) {
-              event.preventDefault();
-              if ((skillMention && !skillSuggestions) || (showSuggestions && projectId && !suggestions && !routeOptions.length)) return;
-              sendDraft?.();
-            }
-          }} />
+        {renderEditor(draft, "Message Baton", dropping ? "Drop files here" : quotes.length ? "Add a message about all quotes…" : "Message Baton…")}
         {skillMention && <SkillSuggestions id={suggestionsId} provider={provider} skills={skillSuggestions?.skills}
           failed={!!skillSuggestions?.failed} selected={activeOption} onChoose={chooseSkill}
-          onManage={onManageSkills ? () => { setDismissed({ draft, cursor }); onManageSkills(); } : undefined} />}
+          onManage={onManageSkills ? () => { setDismissed({ draft: activeDraft, cursor }); onManageSkills(); } : undefined} />}
         {showSuggestions && <FileSuggestions id={suggestionsId} paths={paths.length ? paths : suggestions?.paths} agentCount={routeOptions.length} failed={!!suggestions?.failed}
           selected={activeOption} onChoose={chooseFile} />}
         {agent && <div className="composer-suggestions agent-models ui-floating" onMouseDown={(event) => event.preventDefault()}>
