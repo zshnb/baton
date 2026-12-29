@@ -20,6 +20,9 @@ import { currentBranch, changesBetween, checkpointTree, deleteCheckpoints, delet
 import { buildHandoffNotice, HistoryMcpServer, type HistoryLease } from "./history-mcp.ts";
 import { loadThreadImage, sendImageResponse, sniffDisplayImageType } from "./images.ts";
 import { externalLink, openProjectFile, openProjectFolder, resolveLocalFile, resolveProjectFile, revealProjectFile } from "./links.ts";
+import { McpAdapters } from "./mcp-adapters.ts";
+import { McpProbeService } from "./mcp-probe.ts";
+import { McpRegistry, McpRegistryError } from "./mcp-registry.ts";
 import { configuredDriver, defaultProviderSettings, modelVisibility, providerConfig, providerConnection, providerDirectory, providerId, providerProfile } from "./providers.ts";
 import { SkillManager, SkillManagerError } from "./skill-manager.ts";
 import { SkillSearch } from "./skills.ts";
@@ -29,6 +32,25 @@ const permissionModes = z.enum(["auto", "full-access"]);
 const steerPrompt = z.string().trim().min(1).max(25_000);
 const maxEncodedImageBytes = Math.ceil(maxImageBytes / 3) * 4;
 const maxEncodedAttachmentBytes = Math.ceil(maxAttachmentBytes / 3) * 4;
+const mcpServerConfigSchema = z.discriminatedUnion("transport", [
+  z.object({
+    transport: z.literal("stdio"),
+    command: z.string().trim().min(1).max(4_000),
+    args: z.array(z.string().max(4_000)).max(200).optional(),
+    env: z.record(z.string().min(1).max(256), z.string().max(16_384)).optional(),
+    cwd: z.string().max(4_000).optional(),
+    timeoutSeconds: z.number().int().positive().max(3_600).optional(),
+    extras: z.record(z.string(), z.unknown()).optional(),
+  }),
+  z.object({
+    transport: z.literal("http"),
+    url: z.string().trim().url().max(4_000),
+    headers: z.record(z.string().min(1).max(256), z.string().max(16_384)).optional(),
+    bearerTokenEnvVar: z.string().max(256).optional(),
+    timeoutSeconds: z.number().int().positive().max(3_600).optional(),
+    extras: z.record(z.string(), z.unknown()).optional(),
+  }),
+]);
 const newTurn = z.object({
   threadId: z.string().uuid(),
   projectId: z.uuid().nullish(),
@@ -61,7 +83,7 @@ const response = z.object({
   answers: z.record(z.string(), z.array(z.string().max(4_000)).max(12)).optional(),
 });
 
-type SessionEntry = { session: HarnessSession; history: HistoryLease; record: NativeSessionRecord; permissionMode: PermissionMode; imageModel?: string; timeout?: ReturnType<typeof setTimeout> };
+type SessionEntry = { mcpRevision: number; session: HarnessSession; history: HistoryLease; record: NativeSessionRecord; permissionMode: PermissionMode; imageModel?: string; timeout?: ReturnType<typeof setTimeout> };
 type Active = {
   projectId: string;
   threadId: string;
@@ -250,6 +272,9 @@ export function createApi(options: {
   const fileSearch = new ProjectFileSearch();
   const skillManager = new SkillManager(directory, () => store.skillSharedDir());
   const skillSearch = new SkillSearch(directory, { getSharedDir: () => skillManager.sharedDir() });
+  const mcpAdapters = new McpAdapters(directory);
+  const mcpRegistry = new McpRegistry(store, mcpAdapters);
+  const mcpProbe = new McpProbeService(directory, mcpAdapters, (provider) => settings(provider).executable);
   const warm = new Map<string, SessionEntry>();
   const active = new Map<string, Active>();
   const changeBaselineUpgrades = new Map<string, Promise<void>>();
@@ -847,7 +872,9 @@ export function createApi(options: {
     let staged: Awaited<ReturnType<typeof stageAttachments>> | undefined;
     try {
       run.signal.signal.throwIfAborted();
-      if (entry && (freshSession
+      // Reload changed MCP settings between turns without interrupting a running agent.
+      const mcpRevision = mcpProbe.revision(input.provider);
+      if (entry && (freshSession || entry.mcpRevision !== mcpRevision
         || (linkedSession && entry.session.nativeSessionId !== linkedSession.nativeSessionId)
         || (!linkedSession && entry.record.throughTurnId !== null)
         || entry.permissionMode !== permissionMode
@@ -902,7 +929,7 @@ export function createApi(options: {
           run.send({ type: "activity", label, activity });
           return open();
         });
-        entry = { session, history, permissionMode, imageModel, record: saved ?? {
+        entry = { session, history, mcpRevision, permissionMode, imageModel, record: saved ?? {
           threadId: thread.id, provider: input.provider, profile,
           nativeSessionId: session.nativeSessionId, throughTurnId: null, branchAnchorId: turn.branchAnchorId,
         } };
@@ -1149,6 +1176,26 @@ export function createApi(options: {
         const { projectId } = z.object({ projectId: z.uuid().optional() }).parse(Object.fromEntries(url.searchParams));
         const project = catalogProject(projectId ?? null);
         return json(res, await skillManager.list(project?.path));
+      }
+      if (url.pathname === "/api/mcp/servers") {
+        if (!localRequest) throw new HttpError(403, "This request must come from the local Baton app.");
+        return json(res, await mcpRegistry.list());
+      }
+      if (url.pathname === "/api/mcp/probe") {
+        if (!localRequest) throw new HttpError(403, "This request must come from the local Baton app.");
+        return json(res, mcpProbe.cached());
+      }
+      if (url.pathname === "/api/mcp/oauth/pending") {
+        if (!localRequest) throw new HttpError(403, "This request must come from the local Baton app.");
+        return json(res, mcpProbe.pendingOAuth());
+      }
+      if (url.pathname === "/api/mcp/oauth/status") {
+        if (!localRequest) throw new HttpError(403, "This request must come from the local Baton app.");
+        const { provider, serverName } = z.object({
+          provider: providerId,
+          serverName: z.string().min(1).max(80),
+        }).parse(Object.fromEntries(url.searchParams));
+        return json(res, mcpProbe.oauthStatus(provider, serverName));
       }
       if (path[1] === "projects" && path.length === 4 && path[3] === "branch") {
         const project = store.project(z.uuid().parse(path[2]));
@@ -1486,6 +1533,109 @@ export function createApi(options: {
           return json(res, {});
         }
       }
+      if (path[1] === "mcp") {
+        const runMcpAction = async <T,>(action: () => Promise<T> | T): Promise<T> => {
+          try { return await action(); }
+          catch (error) {
+            if (error instanceof McpRegistryError) throw new HttpError(error.status, error.message, error.code);
+            throw error;
+          }
+        };
+        if (path.length === 3 && path[2] === "servers") {
+          const input = z.object({
+            name: z.string().min(1).max(80),
+            config: mcpServerConfigSchema,
+            enabledProviders: z.array(providerId).optional(),
+            overrides: z.record(providerId, mcpServerConfigSchema.nullable()).optional(),
+            force: z.boolean().optional(),
+          }).parse(data);
+          const created = await runMcpAction(() => mcpRegistry.create(input));
+          mcpProbe.invalidate();
+          return json(res, created);
+        }
+        if (path.length === 3 && path[2] === "discover-import") {
+          const { names } = z.object({ names: z.array(z.string().min(1).max(80)).optional() }).parse(data);
+          return json(res, await runMcpAction(() => mcpRegistry.discoverAndImport(names)));
+        }
+        if (path.length === 3 && path[2] === "import-json") {
+          const { json: rawJson, enabledProviders, force } = z.object({
+            json: z.string().min(2).max(200_000),
+            enabledProviders: z.array(providerId).default([]),
+            force: z.boolean().optional(),
+          }).parse(data);
+          const imported = await runMcpAction(() => mcpRegistry.importJson(rawJson, enabledProviders, force));
+          mcpProbe.invalidate();
+          return json(res, imported);
+        }
+        if (path.length === 3 && path[2] === "sync") {
+          const input = z.object({
+            serverId: z.uuid().optional(),
+            provider: providerId.optional(),
+            force: z.boolean().optional(),
+          }).parse(data);
+          const result = await runMcpAction(() => mcpRegistry.sync(input));
+          mcpProbe.invalidate(input.provider);
+          return json(res, result);
+        }
+        if (path.length === 3 && path[2] === "probe") {
+          const { providers: targetProviders, force } = z.object({
+            providers: z.array(providerId).min(1).optional(),
+            force: z.boolean().optional(),
+          }).parse(data);
+          const selected = targetProviders ?? providerId.options.filter((p) => settings(p).enabled);
+          return json(res, await mcpProbe.probe(selected, force));
+        }
+        if (path.length === 4 && path[2] === "oauth" && (path[3] === "login" || path[3] === "cancel")) {
+          const { provider, serverName } = z.object({
+            provider: providerId,
+            serverName: z.string().min(1).max(80),
+          }).parse(data);
+          if (path[3] === "login") return json(res, mcpProbe.startOAuth(provider, serverName));
+          return json(res, await mcpProbe.cancelOAuth(provider, serverName));
+        }
+        if (path.length === 5 && path[2] === "servers") {
+          const id = z.uuid().parse(path[3]);
+          if (path[4] === "reveal") {
+            return json(res, await runMcpAction(() => mcpRegistry.reveal(id)));
+          }
+          if (path[4] === "update") {
+            const input = z.object({
+              name: z.string().min(1).max(80).optional(),
+              config: mcpServerConfigSchema.optional(),
+              force: z.boolean().optional(),
+            }).parse(data);
+            const updated = await runMcpAction(() => mcpRegistry.update(id, input));
+            mcpProbe.invalidate();
+            return json(res, updated);
+          }
+          if (path[4] === "binding") {
+            const input = z.object({
+              provider: providerId,
+              enabled: z.boolean().optional(),
+              override: mcpServerConfigSchema.nullable().optional(),
+              force: z.boolean().optional(),
+            }).parse(data);
+            const bound = await runMcpAction(() => mcpRegistry.setBinding(id, input.provider, input));
+            mcpProbe.invalidate(input.provider);
+            return json(res, bound);
+          }
+          if (path[4] === "resolve-drift") {
+            const { provider, resolution } = z.object({
+              provider: providerId,
+              resolution: z.enum(["keep-central", "adopt-native"]),
+            }).parse(data);
+            await runMcpAction(() => mcpRegistry.resolveDrift(id, provider, resolution));
+            mcpProbe.invalidate(provider);
+            return json(res, {});
+          }
+          if (path[4] === "delete") {
+            const { removeFromProviders } = z.object({ removeFromProviders: z.boolean().default(true) }).parse(data);
+            const deleted = await runMcpAction(() => mcpRegistry.delete(id, removeFromProviders));
+            mcpProbe.invalidate();
+            return json(res, deleted);
+          }
+        }
+      }
       if (url.pathname === "/api/queue-mode") {
         const config = z.object({ queueMode: z.enum(queueModes) }).parse(data);
         store.saveQueueMode(config.queueMode);
@@ -1641,6 +1791,7 @@ export function createApi(options: {
       closing ??= (async () => {
         for (const job of logins.values()) job.controller.abort();
         await Promise.all([...logins.values()].map((job) => job.settled.promise));
+        await mcpProbe.close();
         await Promise.allSettled(deleting.values());
         await Promise.allSettled([...deletingProjects.values()].map(({ result }) => result));
         await Promise.allSettled(workspaceOperations.values());

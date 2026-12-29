@@ -4,7 +4,22 @@ import { join } from "node:path";
 import { DatabaseSync, type StatementSync } from "node:sqlite";
 import type { PermissionMode } from "@baton/harness";
 import type { DisplayImageType } from "../src/images.ts";
-import type { Activity, AssistantImage, Change, ConversationWidth, FileAttachment, ImageAttachment, NativeSessionRecord, NativeSessionSummary, Opened, Project, Provider, ProviderSettings, QueueMode, SteeredMessage, Thread, ThreadReadState, ThreadView, Turn, Workspace } from "../src/types.ts";
+import type { Activity, AssistantImage, Change, ConversationWidth, FileAttachment, ImageAttachment, McpServerConfig, NativeSessionRecord, NativeSessionSummary, Opened, Project, Provider, ProviderSettings, QueueMode, SteeredMessage, Thread, ThreadReadState, ThreadView, Turn, Workspace } from "../src/types.ts";
+
+export type StoredMcpServer = {
+  id: string;
+  name: string;
+  config: McpServerConfig;
+  updatedAt: number;
+};
+export type StoredMcpBinding = {
+  serverId: string;
+  provider: Provider;
+  enabled: boolean;
+  override: McpServerConfig | null;
+  lastSyncedHash: string | null;
+  lastSyncedAt: number | null;
+};
 
 export type StoredImage = ImageAttachment & { data: Uint8Array };
 export type StoredAssistantImage = AssistantImage & { data: Uint8Array };
@@ -130,6 +145,21 @@ export class Store {
       CREATE TABLE IF NOT EXISTS skill_preferences (
         id INTEGER PRIMARY KEY CHECK (id = 1), sharedDir TEXT NOT NULL
       );
+      CREATE TABLE IF NOT EXISTS mcp_servers (
+        id TEXT PRIMARY KEY,
+        name TEXT NOT NULL UNIQUE,
+        config TEXT NOT NULL,
+        updatedAt INTEGER NOT NULL
+      );
+      CREATE TABLE IF NOT EXISTS mcp_bindings (
+        serverId TEXT NOT NULL REFERENCES mcp_servers(id) ON DELETE CASCADE,
+        provider TEXT NOT NULL,
+        enabled INTEGER NOT NULL DEFAULT 0,
+        override TEXT,
+        lastSyncedHash TEXT,
+        lastSyncedAt INTEGER,
+        PRIMARY KEY (serverId, provider)
+      );
       CREATE TABLE IF NOT EXISTS harness_sessions (
         threadId TEXT NOT NULL REFERENCES threads(id), provider TEXT NOT NULL, profile TEXT NOT NULL,
         nativeSessionId TEXT NOT NULL, throughTurnId TEXT REFERENCES turns(id),
@@ -231,6 +261,82 @@ export class Store {
     const trimmed = sharedDir.trim();
     if (!trimmed) this.#db.exec("DELETE FROM skill_preferences WHERE id = 1");
     else this.#db.prepare("INSERT OR REPLACE INTO skill_preferences VALUES (1, ?)").run(trimmed);
+  }
+
+  listMcpServers(): StoredMcpServer[] {
+    const rows = this.#db.prepare("SELECT id, name, config, updatedAt FROM mcp_servers ORDER BY lower(name)").all() as {
+      id: string; name: string; config: string; updatedAt: number;
+    }[];
+    return rows.map((row) => ({
+      id: row.id,
+      name: row.name,
+      config: JSON.parse(row.config) as McpServerConfig,
+      updatedAt: row.updatedAt,
+    }));
+  }
+
+  getMcpServer(id: string): StoredMcpServer | undefined {
+    const row = this.#db.prepare("SELECT id, name, config, updatedAt FROM mcp_servers WHERE id = ?").get(id) as {
+      id: string; name: string; config: string; updatedAt: number;
+    } | undefined;
+    return row ? { id: row.id, name: row.name, config: JSON.parse(row.config) as McpServerConfig, updatedAt: row.updatedAt } : undefined;
+  }
+
+  getMcpServerByName(name: string): StoredMcpServer | undefined {
+    const row = this.#db.prepare("SELECT id, name, config, updatedAt FROM mcp_servers WHERE lower(name) = lower(?)").get(name) as {
+      id: string; name: string; config: string; updatedAt: number;
+    } | undefined;
+    return row ? { id: row.id, name: row.name, config: JSON.parse(row.config) as McpServerConfig, updatedAt: row.updatedAt } : undefined;
+  }
+
+  saveMcpServer(server: { id?: string; name: string; config: McpServerConfig; updatedAt?: number }): StoredMcpServer {
+    const id = server.id ?? randomUUID();
+    const updatedAt = server.updatedAt ?? Date.now();
+    this.#db.prepare(`
+      INSERT INTO mcp_servers (id, name, config, updatedAt) VALUES (?, ?, ?, ?)
+      ON CONFLICT(id) DO UPDATE SET name = excluded.name, config = excluded.config, updatedAt = excluded.updatedAt
+    `).run(id, server.name, JSON.stringify(server.config), updatedAt);
+    return { id, name: server.name, config: server.config, updatedAt };
+  }
+
+  deleteMcpServer(id: string): void {
+    this.#db.prepare("DELETE FROM mcp_bindings WHERE serverId = ?").run(id);
+    this.#db.prepare("DELETE FROM mcp_servers WHERE id = ?").run(id);
+  }
+
+  listMcpBindings(serverId?: string): StoredMcpBinding[] {
+    const rows = (serverId
+      ? this.#db.prepare("SELECT serverId, provider, enabled, override, lastSyncedHash, lastSyncedAt FROM mcp_bindings WHERE serverId = ?").all(serverId)
+      : this.#db.prepare("SELECT serverId, provider, enabled, override, lastSyncedHash, lastSyncedAt FROM mcp_bindings").all()) as {
+      serverId: string; provider: Provider; enabled: number; override: string | null; lastSyncedHash: string | null; lastSyncedAt: number | null;
+    }[];
+    return rows.map((row) => ({
+      serverId: row.serverId,
+      provider: row.provider,
+      enabled: row.enabled === 1,
+      override: row.override ? JSON.parse(row.override) as McpServerConfig : null,
+      lastSyncedHash: row.lastSyncedHash,
+      lastSyncedAt: row.lastSyncedAt,
+    }));
+  }
+
+  saveMcpBinding(binding: StoredMcpBinding): void {
+    this.#db.prepare(`
+      INSERT INTO mcp_bindings (serverId, provider, enabled, override, lastSyncedHash, lastSyncedAt)
+      VALUES (?, ?, ?, ?, ?, ?)
+      ON CONFLICT(serverId, provider) DO UPDATE SET
+        enabled = excluded.enabled,
+        override = excluded.override,
+        lastSyncedHash = excluded.lastSyncedHash,
+        lastSyncedAt = excluded.lastSyncedAt
+    `).run(
+      binding.serverId,
+      binding.provider,
+      binding.enabled ? 1 : 0,
+      binding.override ? JSON.stringify(binding.override) : null,
+      binding.lastSyncedHash,
+      binding.lastSyncedAt,
+    );
   }
 
   providerSettings(provider: Provider): Partial<ProviderSettings> {

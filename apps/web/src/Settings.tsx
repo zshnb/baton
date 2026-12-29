@@ -2,10 +2,11 @@ import { lazy, Suspense, useCallback, useEffect, useRef, useState } from "react"
 import type { PermissionMode } from "@baton/harness";
 import { getVersion } from "@tauri-apps/api/app";
 import { isTauri } from "@tauri-apps/api/core";
-import { ArrowUpRight, BookOpen, Check, Download, Keyboard, Monitor, Plug, RefreshCw, X } from "lucide-react";
+import { ArrowUpRight, BookOpen, Check, Download, Keyboard, Monitor, Plug, RefreshCw, Server, X } from "lucide-react";
 import { api } from "./client.ts";
 import { BatonMark, ProviderMark } from "./Conversation.tsx";
 const DesktopUpdates = lazy(() => import("./DesktopUpdates.tsx").then(({ DesktopUpdates }) => ({ default: DesktopUpdates })));
+const McpSettings = lazy(() => import("./McpSettings.tsx").then(({ McpSettings }) => ({ default: McpSettings })));
 const SkillsSettings = lazy(() => import("./SkillsSettings.tsx").then(({ SkillsSettings }) => ({ default: SkillsSettings })));
 import { Button, IconButton, Input, RadioChoices, Select, Switch } from "./components/ui/Controls.tsx";
 import { DesktopLink } from "./components/ui/DesktopLink.ts";
@@ -42,6 +43,7 @@ const sections = [
   { id: "shortcuts", label: "Shortcuts", Icon: Keyboard },
   { id: "providers", label: "Providers", Icon: Plug },
   { id: "skills", label: "Skills", Icon: BookOpen },
+  { id: "mcp", label: "MCP", Icon: Server },
   { id: "updates", label: "Updates", Icon: Download },
 ] as const;
 export type SettingsSection = typeof sections[number]["id"];
@@ -294,6 +296,7 @@ export function Settings({ initialSection, close, onChanged, projectId, onModelV
   const title = sections.find(({ id }) => id === section)?.label ?? "General";
   const subtitle = section === "providers" ? "Manage local CLIs, account connections, and model visibility."
     : section === "skills" ? "Manage your shared skills directory and provider symlinks."
+    : section === "mcp" ? "Centrally manage MCP servers, sync across providers, and check connection health."
     : section === "shortcuts" ? "Move through your workspace with the keyboard."
     : section === "updates" ? "Check for and install new versions of Baton."
     : "Manage appearance, permissions, and your local workspace.";
@@ -372,6 +375,7 @@ export function Settings({ initialSection, close, onChanged, projectId, onModelV
         </>}
         {section === "shortcuts" && <Shortcuts modifier={modifier} />}
         {section === "skills" && <Suspense fallback={<p role="status" className="settings-help">Loading skills…</p>}><SkillsSettings projectId={projectId} onPendingChange={setSubPending} /></Suspense>}
+        {section === "mcp" && <Suspense fallback={<p role="status" className="settings-help">Loading MCP servers…</p>}>{data && <McpSettings providers={data} onPendingChange={setSubPending} />}</Suspense>}
         {section === "updates" && <Suspense fallback={null}><DesktopUpdates checkOnMount={initialSection === "updates"} activeRuns={activeRuns} onInstalling={setUpdatePending} /></Suspense>}
         {provider && <div className="provider-cards" role="group" aria-label="Providers">
           {providers.map((kind) => {

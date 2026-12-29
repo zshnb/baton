@@ -42,6 +42,79 @@ export type SkillPreviewResponse = {
   truncated: boolean;
   entries: { name: string; kind: "file" | "dir" }[];
 };
+export type McpTransport = "stdio" | "http";
+export type McpServerConfig =
+  | {
+    transport: "stdio";
+    command: string;
+    args?: string[];
+    env?: Record<string, string>;
+    cwd?: string;
+    timeoutSeconds?: number;
+    extras?: Record<string, unknown>;
+  }
+  | {
+    transport: "http";
+    url: string;
+    headers?: Record<string, string>;
+    bearerTokenEnvVar?: string;
+    timeoutSeconds?: number;
+    extras?: Record<string, unknown>;
+  };
+export type McpSyncStatus = "synced" | "pending" | "drifted" | "disabled" | "unsupported";
+export type McpProviderBinding = {
+  provider: Provider;
+  enabled: boolean;
+  override?: McpServerConfig | null;
+  status: McpSyncStatus;
+  unsupportedReason?: string;
+  lastSyncedAt?: number | null;
+  nativePresent: boolean;
+  nativeConfig?: McpServerConfig | null;
+  targetFile: string;
+};
+export type ManagedMcpServer = {
+  id: string;
+  name: string;
+  config: McpServerConfig;
+  updatedAt: number;
+  bindings: Record<Provider, McpProviderBinding>;
+};
+export type UnmanagedMcpServer = {
+  name: string;
+  providers: {
+    provider: Provider;
+    config: McpServerConfig;
+    targetFile: string;
+    readonly?: boolean;
+  }[];
+};
+export type McpServersResponse = {
+  servers: ManagedMcpServer[];
+  unmanaged: UnmanagedMcpServer[];
+  providerFiles: Record<Provider, string>;
+};
+export type McpProbeState = "connected" | "needs-auth" | "error" | "unavailable";
+export type McpProbeServerResult = {
+  name: string;
+  status: McpProbeState;
+  tools: number;
+  toolNames?: string[];
+  resources?: number;
+  error?: string;
+  authMode?: string;
+};
+export type McpProviderProbeResult = {
+  provider: Provider;
+  checkedAt: number;
+  error?: string;
+  servers: Record<string, McpProbeServerResult>;
+};
+export type McpProbeResponse = Partial<Record<Provider, McpProviderProbeResult>>;
+export type McpOAuthState =
+  | { status: "idle" | "succeeded" | "cancelled" }
+  | { status: "waiting"; url?: string }
+  | { status: "failed"; error: string };
 export const queueModes = ["queue", "steer", "off"] as const;
 export type QueueMode = typeof queueModes[number];
 export const conversationWidths = ["standard", "wide", "full"] as const;
