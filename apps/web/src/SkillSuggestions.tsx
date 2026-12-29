@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import { BookOpen, LoaderCircle } from "lucide-react";
+import { BookOpen, LoaderCircle, Settings2 } from "lucide-react";
 import { searchSkills } from "./client.ts";
 import { providerName, type Provider, type Skill, type SkillScope } from "./types.ts";
 
@@ -20,13 +20,14 @@ export function useSkillSuggestions(provider: Provider, projectId: string | null
   return key && result?.key === key ? result : undefined;
 }
 
-export function SkillSuggestions({ id, provider, skills, failed, selected, onChoose }: {
+export function SkillSuggestions({ id, provider, skills, failed, selected, onChoose, onManage }: {
   id: string;
   provider: Provider;
   skills?: readonly Skill[];
   failed: boolean;
   selected: number;
   onChoose: (name: string) => void;
+  onManage?: () => void;
 }) {
   const labels: Record<SkillScope, string> = {
     project: "Project", provider: "Baton profile", native: providerName[provider], user: "Global", system: "Built-in",
@@ -45,5 +46,8 @@ export function SkillSuggestions({ id, provider, skills, failed, selected, onCho
       {failed ? "Could not search skills." : skills ? "No matching skills."
         : <><LoaderCircle size={14} className="spin" aria-hidden="true" /> Searching skills…</>}
     </div>}
+    {onManage && <button type="button" className="skill-manage-link" onClick={onManage}>
+      <Settings2 size={13} aria-hidden="true" /> Manage skills…
+    </button>}
   </div>;
 }

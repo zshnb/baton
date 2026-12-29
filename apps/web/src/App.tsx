@@ -27,6 +27,7 @@ import { trackProgress, type TurnProgress } from "./turn-progress.ts";
 const Diff = lazy(() => import("./Diff.tsx").then(({ Diff }) => ({ default: Diff })));
 const RerunDialog = lazy(() => import("./RerunDialog.tsx").then(({ RerunDialog }) => ({ default: RerunDialog })));
 const Settings = lazy(() => import("./Settings.tsx").then(({ Settings }) => ({ default: Settings })));
+import type { SettingsSection } from "./Settings.tsx";
 
 const empty: Workspace = { projects: [], threads: [] };
 const lastThread = "baton.lastThread";
@@ -369,7 +370,7 @@ export function App() {
   const [renaming, setRenaming] = useState(false);
   const [renameError, setRenameError] = useState("");
   const [updateReady, setUpdateReady] = useState(false);
-  const [settingsOpen, setSettingsOpen] = useState<"general" | "updates" | false>(false);
+  const [settingsOpen, setSettingsOpen] = useState<SettingsSection | false>(false);
   const [error, setError] = useState("");
   const [sendErrors, setSendErrors] = useState<Record<string, string>>({});
   const [deleting, setDeleting] = useState<string | null>(null);
@@ -1550,7 +1551,7 @@ export function App() {
                 </li>)}
               </ol>
             </section>}
-            stopTurn={run ? stopTurn : undefined} submit={() => send()} />
+            stopTurn={run ? stopTurn : undefined} submit={() => send()} onManageSkills={() => setSettingsOpen("skills")} />
         </div>}
       </main>
       <Suspense fallback={null}>

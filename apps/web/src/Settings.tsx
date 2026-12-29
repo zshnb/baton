@@ -2,10 +2,11 @@ import { lazy, Suspense, useCallback, useEffect, useRef, useState } from "react"
 import type { PermissionMode } from "@baton/harness";
 import { getVersion } from "@tauri-apps/api/app";
 import { isTauri } from "@tauri-apps/api/core";
-import { ArrowUpRight, Check, Download, Keyboard, Monitor, Plug, RefreshCw, X } from "lucide-react";
+import { ArrowUpRight, BookOpen, Check, Download, Keyboard, Monitor, Plug, RefreshCw, X } from "lucide-react";
 import { api } from "./client.ts";
 import { BatonMark, ProviderMark } from "./Conversation.tsx";
 const DesktopUpdates = lazy(() => import("./DesktopUpdates.tsx").then(({ DesktopUpdates }) => ({ default: DesktopUpdates })));
+const SkillsSettings = lazy(() => import("./SkillsSettings.tsx").then(({ SkillsSettings }) => ({ default: SkillsSettings })));
 import { Button, IconButton, Input, RadioChoices, Select, Switch } from "./components/ui/Controls.tsx";
 import { DesktopLink } from "./components/ui/DesktopLink.ts";
 import { Collapsible, Dialog, DialogClose } from "./components/ui/Overlays.tsx";
@@ -40,9 +41,11 @@ const sections = [
   { id: "general", label: "General", Icon: Monitor },
   { id: "shortcuts", label: "Shortcuts", Icon: Keyboard },
   { id: "providers", label: "Providers", Icon: Plug },
+  { id: "skills", label: "Skills", Icon: BookOpen },
   { id: "updates", label: "Updates", Icon: Download },
 ] as const;
-type Section = typeof sections[number]["id"];
+export type SettingsSection = typeof sections[number]["id"];
+type Section = SettingsSection;
 const providerCli: Record<Provider, string> = { codex: "Codex app-server", antigravity: "Antigravity ACP", claude: "Claude Code CLI", deepseek: "DeepSeek Harness ACP", pi: "Pi Coding Agent RPC" };
 
 function connection(provider: Provider, settings?: ProviderSettings, status?: ProviderStatus, checking?: boolean, failure?: string) {
@@ -79,7 +82,7 @@ function Shortcuts({ modifier }: { modifier: string }) {
 
 export function Settings({ initialSection, close, onChanged, projectId, onModelVisibilityChanged, modifier, permissionMode, permissionSaving, onPermissionChanged, queueMode, onQueueModeChanged,
   conversationWidth, onConversationWidthChanged, activeRuns }: {
-  initialSection: "general" | "updates";
+  initialSection: SettingsSection;
   close: () => void;
   onChanged: () => void;
   projectId: Thread["projectId"];
@@ -111,6 +114,7 @@ export function Settings({ initialSection, close, onChanged, projectId, onModelV
   const [appearance, setAppearance] = useState(currentTheme);
   const [appearancePending, setAppearancePending] = useState(false);
   const [updatePending, setUpdatePending] = useState(false);
+  const [subPending, setSubPending] = useState(false);
   const [systemDark, setSystemDark] = useState(() => matchMedia("(prefers-color-scheme: dark)").matches);
 
   const provider = section === "providers" ? selectedProvider : undefined;
@@ -289,11 +293,12 @@ export function Settings({ initialSection, close, onChanged, projectId, onModelV
 
   const title = sections.find(({ id }) => id === section)?.label ?? "General";
   const subtitle = section === "providers" ? "Manage local CLIs, account connections, and model visibility."
+    : section === "skills" ? "Manage your shared skills directory and provider symlinks."
     : section === "shortcuts" ? "Move through your workspace with the keyboard."
     : section === "updates" ? "Check for and install new versions of Baton."
     : "Manage appearance, permissions, and your local workspace.";
   const blocked = !!pending || loginPending;
-  const closeBlocked = permissionSaving || !!pending || appearancePending || updatePending;
+  const closeBlocked = permissionSaving || !!pending || appearancePending || updatePending || subPending;
   const visibleSections = isTauri() ? sections : sections.filter(({ id }) => id !== "updates");
 
   return <Dialog className="settings-dialog" title="Settings" close={close} pending={closeBlocked}>
@@ -366,6 +371,7 @@ export function Settings({ initialSection, close, onChanged, projectId, onModelV
           </div>
         </>}
         {section === "shortcuts" && <Shortcuts modifier={modifier} />}
+        {section === "skills" && <Suspense fallback={<p role="status" className="settings-help">Loading skills…</p>}><SkillsSettings projectId={projectId} onPendingChange={setSubPending} /></Suspense>}
         {section === "updates" && <Suspense fallback={null}><DesktopUpdates checkOnMount={initialSection === "updates"} activeRuns={activeRuns} onInstalling={setUpdatePending} /></Suspense>}
         {provider && <div className="provider-cards" role="group" aria-label="Providers">
           {providers.map((kind) => {

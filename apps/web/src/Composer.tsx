@@ -91,7 +91,7 @@ function AttachmentPreview({ file, src, disabled, remove, preview, onError }: {
   </li>;
 }
 
-export function Composer({ quotes, removeQuote, jumpToQuote, projectId, draft, setDraft, files, addFiles, removeFile, selection, setSelection, routedProvider, projectPicker, catalog, quota: providerQuota, contextTurn, canStartFreshSession, sessions, pendingNewSessionIndex, sessionTarget, onSessionTargetChange, loadingModels, queueing, queueBlocked, queue, locked, stopTurn, steerTurn, steerByDefault, steering, submit, permissionMode, permissionSaving, onPermissionChanged }: {
+export function Composer({ quotes, removeQuote, jumpToQuote, projectId, draft, setDraft, files, addFiles, removeFile, selection, setSelection, routedProvider, projectPicker, catalog, quota: providerQuota, contextTurn, canStartFreshSession, sessions, pendingNewSessionIndex, sessionTarget, onSessionTargetChange, loadingModels, queueing, queueBlocked, queue, locked, stopTurn, steerTurn, steerByDefault, steering, submit, permissionMode, permissionSaving, onPermissionChanged, onManageSkills }: {
   projectId: Thread["projectId"];
   draft: string;
   setDraft: (value: string) => void;
@@ -126,6 +126,7 @@ export function Composer({ quotes, removeQuote, jumpToQuote, projectId, draft, s
   permissionMode: PermissionMode | null;
   permissionSaving: boolean;
   onPermissionChanged: (mode: PermissionMode) => void;
+  onManageSkills?: () => void;
 }) {
   const [open, setOpen] = useState(false);
   const [sessionMenuOpen, setSessionMenuOpen] = useState(false);
@@ -392,7 +393,8 @@ export function Composer({ quotes, removeQuote, jumpToQuote, projectId, draft, s
             }
           }} />
         {skillMention && <SkillSuggestions id={suggestionsId} provider={provider} skills={skillSuggestions?.skills}
-          failed={!!skillSuggestions?.failed} selected={activeOption} onChoose={chooseSkill} />}
+          failed={!!skillSuggestions?.failed} selected={activeOption} onChoose={chooseSkill}
+          onManage={onManageSkills ? () => { setDismissed({ draft, cursor }); onManageSkills(); } : undefined} />}
         {showSuggestions && <FileSuggestions id={suggestionsId} paths={paths.length ? paths : suggestions?.paths} agentCount={routeOptions.length} failed={!!suggestions?.failed}
           selected={activeOption} onChoose={chooseFile} />}
         {agent && <div className="composer-suggestions agent-models ui-floating" onMouseDown={(event) => event.preventDefault()}>

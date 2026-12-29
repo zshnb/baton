@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto";
 import { rm } from "node:fs/promises";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { homedir, tmpdir } from "node:os";
-import { join, sep } from "node:path";
+import { isAbsolute, join, sep } from "node:path";
 import { gt, parse as parseVersion } from "semver";
 import { z } from "zod";
 import { NativeSessionActiveWriterError, NativeSessionReferencedError, NativeSessionUnavailableError, type HarnessDriver, type HarnessSession, type PermissionMode, type Quota } from "@baton/harness";
@@ -21,6 +21,7 @@ import { buildHandoffNotice, HistoryMcpServer, type HistoryLease } from "./histo
 import { loadThreadImage, sendImageResponse, sniffDisplayImageType } from "./images.ts";
 import { externalLink, openProjectFile, openProjectFolder, resolveLocalFile, resolveProjectFile, revealProjectFile } from "./links.ts";
 import { configuredDriver, defaultProviderSettings, modelVisibility, providerConfig, providerConnection, providerDirectory, providerId, providerProfile } from "./providers.ts";
+import { SkillManager, SkillManagerError } from "./skill-manager.ts";
 import { SkillSearch } from "./skills.ts";
 import { Store, type StoredAttachment, type StoredImage } from "./store.ts";
 
@@ -247,7 +248,8 @@ export function createApi(options: {
   const historyMcp = new HistoryMcpServer(store);
   const commandOutput = new CommandOutputHub();
   const fileSearch = new ProjectFileSearch();
-  const skillSearch = new SkillSearch(directory);
+  const skillManager = new SkillManager(directory, () => store.skillSharedDir());
+  const skillSearch = new SkillSearch(directory, { getSharedDir: () => skillManager.sharedDir() });
   const warm = new Map<string, SessionEntry>();
   const active = new Map<string, Active>();
   const changeBaselineUpgrades = new Map<string, Promise<void>>();
@@ -1142,6 +1144,12 @@ export function createApi(options: {
         const project = catalogProject(projectId ?? null);
         return json(res, await skillSearch.search(provider, project?.path, q));
       }
+      if (url.pathname === "/api/skills/manage") {
+        if (!localRequest) throw new HttpError(403, "This request must come from the local Baton app.");
+        const { projectId } = z.object({ projectId: z.uuid().optional() }).parse(Object.fromEntries(url.searchParams));
+        const project = catalogProject(projectId ?? null);
+        return json(res, await skillManager.list(project?.path));
+      }
       if (path[1] === "projects" && path.length === 4 && path[3] === "branch") {
         const project = store.project(z.uuid().parse(path[2]));
         if (!project) throw new HttpError(404, "Project not found.");
@@ -1390,6 +1398,93 @@ export function createApi(options: {
         const config = z.object({ permissionMode: permissionModes }).parse(data);
         store.savePermissionMode(config.permissionMode);
         return json(res, config);
+      }
+      if (path[1] === "skills") {
+        const runSkillAction = async <T,>(action: () => Promise<T>): Promise<T> => {
+          try { return await action(); }
+          catch (error) {
+            if (error instanceof SkillManagerError) throw new HttpError(error.status, error.message);
+            throw error;
+          }
+        };
+        if (path.length === 3 && path[2] === "settings") {
+          const { sharedDir } = z.object({
+            sharedDir: z.string().max(4_000).refine((value) => value.trim() === "" || (isAbsolute(value.trim()) && !value.includes("\0")),
+              "Provide an absolute folder path or leave empty for the default."),
+          }).parse(data);
+          store.saveSkillSharedDir(sharedDir);
+          skillSearch.invalidateAll();
+          return json(res, { sharedDir: skillManager.sharedDir() });
+        }
+        if (path.length === 3 && path[2] === "toggle") {
+          const { dirName, provider, enabled, replaceCopy } = z.object({
+            dirName: z.string().min(1).max(255),
+            provider: providerId,
+            enabled: z.boolean(),
+            replaceCopy: z.boolean().optional(),
+          }).parse(data);
+          await runSkillAction(() => skillManager.toggle(dirName, provider, enabled, replaceCopy));
+          skillSearch.invalidateAll();
+          return json(res, {});
+        }
+        if (path.length === 3 && path[2] === "sync-provider") {
+          const { provider, mode } = z.object({
+            provider: providerId,
+            mode: z.enum(["link-missing", "replace-copies"]),
+          }).parse(data);
+          const summary = await runSkillAction(() => skillManager.syncProvider(provider, mode));
+          skillSearch.invalidateAll();
+          return json(res, summary);
+        }
+        if (path.length === 3 && path[2] === "import") {
+          const { sourcePath, mode, enableProviders } = z.object({
+            sourcePath: z.string().min(1).max(4_000),
+            mode: z.enum(["link", "copy"]).default("link"),
+            enableProviders: z.array(providerId).optional(),
+          }).parse(data);
+          const imported = await runSkillAction(() => skillManager.importSkill(sourcePath, mode, enableProviders));
+          skillSearch.invalidateAll();
+          return json(res, imported);
+        }
+        if (path.length === 3 && path[2] === "adopt") {
+          const { sourcePath, provider } = z.object({
+            sourcePath: z.string().min(1).max(4_000),
+            provider: providerId,
+          }).parse(data);
+          const adopted = await runSkillAction(() => skillManager.adoptSkill(sourcePath, provider));
+          skillSearch.invalidateAll();
+          return json(res, adopted);
+        }
+        if (path.length === 3 && path[2] === "delete") {
+          const { dirName } = z.object({ dirName: z.string().min(1).max(255) }).parse(data);
+          await runSkillAction(() => skillManager.deleteSkill(dirName));
+          skillSearch.invalidateAll();
+          return json(res, {});
+        }
+        if (path.length === 3 && path[2] === "read") {
+          const { path: filePath, projectId } = z.object({
+            path: z.string().min(1).max(4_000),
+            projectId: z.uuid().optional(),
+          }).parse(data);
+          const project = catalogProject(projectId ?? null);
+          return json(res, await runSkillAction(() => skillManager.readPreview(filePath, project?.path)));
+        }
+        if (options.desktop && path.length === 3 && path[2] === "open") {
+          const { path: filePath, reveal, projectId } = z.object({
+            path: z.string().min(1).max(4_000),
+            reveal: z.boolean().optional(),
+            projectId: z.uuid().optional(),
+          }).parse(data);
+          const project = catalogProject(projectId ?? null);
+          const resolved = await runSkillAction(() => skillManager.resolveAllowedSkillFile(filePath, project?.path));
+          try {
+            if (reveal) await revealProjectFile(resolved);
+            else await openProjectFile(resolved);
+          } catch {
+            throw new HttpError(502, reveal ? "Could not show this skill in Finder." : "Could not open this skill.");
+          }
+          return json(res, {});
+        }
       }
       if (url.pathname === "/api/queue-mode") {
         const config = z.object({ queueMode: z.enum(queueModes) }).parse(data);

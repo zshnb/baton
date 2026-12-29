@@ -26,7 +26,7 @@ const nativeHomeVariable: Partial<Record<Provider, string>> = {
   codex: "CODEX_HOME", claude: "CLAUDE_CONFIG_DIR", deepseek: "DSH_HOME", pi: "PI_CODING_AGENT_DIR",
 };
 
-async function readSkill(path: string, directoryName: string): Promise<Pick<Skill, "name" | "description"> | undefined> {
+export async function readSkillManifest(path: string, directoryName: string): Promise<Pick<Skill, "name" | "description"> | undefined> {
   const file = await open(path, constants.O_RDONLY | constants.O_NONBLOCK).catch(() => undefined);
   if (!file) return;
   try {
@@ -55,7 +55,7 @@ async function scanSkills(root: string, scope: SkillScope, skills: Map<string, S
     directories.add(identity);
     if (depth > 0) {
       const manifest = join(path, "SKILL.md");
-      const skill = await readSkill(manifest, basename(path));
+      const skill = await readSkillManifest(manifest, basename(path));
       if (skill) {
         const target = await realpath(manifest).catch(() => undefined);
         const key = skill.name.toLowerCase();
@@ -97,17 +97,28 @@ export class SkillSearch {
   readonly #directory: string;
   readonly #home: string;
   readonly #env: NodeJS.ProcessEnv;
+  readonly #getSharedDir?: () => string;
 
-  constructor(directory: string, { home = homedir(), env = process.env } = {}) {
+  constructor(directory: string, { home = homedir(), env = process.env, getSharedDir }: {
+    home?: string;
+    env?: NodeJS.ProcessEnv;
+    getSharedDir?: () => string;
+  } = {}) {
     this.#directory = directory;
     this.#home = home;
     this.#env = env;
+    this.#getSharedDir = getSharedDir;
   }
 
   async #scan(provider: Provider, root?: string): Promise<Map<string, Skill>> {
     const profile = providerDirectory(provider, this.#directory);
     const homeVariable = nativeHomeVariable[provider];
     const configuredHome = homeVariable && this.#env[homeVariable];
+    const sharedDir = this.#getSharedDir?.();
+    const userRoots = [
+      ...(sharedDir && isAbsolute(sharedDir) ? [sharedDir] : []),
+      join(this.#home, ".agents/skills"),
+    ];
     const roots: Record<SkillScope, string[]> = {
       project: root ? [".agents/skills", ...projectRoots[provider]].map((path) => join(root, path)) : [],
       provider: [join(profile, provider === "antigravity" ? "config/skills" : "skills")],
@@ -115,7 +126,7 @@ export class SkillSearch {
         ...(configuredHome && isAbsolute(configuredHome) ? [join(configuredHome, "skills")] : []),
         ...nativeRoots[provider].map((path) => join(this.#home, path)),
       ],
-      user: [join(this.#home, ".agents/skills")],
+      user: [...new Set(userRoots)],
       system: provider === "codex" ? [join(profile, "skills/.system")]
         : provider === "antigravity" ? [join(profile, "antigravity-cli/builtin/skills")] : [],
     };
@@ -149,6 +160,10 @@ export class SkillSearch {
     for (const [key, entry] of this.#indexes) {
       if (entry.root === root || (provider && entry.provider === provider)) this.#indexes.delete(key);
     }
+  }
+
+  invalidateAll(): void {
+    this.#indexes.clear();
   }
 
   async search(provider: Provider, root: string | undefined, input: string): Promise<Skill[]> {

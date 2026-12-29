@@ -10,7 +10,7 @@ export class ApiError extends Error {
 }
 
 function requestOptions(payload: unknown): RequestInit {
-  return payload === undefined ? {} : {
+  return payload === undefined ? { headers: { "X-Baton": "1" } } : {
     method: "POST", headers: { "Content-Type": "application/json", "X-Baton": "1" }, body: JSON.stringify(payload),
   };
 }

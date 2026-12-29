@@ -127,6 +127,9 @@ export class Store {
       CREATE TABLE IF NOT EXISTS layout_preferences (
         id INTEGER PRIMARY KEY CHECK (id = 1), width TEXT NOT NULL CHECK (width IN ('standard', 'wide', 'full'))
       );
+      CREATE TABLE IF NOT EXISTS skill_preferences (
+        id INTEGER PRIMARY KEY CHECK (id = 1), sharedDir TEXT NOT NULL
+      );
       CREATE TABLE IF NOT EXISTS harness_sessions (
         threadId TEXT NOT NULL REFERENCES threads(id), provider TEXT NOT NULL, profile TEXT NOT NULL,
         nativeSessionId TEXT NOT NULL, throughTurnId TEXT REFERENCES turns(id),
@@ -217,6 +220,17 @@ export class Store {
 
   saveConversationWidth(width: ConversationWidth): void {
     this.#db.prepare("INSERT OR REPLACE INTO layout_preferences VALUES (1, ?)").run(width);
+  }
+
+  skillSharedDir(): string | null {
+    const value = this.#db.prepare("SELECT sharedDir FROM skill_preferences WHERE id = 1").get()?.sharedDir;
+    return typeof value === "string" && value.trim() ? value : null;
+  }
+
+  saveSkillSharedDir(sharedDir: string): void {
+    const trimmed = sharedDir.trim();
+    if (!trimmed) this.#db.exec("DELETE FROM skill_preferences WHERE id = 1");
+    else this.#db.prepare("INSERT OR REPLACE INTO skill_preferences VALUES (1, ?)").run(trimmed);
   }
 
   providerSettings(provider: Provider): Partial<ProviderSettings> {

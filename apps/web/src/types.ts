@@ -7,6 +7,41 @@ export const providerName: Record<Provider, string> = { codex: "Codex", antigrav
 export const providerExecutable: Record<Provider, string> = { codex: "codex", antigravity: "agy", claude: "claude", deepseek: "dsh", pi: "pi" };
 export type SkillScope = "project" | "provider" | "native" | "user" | "system";
 export type Skill = { name: string; description: string; scope: SkillScope; path: string };
+export type SkillProviderState = "auto" | "linked" | "copied" | "off";
+export type ManagedSkill = {
+  dirName: string;
+  name: string;
+  description: string;
+  path: string;
+  directory: string;
+  symlinkTarget?: string;
+  providers: Record<Provider, SkillProviderState>;
+  shadowedBy: { provider: Provider; scope: "project" | "provider"; path: string }[];
+};
+export type ExternalSkill = {
+  name: string;
+  description: string;
+  scope: SkillScope;
+  provider?: Provider;
+  path: string;
+  directory: string;
+  dirName: string;
+  adoptable: boolean;
+};
+export type SkillsManageResponse = {
+  sharedDir: string;
+  defaultSharedDir: string;
+  autoProviders: Provider[];
+  providerDirs: Record<Provider, string>;
+  skills: ManagedSkill[];
+  externalSkills: ExternalSkill[];
+};
+export type SkillPreviewResponse = {
+  path: string;
+  content: string;
+  truncated: boolean;
+  entries: { name: string; kind: "file" | "dir" }[];
+};
 export const queueModes = ["queue", "steer", "off"] as const;
 export type QueueMode = typeof queueModes[number];
 export const conversationWidths = ["standard", "wide", "full"] as const;
