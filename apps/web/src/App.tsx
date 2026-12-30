@@ -15,7 +15,7 @@ import { PanelResize } from "./PanelResize.tsx";
 import { Button, IconButton, Input, Tooltip } from "./components/ui/Controls.tsx";
 import { Dialog, DialogClose } from "./components/ui/Overlays.tsx";
 import { useCopy, useNotify } from "./components/ui/Feedback.tsx";
-import { encodeAttachment, maxAttachmentBytes, maxAttachments } from "./attachments.ts";
+import { attachmentLimit, exceedsAttachmentSize } from "./attachments.ts";
 import { fileDisplayImageType, maxPreviewImageBytes } from "./images.ts";
 import { replaceProviderMention, routePrompt } from "./mentions.ts";
 import { projectProviderSessions, resolveContextTurn } from "./native-sessions.ts";
@@ -119,8 +119,6 @@ type OutgoingTurn = {
   };
 };
 type Queues = Partial<Record<string, OutgoingTurn[]>>;
-const tooManyFiles = (files: File[]) => files.length > maxAttachments || files.reduce((total, file) => total + file.size, 0) > maxAttachmentBytes;
-const attachmentLimit = "Attach up to 4 files, 25 MB in total.";
 
 function OpenProject({ close, onOpen }: { close: () => void; onOpen: (folder?: string) => Promise<void> }) {
   const desktop = isTauri();
@@ -969,7 +967,7 @@ export function App() {
   function addFiles(files: File[]) {
     if (!files.length || composerLocked) return;
     const attachments = [...(fileDraftsRef.current[current.id] ?? []), ...files];
-    if (tooManyFiles(attachments)) {
+    if (exceedsAttachmentSize(attachments)) {
       setSendError(attachmentLimit);
       return;
     }
@@ -1043,7 +1041,7 @@ export function App() {
       setSendError("Open Settings to check the global permission mode before sending a message.");
       return;
     }
-    if (tooManyFiles(sentFiles)) {
+    if (exceedsAttachmentSize(sentFiles)) {
       setSendError(attachmentLimit);
       return;
     }
@@ -1238,9 +1236,7 @@ export function App() {
       }));
     }
     try {
-      await streamTurn({
-        ...input, attachments: files.length ? await Promise.all(files.map(encodeAttachment)) : undefined,
-      }, (event) => {
+      await streamTurn(input, files, (event) => {
         if (event.type !== "text" && event.type !== "reasoning") flushText();
         if (provider === "antigravity" && turnId) {
           const now = Date.now();

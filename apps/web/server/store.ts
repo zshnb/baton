@@ -25,6 +25,8 @@ export type StoredMcpBinding = {
 export type StoredImage = ImageAttachment & { data: Uint8Array };
 export type StoredAssistantImage = AssistantImage & { data: Uint8Array };
 export type StoredDisplayImage = { id: string; name: string; mimeType: DisplayImageType; data: Uint8Array };
+// A 1 GiB file exceeds SQLite’s default single-row limit.
+const attachmentChunkBytes = 16 * 1024 * 1024;
 export type StoredAttachment = FileAttachment & { data: Uint8Array };
 type ProjectFields = Omit<Project, "id">;
 type ThreadRow = Omit<Thread, "projectId"> & { projectId: string; standalone: number; path: string; customTitle: number };
@@ -132,6 +134,10 @@ export class Store {
         id TEXT PRIMARY KEY, turnId TEXT NOT NULL REFERENCES turns(id) ON DELETE CASCADE, name TEXT NOT NULL, data BLOB NOT NULL
       );
       CREATE INDEX IF NOT EXISTS turn_attachments_turn ON turn_attachments(turnId);
+      CREATE TABLE IF NOT EXISTS attachment_chunks (
+        attachmentId TEXT NOT NULL REFERENCES turn_attachments(id) ON DELETE CASCADE,
+        position INTEGER NOT NULL, data BLOB NOT NULL, PRIMARY KEY (attachmentId, position)
+      ) WITHOUT ROWID;
       CREATE TABLE IF NOT EXISTS provider_settings (provider TEXT PRIMARY KEY, settings TEXT NOT NULL);
       CREATE TABLE IF NOT EXISTS appearance (id INTEGER PRIMARY KEY CHECK (id = 1), theme TEXT NOT NULL CHECK (theme IN ('light', 'dark')));
       CREATE TABLE IF NOT EXISTS permissions (
@@ -631,12 +637,29 @@ export class Store {
     return this.#db.prepare("SELECT id, name, mimeType, data FROM turn_images WHERE turnId = ? ORDER BY rowid").all(turnId) as StoredImage[];
   }
 
+  attachmentSize(id: string): number | undefined {
+    const row = this.#db.prepare(`
+      SELECT length(data) + coalesce((SELECT sum(length(data)) FROM attachment_chunks WHERE attachmentId = ?), 0) AS size
+      FROM turn_attachments WHERE id = ?
+    `).get(id, id);
+    return row?.size as number | undefined;
+  }
+
   attachment(id: string): StoredAttachment | undefined {
-    return this.#db.prepare("SELECT id, name, data FROM turn_attachments WHERE id = ?").get(id) as StoredAttachment | undefined;
+    const file = this.#db.prepare("SELECT id, name, data FROM turn_attachments WHERE id = ?").get(id) as StoredAttachment | undefined;
+    if (!file || file.data.length < attachmentChunkBytes) return file;
+    const size = this.attachmentSize(id);
+    if (!size || size === file.data.length) return file;
+    const data = new Uint8Array(size);
+    data.set(file.data);
+    const chunks = this.#db.prepare("SELECT position, data FROM attachment_chunks WHERE attachmentId = ? ORDER BY position");
+    for (const chunk of chunks.iterate(id)) data.set(chunk.data as Uint8Array, chunk.position as number);
+    return { ...file, data };
   }
 
   turnAttachments(turnId: string): StoredAttachment[] {
-    return this.#db.prepare("SELECT id, name, data FROM turn_attachments WHERE turnId = ? ORDER BY rowid").all(turnId) as StoredAttachment[];
+    return this.#db.prepare("SELECT id FROM turn_attachments WHERE turnId = ? ORDER BY rowid").all(turnId)
+      .map(({ id }) => this.attachment(id as string)!);
   }
 
   nativeSession(threadId: string, provider: Provider, profile: string, branchAnchorId = this.branchAnchor(threadId)): NativeSessionRecord | undefined {
@@ -944,7 +967,14 @@ export class Store {
           .run(id, turn.id, name, mimeType, data);
       }
       for (const { id, name, data } of attachments) {
-        this.#db.prepare("INSERT INTO turn_attachments (id, turnId, name, data) VALUES (?, ?, ?, ?)").run(id, turn.id, name, data);
+        this.#db.prepare("INSERT INTO turn_attachments (id, turnId, name, data) VALUES (?, ?, ?, ?)")
+          .run(id, turn.id, name, data.subarray(0, attachmentChunkBytes));
+        if (data.length > attachmentChunkBytes) {
+          const insert = this.#db.prepare("INSERT INTO attachment_chunks (attachmentId, position, data) VALUES (?, ?, ?)");
+          for (let offset = attachmentChunkBytes; offset < data.length; offset += attachmentChunkBytes) {
+            insert.run(id, offset, data.subarray(offset, offset + attachmentChunkBytes));
+          }
+        }
       }
       this.#db.exec("COMMIT");
       return true;

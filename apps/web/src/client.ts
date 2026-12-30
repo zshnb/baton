@@ -1,3 +1,4 @@
+import { turnUpload } from "./attachments.ts";
 import { maxCommandTail, type CommandOutputFrame, type Provider, type Skill, type StreamMessage } from "./types.ts";
 
 export class ApiError extends Error {
@@ -69,8 +70,8 @@ export async function* readMessages<T>(result: Response): AsyncGenerator<T> {
   }
 }
 
-export async function streamTurn(payload: unknown, onMessage: (message: StreamMessage) => void): Promise<void> {
-  const result = await request("/turns", requestOptions(payload));
+export async function streamTurn(payload: object, files: File[], onMessage: (message: StreamMessage) => void): Promise<void> {
+  const result = await request("/turns", files.length ? turnUpload(payload, files) : requestOptions(payload));
   let finished = false;
   for await (const message of readMessages<StreamMessage>(result)) {
     if (message.type === "error") throw new ApiError(message.error, message.code);

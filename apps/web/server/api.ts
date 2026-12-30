@@ -6,8 +6,8 @@ import { isAbsolute, join, sep } from "node:path";
 import { gt, parse as parseVersion } from "semver";
 import { z } from "zod";
 import { NativeSessionActiveWriterError, NativeSessionReferencedError, NativeSessionUnavailableError, type HarnessDriver, type HarnessSession, type PermissionMode, type Quota } from "@baton/harness";
-import { maxAttachmentBytes, maxAttachments } from "../src/attachments.ts";
-import { imageTypes, maxImageBytes, maxImages, maxPreviewImageBytes, type DisplayImageType, type ImageType } from "../src/images.ts";
+import { attachmentLimit, exceedsAttachmentSize, maxAttachmentBytes, turnContentType } from "../src/attachments.ts";
+import { imageTypes, maxImageBytes, maxPreviewImageBytes, type DisplayImageType, type ImageType } from "../src/images.ts";
 import { isProjectFileLink } from "../src/links.ts";
 import { fileSearchQueryLimit, skillSearchQueryLimit } from "../src/mentions.ts";
 import type { Catalog, Interaction, LoginState, NativeSessionRecord, Project, ProjectDeletion, Provider, ProviderStatus, PublicRelease, StreamMessage, Thread, ThreadView, Turn, WorkspaceChange } from "../src/types.ts";
@@ -31,7 +31,8 @@ import { Store, type StoredAttachment, type StoredImage } from "./store.ts";
 const permissionModes = z.enum(["auto", "full-access"]);
 const steerPrompt = z.string().trim().min(1).max(25_000);
 const maxEncodedImageBytes = Math.ceil(maxImageBytes / 3) * 4;
-const maxEncodedAttachmentBytes = Math.ceil(maxAttachmentBytes / 3) * 4;
+// Keep the legacy JSON transport bounded. The composer sends raw bytes.
+const maxEncodedAttachmentBytes = Math.ceil(25 * 1024 * 1024 / 3) * 4;
 const mcpServerConfigSchema = z.discriminatedUnion("transport", [
   z.object({
     transport: z.literal("stdio"),
@@ -69,12 +70,12 @@ const newTurn = z.object({
     name: z.string().trim().min(1).max(255),
     mimeType: z.enum(imageTypes),
     data: z.string().min(1).max(maxEncodedImageBytes),
-  })).max(maxImages).default([]),
+  })).default([]),
   attachments: z.array(z.object({
     name: z.string().trim().min(1).max(255),
     mimeType: z.string().max(255).optional(),
-    data: z.string().max(maxEncodedAttachmentBytes),
-  })).max(maxAttachments).default([]),
+    data: z.union([z.string().max(maxEncodedAttachmentBytes), z.instanceof(Buffer)]),
+  })).default([]),
 });
 const threadProject = z.object({ projectId: z.uuid().nullable() });
 const response = z.object({
@@ -194,6 +195,62 @@ async function body(req: IncomingMessage, maxBytes = 128_000): Promise<unknown> 
   }
 }
 
+// Allow large file lists while bounding the JSON allocation independently of file data.
+const maxTurnMetadataBytes = 32 * 1024 * 1024;
+const uploadHeader = newTurn.extend({
+  images: z.never().optional(),
+  attachments: z.array(z.object({
+    name: z.string().trim().min(1).max(255),
+    mimeType: z.string().max(255),
+    size: z.int().nonnegative(),
+  })).min(1),
+});
+
+async function readTurnUpload(req: IncomingMessage) {
+  const headerSize = Number(req.headers["x-baton-header-bytes"]);
+  if (!Number.isInteger(headerSize) || headerSize < 1 || headerSize > maxTurnMetadataBytes) {
+    throw new HttpError(400, "Invalid attachment header size.");
+  }
+  const header = Buffer.allocUnsafe(headerSize);
+  let input: z.infer<typeof uploadHeader> | undefined;
+  let data: Buffer | undefined;
+  let offset = 0;
+  for await (const chunk of req.iterator({ destroyOnReturn: false })) {
+    let bytes = chunk as Buffer;
+    if (!data) {
+      const copied = bytes.copy(header, offset);
+      offset += copied;
+      if (offset < headerSize) continue;
+      let metadata: unknown;
+      try {
+        metadata = JSON.parse(header.toString("utf8"));
+      } catch {
+        throw new HttpError(400, "Invalid attachment header.");
+      }
+      input = uploadHeader.parse(metadata);
+      if (exceedsAttachmentSize(input.attachments)) throw new HttpError(413, attachmentLimit);
+      const size = input.attachments.reduce((sum, file) => sum + file.size, 0);
+      if (req.headers["content-length"] && Number(req.headers["content-length"]) !== headerSize + size) {
+        throw new HttpError(400, "Attachment size mismatch.");
+      }
+      data = Buffer.allocUnsafe(size);
+      offset = 0;
+      bytes = bytes.subarray(copied);
+    }
+    if (offset + bytes.length > data.length) throw new HttpError(400, "Attachment size mismatch.");
+    offset += bytes.copy(data, offset);
+  }
+  if (!input || !data || offset !== data.length) throw new HttpError(400, "Incomplete attachment upload.");
+  const files = data;
+  offset = 0;
+  const attachments = input.attachments.map(({ size, ...file }) => {
+    const start = offset;
+    offset += size;
+    return { ...file, data: files.subarray(start, offset) };
+  });
+  return { ...input, attachments };
+}
+
 function matchesImageType(data: Buffer, mimeType: ImageType): boolean {
   if (mimeType === "image/png") {
     return data.length >= 24 && data.subarray(0, 8).equals(Buffer.from("89504e470d0a1a0a", "hex"))
@@ -225,12 +282,11 @@ function decodeAttachments(input: z.infer<typeof newTurn>) {
   const attachments: StoredAttachment[] = [];
   let imageBytes = images.reduce((total, image) => total + image.data.length, 0);
   let totalBytes = imageBytes;
-  if (images.length + input.attachments.length > maxAttachments) throw new HttpError(400, "Attach up to 4 files.");
   for (const { name, mimeType, data: encoded } of input.attachments) {
-    const data = Buffer.from(encoded, "base64");
+    const data = typeof encoded === "string" ? Buffer.from(encoded, "base64") : encoded;
     totalBytes += data.length;
-    if (totalBytes > maxAttachmentBytes) throw new HttpError(413, "Attachments must be 25 MB or less in total.");
-    if (data.toString("base64") !== encoded) throw new HttpError(400, "Invalid attachment data.");
+    if (totalBytes > maxAttachmentBytes) throw new HttpError(413, attachmentLimit);
+    if (typeof encoded === "string" && data.toString("base64") !== encoded) throw new HttpError(400, "Invalid attachment data.");
     const file = { id: randomUUID(), name: attachmentName(name), data };
     const imageType = imageTypes.find((type) => type === mimeType);
     if (imageType && imageBytes + data.length <= maxImageBytes && matchesImageType(data, imageType)) {
@@ -1296,9 +1352,10 @@ export function createApi(options: {
       }
       if (path[1] === "attachments" && path.length === 4 && path[3] === "preview") {
         assertSameOriginImageRequest();
-        const file = store.attachment(z.uuid().parse(path[2]));
+        const id = z.uuid().parse(path[2]);
+        if ((store.attachmentSize(id) ?? 0) > maxPreviewImageBytes) throw new HttpError(413, "Image is too large to preview.");
+        const file = store.attachment(id);
         if (!file) throw new HttpError(404, "Attachment not found.");
-        if (file.data.length > maxPreviewImageBytes) throw new HttpError(413, "Image is too large to preview.");
         const mimeType = sniffDisplayImageType(file.data);
         if (!mimeType) throw new HttpError(415, "Attachment is not a supported image.");
         sendImageResponse(res, file.data, mimeType, { immutable: true });
@@ -1390,7 +1447,10 @@ export function createApi(options: {
       if (!localRequest) {
         throw new HttpError(403, "This request must come from the local Baton app.");
       }
-      const data = await body(req, path[1] === "turns" && path.length === 2 ? maxEncodedAttachmentBytes + 256_000 : undefined);
+      const postingTurn = path[1] === "turns" && path.length === 2;
+      const data = postingTurn && req.headers["content-type"] === turnContentType
+        ? await readTurnUpload(req)
+        : await body(req, postingTurn ? maxEncodedAttachmentBytes + 256_000 : undefined);
       if (options.desktop && url.pathname === "/api/reveal-file") {
         const { threadId, file } = z.object({
           threadId: z.uuid(),

@@ -1,21 +1,24 @@
 import { fileImageType } from "./images.ts";
 
-export const maxAttachments = 4;
-export const maxAttachmentBytes = 25 * 1024 * 1024;
+export const maxAttachmentBytes = 1024 ** 3;
+export const attachmentLimit = "Attachments must be 1 GB or less in total.";
+export const turnContentType = "application/vnd.baton.turn";
 
-export function encodeAttachment(file: File): Promise<{ name: string; mimeType: string; data: string }> {
-  return new Promise((resolve, reject) => {
-    const reader = new FileReader();
-    reader.addEventListener("load", () => {
-      const url = String(reader.result);
-      resolve({
-        name: file.name.trim().slice(0, 255) || "Attachment",
-        mimeType: fileImageType(file) ?? "application/octet-stream",
-        data: url.slice(url.indexOf(",") + 1),
-      });
-    });
-    reader.addEventListener("error", () => reject(new Error("Could not read " + (file.name || "the attachment") + ".")));
-    reader.addEventListener("abort", () => reject(new Error("Reading the attachment was interrupted.")));
-    reader.readAsDataURL(file);
-  });
+export function exceedsAttachmentSize(files: readonly Pick<File, "size">[]) {
+  return files.reduce((total, file) => total + file.size, 0) > maxAttachmentBytes;
+}
+
+// A length-prefixed JSON header followed by raw files avoids Base64 string limits.
+export function turnUpload(payload: object, files: File[]): RequestInit {
+  const attachments = files.map((file) => ({
+    name: file.name.trim().slice(0, 255) || "Attachment",
+    mimeType: fileImageType(file) ?? "application/octet-stream",
+    size: file.size,
+  }));
+  const header = new TextEncoder().encode(JSON.stringify({ ...payload, attachments }));
+  return {
+    method: "POST",
+    headers: { "X-Baton": "1", "Content-Type": turnContentType, "X-Baton-Header-Bytes": String(header.length) },
+    body: new Blob([header, ...files]),
+  };
 }

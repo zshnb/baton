@@ -1,6 +1,5 @@
 export const imageTypes = ["image/png", "image/jpeg", "image/webp"] as const;
 export type ImageType = typeof imageTypes[number];
-export const maxImages = 4;
 export const maxImageBytes = 5 * 1024 * 1024;
 
 export const displayImageTypes = [
