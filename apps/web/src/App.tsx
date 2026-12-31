@@ -4,9 +4,10 @@ import type { PermissionMode, Quota } from "@baton/harness";
 import { isTauri } from "@tauri-apps/api/core";
 import { open as pickFolder } from "@tauri-apps/plugin-dialog";
 import { getCurrentWindow } from "@tauri-apps/api/window";
-import { ChevronDown, ChevronRight, Copy, Pencil, Search, FolderGit2, FolderOpen, GitBranch, GitCompareArrows, LoaderCircle, MessageSquare, MessageSquarePlus, MessagesSquare, PanelLeftClose, PanelLeftOpen, Plus, Settings2, Trash2, X } from "lucide-react";
+import { ChevronDown, ChevronRight, Copy, Pencil, Search, Folder, FolderOpen, GitBranch, GitCompareArrows, LoaderCircle, MessageSquare, MessageSquarePlus, MessagesSquare, PanelLeft, Plus, Settings2, Trash2, X } from "lucide-react";
 import { api, ApiError, streamTurn } from "./client.ts";
-import { Composer, reasoningEffort, routedSelection, selectedModel, type ModelSelection, type SessionTarget } from "./Composer.tsx";
+import { Composer, routedSelection, selectedModel, type ModelSelection, type SessionTarget } from "./Composer.tsx";
+import { reasoningEffort } from "./model-choices.ts";
 import { BatonMark, Conversation, ProviderMark, type PendingTurn } from "./Conversation.tsx";
 import { Stat, totals } from "./diff-stats.tsx";
 import { CommandPalette, matchesSearch, type PaletteAction } from "./CommandPalette.tsx";
@@ -31,6 +32,7 @@ import type { SettingsSection } from "./Settings.tsx";
 
 const empty: Workspace = { projects: [], threads: [] };
 const lastThread = "baton.lastThread";
+const sidebarWidthKey = "baton.sidebarWidth.v2";
 const noTurns: Turn[] = [];
 const noFiles: File[] = [];
 const noJobs: OutgoingTurn[] = [];
@@ -218,7 +220,7 @@ const Sidebar = memo(function Sidebar({ workspace, current, collapsed, overlay, 
     if (searching && !threads.length) return null;
     const expanded = searching || !closedGroups.includes(id);
     const groupUnread = expanded ? 0 : threads.reduce((total, thread) => total + (unread[thread.id] ?? 0), 0);
-    const icon = project ? <FolderGit2 size={15} /> : <MessageSquare size={15} />;
+    const icon = project ? <Folder size={14} aria-hidden="true" /> : <MessageSquare size={15} aria-hidden="true" />;
     return <div className="project" key={id ?? "standalone"}>
       <div className="project-row">
         <SidebarContextMenu label={`${name} project actions`} actions={[
@@ -284,8 +286,8 @@ const Sidebar = memo(function Sidebar({ workspace, current, collapsed, overlay, 
     <div className="brand-row" data-tauri-drag-region={overlay ? "deep" : undefined}>
       {!overlay && <div className="brand"><BatonMark /><strong>Baton</strong></div>}
       <UnreadBadge count={unreadTotal} />
-      <IconButton label="Collapse sidebar" className="sidebar-toggle" onClick={toggle}><PanelLeftClose size={17} /></IconButton>
-      <IconButton label="New thread" shortcut={shortcut("N")} onClick={() => newThread()}><Plus size={18} /></IconButton>
+      <IconButton label="Collapse sidebar" className="sidebar-toggle" onClick={toggle}><PanelLeft size={16} /></IconButton>
+      <IconButton label="New thread" shortcut={shortcut("N")} onClick={() => newThread()}><Plus size={16} /></IconButton>
     </div>
     <div className="sidebar-filter">
       <Search size={14} aria-hidden="true" />
@@ -305,7 +307,7 @@ const Sidebar = memo(function Sidebar({ workspace, current, collapsed, overlay, 
       <IconButton label={updateReady ? "Open settings · Update available" : "Open settings"}
         className="sidebar-settings" tooltip={updateReady ? "Settings · Update available" : "Settings"}
         shortcut={shortcut(",")} onClick={openSettings}>
-        <Settings2 size={16} />{updateReady && <i className="unread-dot settings-update-dot" aria-hidden="true" />}
+        <Settings2 size={15} />{updateReady && <i className="unread-dot settings-update-dot" aria-hidden="true" />}
       </IconButton>
     </div>
     <PanelResize panel="sidebar" width={width} update={resize} />
@@ -332,10 +334,12 @@ export function App() {
   const [model, setModel] = useState<ModelSelection>(() => storedSelection("baton.model") ?? { provider: "codex", model: "" });
   const disclosures = useRef(new Map<string, boolean>());
   const readingPositions = useRef(new Map<string, number>());
-  const [sidebarWidth, setSidebarWidth] = useState(() => storedWidth("baton.sidebarWidth", 260, 180, 440));
+  const [sidebarWidth, setSidebarWidth] = useState(() => {
+    // The previous default was written to storage even if the sidebar was never resized.
+    const previous = storedWidth("baton.sidebarWidth", 260, 180, 440);
+    return storedWidth(sidebarWidthKey, previous === 260 ? 244 : previous, 180, 440);
+  });
   const [diffWidth, setDiffWidth] = useState(() => storedWidth("baton.diffWidth", 440, 320, 900));
-  const [wideDiff, setWideDiff] = useState(false);
-  const [manualDiff, setManualDiff] = useState(false);
   const [expandedDiff, setExpandedDiff] = useState(false);
   const [permissionMode, setPermissionMode] = useState<PermissionMode | null>(null);
   const [permissionSaving, setPermissionSaving] = useState(false);
@@ -363,6 +367,7 @@ export function App() {
   const [dialog, setDialog] = useState(false);
   const [paletteOpen, setPaletteOpen] = useState(false);
   const [findOpen, setFindOpen] = useState(false);
+  const [conversationScrolled, setConversationScrolled] = useState(false);
   const [renameTarget, setRenameTarget] = useState<Thread>();
   const [renameValue, setRenameValue] = useState("");
   const [renaming, setRenaming] = useState(false);
@@ -621,7 +626,7 @@ export function App() {
     hadForeground.current = foreground;
   }, [foreground, refreshPermission]);
 
-  useEffect(() => { localStorage.setItem("baton.sidebarWidth", String(sidebarWidth)); }, [sidebarWidth]);
+  useEffect(() => { localStorage.setItem(sidebarWidthKey, String(sidebarWidth)); }, [sidebarWidth]);
   useEffect(() => { localStorage.setItem("baton.diffWidth", String(diffWidth)); }, [diffWidth]);
   useEffect(() => {
     if (window.innerWidth >= 720) localStorage.setItem("baton.sidebarCollapsed", collapsed ? "1" : "0");
@@ -1410,12 +1415,7 @@ export function App() {
 
   const retryTurn = useLatestCallback((turn: Turn) => submitRerun({ provider: turn.provider, model: turn.model },
     turn.modelLabel, turn.prompt, turn));
-  const panelDiffWidth = !manualDiff && (wideDiff || comparison) ? Math.max(680, diffWidth) : diffWidth;
-  const actualDiffWidth = expandedDiff ? "100%"
-    : `min(${panelDiffWidth}px, 68vw)`;
   useEffect(() => {
-    setWideDiff(false);
-    setManualDiff(false);
     setExpandedDiff(false);
   }, [drawer, current.id]);
   const sidebarPick = useLatestCallback(pick);
@@ -1444,7 +1444,11 @@ export function App() {
   const closeFind = useCallback(() => setFindOpen(false), []);
   const retryCodex = useLatestCallback((turn: Turn, nativeSessionId: string) => send({ turn, nativeSessionId }));
   const openVariant = useLatestCallback((id: string, applied: boolean) => void previewVariant(id, applied));
-  const openComparison = useLatestCallback((turn: Turn) => { setDrawer(turn.id); setComparison(turn.variants); });
+  const openComparison = useLatestCallback((turn: Turn) => {
+    const close = drawer === turn.id && !!comparison;
+    setDrawer(close ? null : turn.id);
+    setComparison(close ? undefined : turn.variants);
+  });
   const confirmRollback = useLatestCallback((turn: Turn) => setConfirmBranch({ id: turn.id, action: "rollback" }));
   const showDiff = useLatestCallback((id: string, path?: string) => {
     setComparison(undefined);
@@ -1456,7 +1460,7 @@ export function App() {
   }, []);
 
   return <div data-conversation-width={conversationWidth} data-diff-expanded={expandedDiff || undefined}
-    style={{ "--sidebar-size": `${sidebarWidth}px`, "--diff-width": actualDiffWidth } as React.CSSProperties}
+    style={{ "--sidebar-size": `${sidebarWidth}px`, "--diff-width": `${diffWidth}px` } as React.CSSProperties}
     className={`app ${collapsed ? "sidebar-collapsed" : ""} ${drawer ? "with-diff" : ""} ${overlay ? "mac-overlay" : ""}`}>
     {!collapsed && <button type="button" tabIndex={-1} className="sidebar-scrim" aria-label="Close sidebar" onClick={toggleSidebar} />}
     <Sidebar rename={sidebarRename} updateReady={updateReady} width={sidebarWidth} resize={setSidebarWidth} workspace={workspace} current={current} collapsed={collapsed} overlay={overlay} runs={runs} pick={sidebarPick}
@@ -1465,15 +1469,15 @@ export function App() {
       open={sidebarOpen} newThread={sidebarNewThread} toggle={sidebarToggle} openSettings={sidebarSettings}
       openPalette={openPalette} connected={providerIds.filter((id) => models?.[id].enabled && models[id].signedIn).length} />
     <div className="workspace-shell">
-      <main className="workspace" aria-label="Baton conversation">
+      <main className="workspace" data-scrolled={!noThread && conversationScrolled ? true : undefined} aria-label="Baton conversation">
         <header className="topbar" data-tauri-drag-region={overlay ? "deep" : undefined}>
           {collapsed && <div className="workspace-actions">
-            <IconButton className="sidebar-restore" label="Expand sidebar" onClick={toggleSidebar}><PanelLeftOpen size={17} /></IconButton>
+            <IconButton className="sidebar-restore" label="Expand sidebar" onClick={toggleSidebar}><PanelLeft size={16} /></IconButton>
             <UnreadBadge count={unreadTotal} />
-            <IconButton label="New thread" shortcut={shortcut("N")} onClick={() => void newThread()}><Plus size={18} /></IconButton>
+            <IconButton label="New thread" shortcut={shortcut("N")} onClick={() => void newThread()}><Plus size={16} /></IconButton>
           </div>}
           {!noThread && <div className="breadcrumbs">
-            {project ? <FolderGit2 size={17} /> : <MessageSquare size={17} />}
+            {project ? <Folder size={14} aria-hidden="true" /> : <MessageSquare size={15} aria-hidden="true" />}
             <Tooltip text={workspacePath ?? "No project"}><span className="repo-name">{project?.name ?? "No project"}</span></Tooltip>
             <span className="breadcrumb-divider" aria-hidden="true">/</span>
             <h1><button className="breadcrumb-rename" type="button" title="Double-click to rename" aria-label={`Rename ${current.title}`}
@@ -1485,7 +1489,7 @@ export function App() {
             {project && <Tooltip text={project.branch}><button type="button" className="branch" onClick={() => void copy(project.branch, "Branch copied")}><GitBranch size={13} /> <span>{project.branch}</span></button></Tooltip>}
             <button type="button" className="changes-button" aria-label="Toggle changes" aria-expanded={!!drawer}
               onClick={toggleDiff}>
-              <GitCompareArrows size={16} /><span>Changes</span>{threadStats?.key === statsKey && <Stat {...threadStats.totals} />}
+              <GitCompareArrows size={14} /><span>Changes</span>{threadStats?.key === statsKey && <Stat {...threadStats.totals} />}
             </button>
           </div>}
         </header>
@@ -1495,12 +1499,12 @@ export function App() {
           <Button onClick={() => void newThread()}>New thread</Button>
           <Button variant="ghost" onClick={sidebarOpen}>Open project</Button>
         </div></div> : <Conversation key={`conversation:${current.id}`} threadId={current.id} workspacePath={workspacePath} readingPositions={readingPositions.current} disclosures={disclosures.current} findOpen={findOpen} closeFind={closeFind} turns={displayedTurns} nativeSessions={branchPreview?.view.nativeSessions ?? nativeSessionsByThread[current.id]} pending={pending} opening={!records[current.id]}
-          jumpRef={jumpRef} addQuote={composerLocked ? undefined : addQuote}
+          jumpRef={jumpRef} onScrolledChange={setConversationScrolled} addQuote={composerLocked ? undefined : addQuote}
           projectLabel={project?.name} branch={project?.branch} onRoute={routeDraft}
           selectedDiff={drawer === "thread" ? null : viewed?.id ?? null} interactions={run ?? null}
           retryCodex={branchLocked || branchPreview ? undefined : retryCodex}
           retryTurn={permissionMode && !branchPreview ? retryTurn : undefined} rerun={setRerunTurn} branchLocked={branchLocked}
-          previewVariant={openVariant}
+          previewVariant={openVariant} comparedTurnId={comparison && drawer ? drawer : undefined}
           compareVariants={openComparison}
           rollback={branchPreview ? undefined : confirmRollback}
           showDiff={showDiff}
@@ -1517,7 +1521,7 @@ export function App() {
             <span>Previewing {branchPreview.target.modelLabel}. Apply to continue from this workspace checkpoint.</span>
             <Button onClick={closePreview}>Back to active branch</Button>
             <Button variant="primary" disabled={branchLocked || branchPreview.target.status !== "completed" || !branchPreview.target.afterCheckpoint}
-              className="accent-action" onClick={() => void changeBranch(branchPreview.target.id, "apply")}>Apply to workspace</Button>
+              onClick={() => void changeBranch(branchPreview.target.id, "apply")}>Apply to workspace</Button>
             <Button disabled={branchLocked} onClick={() => setConfirmBranch({ id: branchPreview.target.id, action: "delete-variant" })}>Delete variant</Button>
           </div>}
           <ThreadComposer key={current.id} drafts={drafts} threadId={current.id} projectId={projectId} selection={model} setSelection={chooseModel} catalog={models}
@@ -1578,8 +1582,7 @@ export function App() {
       {drawer && <Diff key={`${current.id}:${drawer}:${comparison ? "compare" : "changes"}`}
         changes={viewed?.changes ?? []} turnId={viewed?.id} threadId={current.id} variants={comparison}
         fileRequest={!comparison && diffFile?.turnId === drawer ? diffFile : undefined}
-        width={panelDiffWidth} resize={(width) => { setManualDiff(true); setDiffWidth(width); }}
-        displaySplit={(value) => { setWideDiff(value); setManualDiff(false); }}
+        width={diffWidth} resize={setDiffWidth}
         expanded={expandedDiff} toggleExpanded={() => setExpandedDiff((value) => !value)}
         initialScope={drawer === "thread" ? "thread" : "turn"} checkpoint={checkpoint}
         leafId={drawer === "thread" ? undefined : branchPreview?.view.turns.at(-1)?.id}
@@ -1594,7 +1597,7 @@ export function App() {
       ...([
         { id: "new", label: "New thread", icon: Plus, keyHint: modifier + "N", run: () => void newThread() },
         { id: "open", label: "Open project", icon: FolderOpen, keyHint: modifier + "O", run: sidebarOpen },
-        { id: "sidebar", label: "Toggle sidebar", icon: PanelLeftOpen, keyHint: modifier + (mac ? "⇧S" : "Shift+S"), run: toggleSidebar },
+        { id: "sidebar", label: "Toggle sidebar", icon: PanelLeft, keyHint: modifier + (mac ? "⇧S" : "Shift+S"), run: toggleSidebar },
         { id: "settings", label: "Settings", icon: Settings2, keyHint: modifier + ",", run: sidebarSettings },
         ...(!noThread ? [
           { id: "model", label: "Choose model", icon: ChevronDown, keyHint: modifier + (mac ? "⇧M" : "Shift+M"), run: openModels },
@@ -1623,7 +1626,7 @@ export function App() {
           { id: "rename", label: "Rename current thread", icon: Pencil, run: () => startRename(current) },
         ] : []),
       ] satisfies Omit<PaletteAction, "group">[]).map((item) => ({ ...item, group: "Commands" as const })),
-      ...workspace.projects.map((entry) => ({ id: entry.id, group: "Projects" as const, icon: FolderGit2, label: entry.name, detail: entry.path, run: () => {
+      ...workspace.projects.map((entry) => ({ id: entry.id, group: "Projects" as const, icon: Folder, label: entry.name, detail: entry.path, run: () => {
         const thread = workspace.threads.find(({ projectId }) => projectId === entry.id);
         if (thread) pick(thread);
         else void newThread(entry.id);

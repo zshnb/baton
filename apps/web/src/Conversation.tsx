@@ -6,7 +6,7 @@ import { Fragment, lazy, memo, Suspense, useCallback, useEffect, useDeferredValu
 import { Component, createContext, useContext, type ReactNode } from "react";
 import Markdown from "react-markdown";
 import type { Components } from "react-markdown";
-import { ArrowDown, Check, ChevronDown, ChevronUp, X, CircleHelp, Copy, FileCode2, GitCompareArrows, ImageOff, ListChecks, LoaderCircle, Pi, RotateCw, ShieldAlert, Terminal, Wrench } from "lucide-react";
+import { ArrowDown, ArrowRight, Check, ChevronDown, ChevronUp, X, CircleHelp, Copy, FileCode2, GitCompareArrows, ImageOff, ListChecks, LoaderCircle, Moon, Pi, RefreshCcw, RotateCw, ShieldAlert, Terminal, Undo2, Wrench } from "lucide-react";
 import { Button, IconButton, Input, RadioChoices, Select } from "./components/ui/Controls.tsx";
 import { DesktopLink } from "./components/ui/DesktopLink.ts";
 import { FileContextMenu } from "./components/ui/FileContextMenu.tsx";
@@ -543,18 +543,27 @@ type ConversationProps = {
   branchLocked: boolean;
 };
 
-export const Conversation = memo(function Conversation({ threadId, turns, nativeSessions = [], pending, selectedDiff, interactions, opening, readingPositions, findOpen, closeFind, projectLabel, branch, onRoute, jumpRef, addQuote, ...actions }: ConversationProps & {
+export const Conversation = memo(function Conversation({ threadId, turns, nativeSessions = [], pending, selectedDiff, comparedTurnId, interactions, opening, readingPositions, findOpen, closeFind, projectLabel, branch, onRoute, onScrolledChange, jumpRef, addQuote, ...actions }: ConversationProps & {
+  comparedTurnId?: string;
   jumpRef: JumpRef;
   addQuote?: (quote: DraftQuote) => void;
   projectLabel?: string;
   branch?: string;
   onRoute: (provider: Provider, mention: string) => void;
+  onScrolledChange: (scrolled: boolean) => void;
 }) {
   const scroll = useRef<HTMLDivElement>(null);
   const stick = useRef(!readingPositions.has(threadId));
   const restored = useRef(false);
   const timeline = useRef<HTMLDivElement>(null);
   const [away, setAway] = useState(false);
+  const wasScrolled = useRef<boolean | undefined>(undefined);
+  const syncTopbar = useCallback((scrollTop: number) => {
+    const scrolled = scrollTop > 8;
+    if (wasScrolled.current === scrolled) return;
+    wasScrolled.current = scrolled;
+    onScrolledChange(scrolled);
+  }, [onScrolledChange]);
   const pauseAutoScroll = useCallback(() => { stick.current = false; }, []);
   const turnHistory = useRef(turns);
   useLayoutEffect(() => { turnHistory.current = turns; }, [turns]);
@@ -568,15 +577,21 @@ export const Conversation = memo(function Conversation({ threadId, turns, native
       .exec(latestLocalTurn.error ?? "")?.[1]
     : undefined;
   useLayoutEffect(() => {
-    if (opening || !scroll.current) return;
+    const element = scroll.current;
+    if (!element) return;
+    if (opening) {
+      syncTopbar(element.scrollTop);
+      return;
+    }
     if (!restored.current) {
       restored.current = true;
-      scroll.current.scrollTop = readingPositions.get(threadId) ?? scroll.current.scrollHeight;
+      element.scrollTop = readingPositions.get(threadId) ?? element.scrollHeight;
       setAway(!stick.current);
     }
     if (pending) stick.current = true;
-    if (stick.current) scroll.current.scrollTop = scroll.current.scrollHeight;
-  }, [opening, turns, pending, interactions, threadId, readingPositions]);
+    if (stick.current) element.scrollTop = element.scrollHeight;
+    syncTopbar(element.scrollTop);
+  }, [opening, turns, pending, interactions, threadId, readingPositions, syncTopbar]);
   const hasTurns = visibleTurns.length > 0;
   const sessionMeta = useMemo(
     () => timelineSessionMeta(visibleTurns, nativeSessions),
@@ -609,7 +624,7 @@ export const Conversation = memo(function Conversation({ threadId, turns, native
   useEffect(() => {
     if (!match) return;
     stick.current = false;
-    scroll.current?.querySelector(`[data-turn-id="${CSS.escape(match.id)}"]`)?.scrollIntoView({ block: "nearest" });
+    scroll.current?.querySelector(`[data-turn-id="${CSS.escape(match.id)}"]`)?.scrollIntoView({ block: "start" });
   }, [match?.id]);
 
   return (
@@ -633,6 +648,7 @@ export const Conversation = memo(function Conversation({ threadId, turns, native
     </div>}
     <div className="conversation" ref={scroll} onScroll={(event) => {
       const element = event.currentTarget;
+      syncTopbar(element.scrollTop);
       stick.current = element.scrollHeight - element.scrollTop - element.clientHeight < 110;
       setAway(!stick.current);
       if (stick.current) readingPositions.delete(threadId);
@@ -656,6 +672,9 @@ export const Conversation = memo(function Conversation({ threadId, turns, native
       ) : <div className="timeline" ref={timeline}>
         {visibleTurns.map((turn, index) => (
           <TurnItem key={turn.id} turn={turn} pending={turn === pending ? pending : undefined}
+            comparisonOpen={comparedTurnId === turn.id}
+            previousProvider={visibleTurns[index - 1]?.provider}
+            previousModel={visibleTurns[index - 1]?.modelLabel}
             sessionNumber={sessionMeta[index]?.sessionNumber}
             multiSession={!!sessionMeta[index]?.multiSession}
             switchedSession={!!sessionMeta[index]?.switchedSession}
@@ -808,10 +827,13 @@ function TurnChanges({ turn, showDiff, defaultOpen, onOpenChange }: {
   </Collapsible>;
 }
 
-const TurnItem = memo(function TurnItem({ turn, pending, sessionNumber, multiSession, switchedSession, diffSelected, searchQuery, pauseAutoScroll, disclosures, interactions, respond, showDiff, retryId,
+const TurnItem = memo(function TurnItem({ turn, pending, previousProvider, previousModel, sessionNumber, multiSession, switchedSession, diffSelected, comparisonOpen, searchQuery, pauseAutoScroll, disclosures, interactions, respond, showDiff, retryId,
   retryCodex, retryTurn, rerun, previewVariant, compareVariants, rollback, branchLocked, workspacePath, findChangedTurn }: Omit<
   ConversationProps, "threadId" | "turns" | "selectedDiff" | "opening" | "readingPositions" | "findOpen" | "closeFind"
-> & { turn: Turn; sessionNumber?: number; multiSession: boolean; switchedSession: boolean; diffSelected: boolean; searchQuery: string; pauseAutoScroll: () => void; retryId?: string; findChangedTurn: (path: string, branch?: string) => string | undefined }) {
+> & { turn: Turn; previousProvider?: Provider; previousModel?: string; sessionNumber?: number; multiSession: boolean; switchedSession: boolean;
+  diffSelected: boolean; comparisonOpen: boolean; searchQuery: string; pauseAutoScroll: () => void; retryId?: string;
+  findChangedTurn: (path: string, branch?: string) => string | undefined;
+}) {
   function disclosure(key: string) {
     const id = `${turn.threadId}:${turn.id}:${key}`;
     return { defaultOpen: disclosures.get(id), onOpenChange: (open: boolean) => disclosures.set(id, open) };
@@ -957,6 +979,20 @@ const TurnItem = memo(function TurnItem({ turn, pending, sessionNumber, multiSes
       {dividerLabel && <div className="session-divider" data-provider={turn.provider} role="separator" aria-label={dividerLabel}>
         <span><ProviderMark provider={turn.provider} small />{dividerLabel}</span>
       </div>}
+      {!dividerLabel && previousProvider && previousProvider !== turn.provider && <div className="relay-handoff">
+        <span className="relay-pill">
+          <span className="relay-model" title={previousModel || providerName[previousProvider]}>
+            <ProviderMark provider={previousProvider} small labelled />
+            <span>{previousModel || providerName[previousProvider]}</span>
+          </span>
+          <ArrowRight size={12} aria-hidden="true" />
+          <span className="relay-model" title={turn.modelLabel || providerName[turn.provider]}>
+            <ProviderMark provider={turn.provider} small labelled />
+            <span>{turn.modelLabel || providerName[turn.provider]}</span>
+          </span>
+          <span className="relay-label">Handed off</span>
+        </span>
+      </div>}
       <div className="message-user" data-quote-field="prompt">
         {(!!attachmentImages.length || !!attachmentFiles.length) &&
           <div className="message-attachments" role="group" aria-label="Attachments">
@@ -974,17 +1010,20 @@ const TurnItem = memo(function TurnItem({ turn, pending, sessionNumber, multiSes
       <div className="message-assistant">
         <div className="assistant-content">
           {turn.variants && <div className="variant-strip" role="group" aria-label="Turn variants">
-            {turn.variants.map((variant) => <Button key={variant.id} variant="ghost" data-provider={variant.provider}
+            {turn.variants.map((variant) => <Button key={variant.id} variant="ghost"
               aria-pressed={variant.id === turn.id} disabled={branchLocked}
+              title={variant.modelLabel || providerName[variant.provider]}
               onClick={() => previewVariant(variant.id, variant.applied)}>
-              <i className="provider-color-dot" aria-label={providerName[variant.provider]} />{variant.modelLabel}
-              <Stat {...variant} />{variant.applied && <Check className="applied-variant" size={13} aria-label="Applied" />}{variant.status === "completed" ? "" : ` · ${variant.status}`}
+              <ProviderMark provider={variant.provider} small labelled /><span className="variant-model">{variant.modelLabel || providerName[variant.provider]}</span>
+              <Stat {...variant} />{variant.applied && <Check className="applied-variant" size={13} aria-label="Applied" />}
+              {variant.status !== "completed" && <span className="variant-status">{variant.status}</span>}
             </Button>)}
             {turn.variants.filter(({ canCompare }) => canCompare).length > 1 &&
-              <Button className="variant-compare" variant="ghost" onClick={() => compareVariants(turn)}><GitCompareArrows size={14} />Compare</Button>}
+              <Button className="variant-compare" variant="ghost" aria-expanded={comparisonOpen}
+                onClick={() => compareVariants(turn)}><GitCompareArrows size={14} />Compare</Button>}
           </div>}
           <div className="assistant-header">
-            <div className="identity"><ProviderMark provider={turn.provider} />
+            <div className="identity"><span className="provider-avatar" data-provider={turn.provider}><ProviderMark provider={turn.provider} small /></span>
               <strong>{providerName[turn.provider]}</strong>
               <span className="identity-model">{turn.modelLabel}</span>
               {multiSession && sessionNumber && <span className="session-badge">Session #{sessionNumber}</span>}
@@ -996,13 +1035,14 @@ const TurnItem = memo(function TurnItem({ turn, pending, sessionNumber, multiSes
               <GitCompareArrows size={14} /><Stat {...totals(turn.changes)} />
             </button>}
           </div>
-          {!!turn.reasoning && <Collapsible {...disclosure("thinking")} className="activity activity-group" label={<>• Thinking</>}>
+          {!!turn.reasoning && <Collapsible {...disclosure("thinking")} className="activity activity-group"
+            label={<><Moon size={13} aria-hidden="true" />Thinking</>}>
             <div className="thinking markdown"><ReplyMarkdown streaming={turn.status === "running"} components={replyComponents} prefix={`thinking-${turn.id}-`} text={turn.reasoning} /></div>
           </Collapsible>}
           {turn.activities.length > 0 && (
             <Collapsible {...disclosure("steps")} className="activity activity-group"
               label={<>
-                {turn.status === "running" ? <i className="working-dot running-state" /> : <Wrench size={14} />}
+                {turn.status === "running" ? <i className="working-dot running-state" /> : <Wrench size={13} aria-hidden="true" />}
                 {turn.status === "running" && trackedActivity &&
                   <span className="current-step" title={trackedActivity.label}>{trackedActivity.label}</span>}
                 <span className="step-count">{turn.activities.length} {turn.activities.length === 1 ? "step" : "steps"}</span>
@@ -1072,10 +1112,12 @@ const TurnItem = memo(function TurnItem({ turn, pending, sessionNumber, multiSes
           {!!turn.changes.length && <TurnChanges turn={turn} showDiff={showDiff} {...disclosure("changed-files")} />}
           {turn.status !== "running" && <div className="turn-actions">
             {turn.answer && <CopyButton text={turn.answer} label="Copy reply" />}
-            {turn.canRerun && <Button variant="ghost" disabled={branchLocked} onClick={() => rerun(turn)}>Edit and rerun</Button>}
+            {turn.canRerun && <Button variant="ghost" disabled={branchLocked} onClick={() => rerun(turn)}>
+              <RefreshCcw size={13} aria-hidden="true" />Edit and rerun</Button>}
             {turn.canRerun && retryTurn && (turn.status === "failed" || turn.status === "interrupted") &&
               <Button variant="ghost" disabled={branchLocked} onClick={() => retryTurn(turn)}>Retry</Button>}
-            {turn.canRerun && rollback && <Button variant="ghost" disabled={branchLocked} onClick={() => rollback(turn)}>Roll back</Button>}
+            {turn.canRerun && rollback && <Button variant="ghost" disabled={branchLocked} onClick={() => rollback(turn)}>
+              <Undo2 size={13} aria-hidden="true" />Roll back</Button>}
           </div>}
         </div>
       </div>

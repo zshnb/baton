@@ -1,12 +1,13 @@
 import { quoteKey, type DraftQuote } from "./quotes.ts";
 import { compactImeLetters, type CompositionStart } from "./composer-ime.ts";
 import { useEffect, useLayoutEffect, useId, useRef, useState, type CSSProperties, type ReactNode } from "react";
-import type { Model, PermissionMode, Quota, QuotaWindow } from "@baton/harness";
+import type { PermissionMode, Quota, QuotaWindow } from "@baton/harness";
 import { Toolbar } from "@base-ui/react/toolbar";
-import { ArrowUp, CalendarDays, Check, ChevronDown, Clock, CornerUpRight, FileText, FolderGit2, Layers, ListPlus, LoaderCircle, MessageSquarePlus, MessagesSquare, Paperclip, Square, X, type LucideIcon } from "lucide-react";
+import { ArrowUp, Check, ChevronDown, CornerUpRight, FileText, Folder, Layers, ListPlus, LoaderCircle, MessageSquarePlus, MessagesSquare, Paperclip, Square, X } from "lucide-react";
 import { Button, IconButton, Select, Tooltip } from "./components/ui/Controls.tsx";
 import { PermissionSelect } from "./components/ui/PermissionSelect.tsx";
 import { Popover } from "./components/ui/Overlays.tsx";
+import { ReasoningSlider } from "./components/ui/ReasoningSlider.tsx";
 import { ImageViewer, type ViewerImage } from "./components/ui/ImageViewer.tsx";
 import { ProviderMark } from "./Conversation.tsx";
 import { FileSuggestions, useFileSuggestions } from "./FileSuggestions.tsx";
@@ -15,6 +16,7 @@ import { fileDisplayImageType, maxPreviewImageBytes } from "./images.ts";
 import { activeFileMention, activeSkillMention, insertFileMention, insertSkillMention, isProviderMentionAtCursor, providerMention, replaceProviderMention, routePrompt } from "./mentions.ts";
 import type { Catalog, NativeSessionSummary, Project, Provider, Thread, Turn } from "./types.ts";
 import { providerIds, providerName } from "./types.ts";
+import { matchesModel, modelChoices, type ModelChoice } from "./model-choices.ts";
 
 export type ModelSelection = { provider: Provider; model: string; reasoning?: string };
 export type SessionTarget = { mode: "fresh" } | { mode: "session"; id: string };
@@ -28,18 +30,9 @@ export function selectedModel(catalog: Catalog | undefined, selection: ModelSele
   return models.find(({ id }) => id === selection.model) ?? models.find(({ isDefault }) => isDefault) ?? models[0];
 }
 
-export function reasoningEffort(model: Model | undefined, effort?: string) {
-  return effort && model?.reasoning?.includes(effort) ? effort : model?.defaultReasoning;
-}
-
-function effortLabel(effort: string) {
-  return effort === "xhigh" ? "Extra high" : effort.charAt(0).toUpperCase() + effort.slice(1);
-}
-
-function UsageRing({ label, detail, icon: Icon, percent, tone }: {
+function UsageRing({ label, detail, percent, tone }: {
   label: string;
   detail: string;
-  icon: LucideIcon;
   percent?: number;
   tone?: "quota" | "warning" | "danger" | "fresh";
 }) {
@@ -51,15 +44,17 @@ function UsageRing({ label, detail, icon: Icon, percent, tone }: {
       aria-valuemax={percent === undefined ? undefined : 100}
       aria-valuenow={percent} aria-valuetext={percent === undefined ? undefined : detail}
       style={percent === undefined ? undefined : { "--usage-progress": `${percent}%` } as CSSProperties}>
-      <Icon size={12} aria-hidden="true" />
+      {percent === undefined
+        ? <Layers size={12} aria-hidden="true" />
+        : <span className="usage-value" aria-hidden="true">{Math.round(percent)}</span>}
     </span>
   </Tooltip>;
 }
 
-function QuotaReading({ label, icon, window }: { label: string; icon: LucideIcon; window: QuotaWindow }) {
+function QuotaReading({ label, window }: { label: string; window: QuotaWindow }) {
   const reset = window.resetsAt ? ` · Resets ${new Date(window.resetsAt * 1_000).toLocaleString()}` : "";
   const remaining = Math.max(0, Math.min(100, window.remainingPercent));
-  return <UsageRing label={label} detail={`${remaining}% remaining${reset}`} icon={icon} percent={remaining}
+  return <UsageRing label={label} detail={`${remaining}% remaining${reset}`} percent={remaining}
     tone={remaining <= 5 ? "danger" : remaining < 20 ? "warning" : "quota"} />;
 }
 
@@ -185,9 +180,11 @@ export function Composer({ quotes, setQuoteReply, removeQuote, jumpToQuote, proj
   const skillSuggestions = useSkillSuggestions(provider, projectId, skillMention?.query);
   const skills = skillSuggestions?.skills ?? [];
   const effectiveModel = selectedModel(catalog, effectiveSelection);
-  const modelLabel = effectiveModel?.label ?? "Default model";
-  const modelDescription = `${providerName[provider]} · ${modelLabel}`;
   const status = catalog?.[provider];
+  const choices = modelChoices(provider, status?.models ?? []);
+  const currentChoice = choices.find(choice => matchesModel(choice, effectiveModel?.id));
+  const modelLabel = currentChoice?.label ?? effectiveModel?.label ?? "Default model";
+  const modelDescription = `${providerName[provider]} · ${modelLabel}`;
   const agyGroup = /claude|gpt|codex|opus|sonnet/i.test(effectiveModel?.label ?? "") ? "3p" : "gemini";
   const quota = effectiveSelection.provider === "antigravity" ? providerQuota?.groups?.[agyGroup] : providerQuota;
   const context = contextTurn?.model === (effectiveModel?.id ?? effectiveSelection.model) ? contextTurn.contextUsage : undefined;
@@ -195,9 +192,9 @@ export function Composer({ quotes, setQuoteReply, removeQuote, jumpToQuote, proj
   const contextDetail = contextPercent !== undefined && context?.contextWindow
     ? `${Math.round(contextPercent)}% used · ${tokenCount.format(context.usedTokens)} / ${tokenCount.format(context.contextWindow)} tokens`
     : context ? `${tokenCount.format(context.usedTokens)} tokens used · Window size unavailable` : "Usage unavailable";
-  const agentModels = agent ? catalog?.[agent].models ?? [] : [];
+  const agentModels = agent ? choices : [];
   const optionCount = agent ? agentModels.length : skillMention ? skills.length : paths.length;
-  const initialOption = Math.max(0, agentModels.findIndex(({ id }) => id === effectiveModel?.id));
+  const initialOption = Math.max(0, agentModels.findIndex(choice => matchesModel(choice, effectiveModel?.id)));
   const activeOption = Math.min(option ?? initialOption, optionCount - 1);
   const freshSession = sessionTarget?.mode === "fresh";
   const activeSession = sessions.find((session) => session.active);
@@ -206,11 +203,6 @@ export function Composer({ quotes, setQuoteReply, removeQuote, jumpToQuote, proj
     : undefined;
   const displayedSession = selectedSession ?? activeSession;
   const showSessionPicker = sessions.length > 1 || (sessions.length === 1 && !sessions[0].active);
-  const efforts = effectiveModel?.reasoning ?? [];
-  const selectedEffort = effectiveSelection.reasoning ?? "";
-  const effortOptions = [{ value: "", label: effectiveModel?.defaultReasoning
-    ? `${effortLabel(effectiveModel.defaultReasoning)} (default)` : "Model default" },
-  ...efforts.map((value) => ({ value, label: effortLabel(value) }))];
   useEffect(() => {
     if (locked) {
       setOpen(false);
@@ -272,20 +264,22 @@ export function Composer({ quotes, setQuoteReply, removeQuote, jumpToQuote, proj
     if (next.draft.length <= 25_000) applySuggestion(next);
   }
 
-  function chooseAgentModel(model: Model) {
+  function chooseAgentModel(choice: ModelChoice) {
     if (!agent || cursor === null) return;
-    chooseModel(model);
+    chooseModel(choice);
     const space = cursor === draft.length && !/\s$/.test(draft) && draft.length < 25_000 ? " " : "";
     applySuggestion({ draft: draft + space, cursor: cursor + space.length });
   }
 
-  function chooseModel(model: Model) {
-    setSelection(effectiveModel?.id === model.id ? { ...effectiveSelection, model: model.id } : { provider, model: model.id });
+  function chooseModel(choice: ModelChoice) {
+    setSelection(effectiveModel && matchesModel(choice, effectiveModel.id)
+      ? { ...effectiveSelection, model: effectiveModel.id }
+      : { provider, model: choice.model.id });
   }
 
   function renderEditor(value: string, label: string, placeholder: string, key?: string) {
     const update = key === undefined ? setDraft : (reply: string) => setQuoteReply(key, reply);
-    return <textarea ref={key === undefined ? editor : undefined} rows={key === undefined ? 2 : 1}
+    return <textarea ref={key === undefined ? editor : undefined} rows={1}
       className={key === undefined ? "composer-message-input" : "quote-reply-input"}
       value={value} maxLength={25_000} aria-label={label} placeholder={placeholder}
       aria-autocomplete="list"
@@ -385,47 +379,49 @@ export function Composer({ quotes, setQuoteReply, removeQuote, jumpToQuote, proj
           event.preventDefault();
           if (!locked) addFiles(Array.from(event.dataTransfer.files));
         }}>
-        {freshSession && <div className="draft-fresh-session" role="status" data-provider={provider}>
-          <ProviderMark provider={provider} small />
-          <strong>New {providerName[provider]} session</strong>
-          <span className="fresh-session-note">Fresh context · prior history on demand</span>
-          <IconButton label={`Keep current ${providerName[provider]} session`} disabled={locked || steering}
-            onClick={() => onSessionTargetChange(undefined)}><X size={13} /></IconButton>
-        </div>}
-        {selectedSession && <div className="draft-fresh-session" role="status" data-provider={provider}>
-          <ProviderMark provider={provider} small />
-          <strong>{providerName[provider]} session #{selectedSession.index}</strong>
-          <span className="fresh-session-note" title={selectedSession.label}>{selectedSession.label}</span>
-          <IconButton label={`Return to active ${providerName[provider]} session`} disabled={locked || steering}
-            onClick={() => onSessionTargetChange(undefined)}><X size={13} /></IconButton>
-        </div>}
-        {!!quotes.length && <ol className="draft-quotes" aria-label="Quotes">
-          {quotes.map((quote, index) => {
-            const key = quoteKey(quote);
-            return <li key={key}>
-              <div className="draft-quote-preview">
-                <button type="button" title={quote.text} onClick={() => jumpToQuote(quote.turnId)}>
-                  <strong>{quote.source}{quote.language !== undefined && " · " + (quote.language || "Code")}</strong>
-                  <span>{quote.text}</span>
-                </button>
-                <IconButton label="Remove quote" disabled={locked || steering} onClick={() => removeQuote(quote)}><X size={14} /></IconButton>
-              </div>
-              {renderEditor(quote.reply ?? "", `Reply to quote ${index + 1}`, "Reply to this quote…", key)}
-            </li>;
-          })}
-        </ol>}
-        {!!files.length && <ul className="draft-attachments" aria-label="Attachments">
-          {files.map((file, index) => {
-            const candidate = draftUrls[index];
-            const src = candidate && !failedUrls.has(candidate) ? candidate : undefined;
-            return <AttachmentPreview key={`${file.name}-${file.lastModified}-${index}`}
-              file={file} src={src} disabled={locked} remove={() => removeFile(index)}
-              preview={src ? () => setPreviewSrc(src) : undefined}
-              onError={candidate ? () => setFailedUrls((previous) => new Set(previous).add(candidate)) : undefined} />;
-          })}
-        </ul>}
-        {previewIndex >= 0 && <ImageViewer items={draftViewerItems} initialIndex={previewIndex} close={() => setPreviewSrc(null)} />}
-        {renderEditor(draft, "Message Baton", dropping ? "Drop files here" : quotes.length ? "Add a message about all quotes…" : "Message Baton…")}
+        <div className="composer-body">
+          {freshSession && <div className="draft-fresh-session" role="status" data-provider={provider}>
+            <ProviderMark provider={provider} small />
+            <strong>New {providerName[provider]} session</strong>
+            <span className="fresh-session-note">Fresh context · prior history on demand</span>
+            <IconButton label={`Keep current ${providerName[provider]} session`} disabled={locked || steering}
+              onClick={() => onSessionTargetChange(undefined)}><X size={13} /></IconButton>
+          </div>}
+          {selectedSession && <div className="draft-fresh-session" role="status" data-provider={provider}>
+            <ProviderMark provider={provider} small />
+            <strong>{providerName[provider]} session #{selectedSession.index}</strong>
+            <span className="fresh-session-note" title={selectedSession.label}>{selectedSession.label}</span>
+            <IconButton label={`Return to active ${providerName[provider]} session`} disabled={locked || steering}
+              onClick={() => onSessionTargetChange(undefined)}><X size={13} /></IconButton>
+          </div>}
+          {!!quotes.length && <ol className="draft-quotes" aria-label="Quotes">
+            {quotes.map((quote, index) => {
+              const key = quoteKey(quote);
+              return <li key={key}>
+                <div className="draft-quote-preview">
+                  <button type="button" title={quote.text} onClick={() => jumpToQuote(quote.turnId)}>
+                    <strong>{quote.source}{quote.language !== undefined && " · " + (quote.language || "Code")}</strong>
+                    <span>{quote.text}</span>
+                  </button>
+                  <IconButton label="Remove quote" disabled={locked || steering} onClick={() => removeQuote(quote)}><X size={14} /></IconButton>
+                </div>
+                {renderEditor(quote.reply ?? "", `Reply to quote ${index + 1}`, "Reply to this quote…", key)}
+              </li>;
+            })}
+          </ol>}
+          {!!files.length && <ul className="draft-attachments" aria-label="Attachments">
+            {files.map((file, index) => {
+              const candidate = draftUrls[index];
+              const src = candidate && !failedUrls.has(candidate) ? candidate : undefined;
+              return <AttachmentPreview key={`${file.name}-${file.lastModified}-${index}`}
+                file={file} src={src} disabled={locked} remove={() => removeFile(index)}
+                preview={src ? () => setPreviewSrc(src) : undefined}
+                onError={candidate ? () => setFailedUrls((previous) => new Set(previous).add(candidate)) : undefined} />;
+            })}
+          </ul>}
+          {previewIndex >= 0 && <ImageViewer items={draftViewerItems} initialIndex={previewIndex} close={() => setPreviewSrc(null)} />}
+          {renderEditor(draft, "Message Baton", dropping ? "Drop files here" : quotes.length ? "Add a message about all quotes…" : "Message Baton…")}
+        </div>
         {skillMention && <SkillSuggestions id={suggestionsId} provider={provider} skills={skillSuggestions?.skills}
           failed={!!skillSuggestions?.failed} selected={activeOption} onChoose={chooseSkill}
           onManage={onManageSkills ? () => { setDismissed({ draft: activeDraft, cursor }); onManageSkills(); } : undefined} />}
@@ -436,9 +432,9 @@ export function Composer({ quotes, setQuoteReply, removeQuote, jumpToQuote, proj
           <div className="model-list">
             <ModelStatus provider={agent} catalog={catalog} loading={loadingModels} />
             {!!agentModels.length && <div id={suggestionsId} role="listbox" aria-label={providerName[agent] + " models"}>
-              {agentModels.map((model, index) => <div key={model.id} id={suggestionsId + "-" + index} role="option"
-                aria-selected={index === activeOption} className="agent-model-option" onClick={() => chooseAgentModel(model)}>
-                <span>{model.label}</span>{model.id === effectiveModel?.id && <Check size={14} aria-hidden="true" />}
+              {agentModels.map((choice, index) => <div key={choice.model.id} id={suggestionsId + "-" + index} role="option"
+                aria-selected={index === activeOption} className="agent-model-option" onClick={() => chooseAgentModel(choice)}>
+                <span>{choice.label}</span>{matchesModel(choice, effectiveModel?.id) && <Check size={14} aria-hidden="true" />}
               </div>)}
             </div>}
           </div>
@@ -449,158 +445,157 @@ export function Composer({ quotes, setQuoteReply, removeQuote, jumpToQuote, proj
               addFiles(Array.from(event.currentTarget.files ?? []));
               event.currentTarget.value = "";
             }} />
-          <div className="model-picker">
-            <Popover open={open} onOpenChange={setOpen} label="Model picker" trigger={
-              <button className="model-trigger" type="button" aria-label={`Choose a model (${modelDescription})`}
-                title={modelDescription} disabled={locked}>
-                <ProviderMark provider={provider} small />
-                <span className="model-name">{modelLabel}</span>
-                <ChevronDown size={13} aria-hidden="true" />
+          <div className="composer-tools">
+            <div className="model-picker">
+              <Popover open={open} onOpenChange={setOpen} label="Model picker" trigger={
+                <button className="model-trigger" type="button" aria-label={`Choose a model (${modelDescription})`}
+                  title={modelDescription} disabled={locked}>
+                  <ProviderMark provider={provider} small />
+                  <span className="model-name">{modelLabel}</span>
+                  <ChevronDown size={13} aria-hidden="true" />
+                </button>
+              }>
+                <Toolbar.Root className="provider-switch" aria-label="Provider">
+                  {providerIds.map((nextProvider) => (
+                    <Toolbar.Button key={nextProvider} type="button" data-provider={nextProvider} aria-pressed={provider === nextProvider}
+                      disabled={catalog?.[nextProvider].enabled === false}
+                      onClick={() => {
+                        if (provider === nextProvider) return;
+                        const nextDraft = routedProvider ? replaceProviderMention(draft, nextProvider) : draft;
+                        if (nextDraft.length > 25_000) return;
+                        setDraft(nextDraft);
+                        setSelection({ provider: nextProvider, model: "" });
+                      }}>
+                      <ProviderMark provider={nextProvider} small />
+                      <span>{nextProvider === "antigravity" ? "Antigravity" : nextProvider === "claude" ? "Claude" : providerName[nextProvider]}</span>
+                      <i className="provider-dot" data-tone={catalog?.[nextProvider].signedIn ? "connected"
+                        : catalog?.[nextProvider].enabled && catalog[nextProvider].available ? "warning" : undefined} />
+                    </Toolbar.Button>
+                  ))}
+                </Toolbar.Root>
+                <div className="model-list">
+                  <ModelStatus provider={provider} catalog={catalog} loading={loadingModels} />
+                  {!!choices.length && <Toolbar.Root orientation="vertical" aria-label="Models">
+                    {choices.map((choice) => <Toolbar.Button key={choice.model.id} type="button" aria-pressed={matchesModel(choice, effectiveModel?.id)}
+                      onClick={() => {
+                        chooseModel(choice);
+                        setOpen(false);
+                      }}>
+                      <span>{choice.label}</span>{choice.model.isDefault && <small>Default</small>}
+                      {matchesModel(choice, effectiveModel?.id) && <Check size={14} aria-hidden="true" />}
+                    </Toolbar.Button>)}
+                  </Toolbar.Root>}
+                </div>
+              </Popover>
+              <ReasoningSlider model={effectiveModel} choice={currentChoice} reasoning={effectiveSelection.reasoning}
+                disabled={locked} onChange={(model, reasoning) => setSelection({ provider, model, reasoning })} />
+            </div>
+            {showSessionPicker ? <Popover open={sessionMenuOpen} onOpenChange={setSessionMenuOpen} label={`${providerName[provider]} native sessions`} className="session-menu" trigger={
+              <button type="button" className="session-trigger"
+                data-override={freshSession || !!selectedSession ? "true" : undefined}
+                aria-label={`Choose ${providerName[provider]} native session`}
+                title={freshSession ? `Starting a fresh ${providerName[provider]} session`
+                  : displayedSession ? `${providerName[provider]} session #${displayedSession.index} · ${displayedSession.label}`
+                    : pendingNewSessionIndex ? `${providerName[provider]} session #${pendingNewSessionIndex} · Starting fresh session`
+                      : `Choose ${providerName[provider]} native session`}
+                disabled={locked || steering}>
+                {freshSession ? <MessageSquarePlus size={14} aria-hidden="true" /> : <MessagesSquare size={14} aria-hidden="true" />}
+                <span>{freshSession ? "New session" : displayedSession ? `Session #${displayedSession.index}` : pendingNewSessionIndex ? `Session #${pendingNewSessionIndex}` : "Default"}</span>
+                <ChevronDown size={12} aria-hidden="true" />
               </button>
             }>
-              <Toolbar.Root className="provider-switch" aria-label="Provider">
-                {providerIds.map((nextProvider) => (
-                  <Toolbar.Button key={nextProvider} type="button" data-provider={nextProvider} aria-pressed={provider === nextProvider}
-                    disabled={catalog?.[nextProvider].enabled === false}
-                    onClick={() => {
-                      if (provider === nextProvider) return;
-                      const nextDraft = routedProvider ? replaceProviderMention(draft, nextProvider) : draft;
-                      if (nextDraft.length > 25_000) return;
-                      setDraft(nextDraft);
-                      setSelection({ provider: nextProvider, model: "" });
-                    }}>
-                    <ProviderMark provider={nextProvider} small />
-                    <span>{nextProvider === "antigravity" ? "Antigravity" : nextProvider === "claude" ? "Claude" : providerName[nextProvider]}</span>
-                    <i className="provider-dot" data-tone={catalog?.[nextProvider].signedIn ? "connected"
-                      : catalog?.[nextProvider].enabled && catalog[nextProvider].available ? "warning" : undefined} />
-                  </Toolbar.Button>
-                ))}
-              </Toolbar.Root>
-              <div className="model-list">
-                <ModelStatus provider={provider} catalog={catalog} loading={loadingModels} />
-                {!!status?.models.length && <Toolbar.Root orientation="vertical" aria-label="Models">
-                  {status.models.map((model) => <Toolbar.Button key={model.id} type="button" aria-pressed={effectiveModel?.id === model.id}
-                    onClick={() => {
-                      chooseModel(model);
-                      setOpen(false);
-                    }}>
-                    <span>{model.label}</span>{model.isDefault && <small>Default</small>}{effectiveModel?.id === model.id && <Check size={14} />}
-                  </Toolbar.Button>)}
-                </Toolbar.Root>}
+              <div className="session-menu-heading">
+                <ProviderMark provider={provider} small />
+                <strong>{providerName[provider]} native sessions</strong>
               </div>
-            </Popover>
-            <div className="composer-effort">
-              {effectiveModel && efforts.length > 0
-                ? <Select className="effort-select" label="Reasoning level" side="top" disabled={locked}
-                  value={efforts.includes(selectedEffort) ? selectedEffort : ""} options={effortOptions}
-                  onChange={(effort) => setSelection({ ...effectiveSelection, model: effectiveModel.id, reasoning: effort || undefined })} />
-                : <strong title={effortOptions[0].label}>{effortOptions[0].label}</strong>}
-            </div>
-          </div>
-          <IconButton label="Attach files" disabled={locked} onClick={() => picker.current?.click()}>
-            <Paperclip size={17} aria-hidden="true" />
-          </IconButton>
-          {showSessionPicker ? <Popover open={sessionMenuOpen} onOpenChange={setSessionMenuOpen} label={`${providerName[provider]} native sessions`} className="session-menu" trigger={
-            <button type="button" className="session-trigger"
-              data-override={freshSession || !!selectedSession ? "true" : undefined}
-              aria-label={`Choose ${providerName[provider]} native session`}
-              title={freshSession ? `Starting a fresh ${providerName[provider]} session`
-                : displayedSession ? `${providerName[provider]} session #${displayedSession.index} · ${displayedSession.label}`
-                  : pendingNewSessionIndex ? `${providerName[provider]} session #${pendingNewSessionIndex} · Starting fresh session`
-                    : `Choose ${providerName[provider]} native session`}
-              disabled={locked || steering}>
-              {freshSession ? <MessageSquarePlus size={14} aria-hidden="true" /> : <MessagesSquare size={14} aria-hidden="true" />}
-              <span>{freshSession ? "New session" : displayedSession ? `Session #${displayedSession.index}` : pendingNewSessionIndex ? `Session #${pendingNewSessionIndex}` : "Default"}</span>
-              <ChevronDown size={12} aria-hidden="true" />
-            </button>
-          }>
-            <div className="session-menu-heading">
-              <ProviderMark provider={provider} small />
-              <strong>{providerName[provider]} native sessions</strong>
-            </div>
-            <div className="session-menu-list" role="listbox" aria-label={`${providerName[provider]} native sessions`}>
-              {!activeSession && <button type="button" role="option" className="session-menu-item"
-                aria-selected={!freshSession && !selectedSession}
-                onClick={() => { onSessionTargetChange(undefined); setSessionMenuOpen(false); }}>
-                <div className="session-menu-row">
-                  <strong>{pendingNewSessionIndex ? `Session #${pendingNewSessionIndex}` : "Continue branch"}</strong>
-                  <span className="session-current">{pendingNewSessionIndex ? "Current" : "Default"}</span>
-                  {!freshSession && !selectedSession && <Check className="session-check" size={14} aria-hidden="true" />}
-                </div>
-                <span className="session-menu-preview">{pendingNewSessionIndex
-                  ? "Fresh session starting on this branch"
-                  : "Fork from the latest completed turn on this branch"}</span>
-              </button>}
-              {[...sessions].reverse().map((session) => {
-                const isSelected = !freshSession && (selectedSession ? selectedSession.id === session.id : session.active);
-                const usagePercent = session.contextUsage?.contextWindow
-                  ? Math.round(100 * session.contextUsage.usedTokens / session.contextUsage.contextWindow)
-                  : undefined;
-                return <button type="button" key={session.id} role="option" className="session-menu-item"
-                  aria-selected={isSelected}
+              <div className="session-menu-list" role="listbox" aria-label={`${providerName[provider]} native sessions`}>
+                {!activeSession && <button type="button" role="option" className="session-menu-item"
+                  aria-selected={!freshSession && !selectedSession}
+                  onClick={() => { onSessionTargetChange(undefined); setSessionMenuOpen(false); }}>
+                  <div className="session-menu-row">
+                    <strong>{pendingNewSessionIndex ? `Session #${pendingNewSessionIndex}` : "Continue branch"}</strong>
+                    <span className="session-current">{pendingNewSessionIndex ? "Current" : "Default"}</span>
+                    {!freshSession && !selectedSession && <Check className="session-check" size={14} aria-hidden="true" />}
+                  </div>
+                  <span className="session-menu-preview">{pendingNewSessionIndex
+                    ? "Fresh session starting on this branch"
+                    : "Fork from the latest completed turn on this branch"}</span>
+                </button>}
+                {[...sessions].reverse().map((session) => {
+                  const isSelected = !freshSession && (selectedSession ? selectedSession.id === session.id : session.active);
+                  const usagePercent = session.contextUsage?.contextWindow
+                    ? Math.round(100 * session.contextUsage.usedTokens / session.contextUsage.contextWindow)
+                    : undefined;
+                  return <button type="button" key={session.id} role="option" className="session-menu-item"
+                    aria-selected={isSelected}
+                    onClick={() => {
+                      onSessionTargetChange(session.active ? undefined : { mode: "session", id: session.id });
+                      setSessionMenuOpen(false);
+                    }}>
+                    <div className="session-menu-row">
+                      <strong>Session #{session.index}</strong>
+                      {session.active && <span className="session-current">Current</span>}
+                      <small>{session.turnCount} {session.turnCount === 1 ? "turn" : "turns"}{usagePercent !== undefined ? ` · ${usagePercent}%` : ""}</small>
+                      {isSelected && <Check className="session-check" size={14} aria-hidden="true" />}
+                    </div>
+                    <span className="session-menu-preview">{session.label}</span>
+                  </button>;
+                })}
+              </div>
+              {canStartFreshSession && <div className="session-menu-footer">
+                <button type="button" role="option" className="session-menu-item session-menu-new"
+                  aria-selected={freshSession}
                   onClick={() => {
-                    onSessionTargetChange(session.active ? undefined : { mode: "session", id: session.id });
+                    onSessionTargetChange(freshSession ? undefined : { mode: "fresh" });
                     setSessionMenuOpen(false);
                   }}>
                   <div className="session-menu-row">
-                    <strong>Session #{session.index}</strong>
-                    {session.active && <span className="session-current">Current</span>}
-                    <small>{session.turnCount} {session.turnCount === 1 ? "turn" : "turns"}{usagePercent !== undefined ? ` · ${usagePercent}%` : ""}</small>
-                    {isSelected && <Check className="session-check" size={14} aria-hidden="true" />}
+                    <MessageSquarePlus size={14} aria-hidden="true" />
+                    <strong>New {providerName[provider]} session</strong>
+                    {freshSession && <Check className="session-check" size={14} aria-hidden="true" />}
                   </div>
-                  <span className="session-menu-preview">{session.label}</span>
-                </button>;
-              })}
-            </div>
-            {canStartFreshSession && <div className="session-menu-footer">
-              <button type="button" role="option" className="session-menu-item session-menu-new"
-                aria-selected={freshSession}
-                onClick={() => {
-                  onSessionTargetChange(freshSession ? undefined : { mode: "fresh" });
-                  setSessionMenuOpen(false);
-                }}>
-                <div className="session-menu-row">
-                  <MessageSquarePlus size={14} aria-hidden="true" />
-                  <strong>New {providerName[provider]} session</strong>
-                  {freshSession && <Check className="session-check" size={14} aria-hidden="true" />}
-                </div>
-                <span className="session-menu-preview">Fresh context · prior history available on demand</span>
-              </button>
-            </div>}
-          </Popover> : canStartFreshSession && <IconButton className="fresh-session-toggle"
-            label={freshSession ? `Keep current ${providerName[provider]} session` : `Start a fresh ${providerName[provider]} session`}
-            aria-pressed={freshSession} disabled={locked || steering}
-            onClick={() => onSessionTargetChange(freshSession ? undefined : { mode: "fresh" })}>
-            <MessageSquarePlus size={16} aria-hidden="true" />
-          </IconButton>}
-          {projectPicker && <Select className="composer-project" label="Choose a project" side="top"
-            value={projectPicker.projectId ?? ""} disabled={projectPicker.disabled}
-            onChange={(id) => projectPicker.onChange(id || null)}
-            options={[{ value: "", label: "No project" }, ...projectPicker.projects.map((project) => ({
-              value: project.id, label: project.name, detail: project.path, icon: <FolderGit2 size={14} aria-hidden="true" />,
-            }))]} />}
+                  <span className="session-menu-preview">Fresh context · prior history available on demand</span>
+                </button>
+              </div>}
+            </Popover> : canStartFreshSession && <IconButton className="fresh-session-toggle"
+              label={freshSession ? `Keep current ${providerName[provider]} session` : `Start a fresh ${providerName[provider]} session`}
+              aria-pressed={freshSession} disabled={locked || steering}
+              onClick={() => onSessionTargetChange(freshSession ? undefined : { mode: "fresh" })}>
+              <MessageSquarePlus size={16} aria-hidden="true" />
+            </IconButton>}
+            {projectPicker && <Select className="composer-project" label="Choose a project" side="top"
+              value={projectPicker.projectId ?? ""} disabled={projectPicker.disabled}
+              onChange={(id) => projectPicker.onChange(id || null)}
+              options={[{ value: "", label: "No project" }, ...projectPicker.projects.map((project) => ({
+                value: project.id, label: project.name, detail: project.path, icon: <Folder size={14} aria-hidden="true" />,
+              }))]} />}
+          </div>
           <div className="send-controls">
             <div className="composer-usage" role="group" aria-label={`${providerName[provider]} usage`}>
               <UsageRing label="Context window"
                 detail={freshSession ? `Starting a fresh ${providerName[provider]} session` : contextDetail}
-                icon={Layers}
                 percent={freshSession ? 0 : contextPercent === undefined ? undefined : Math.min(100, contextPercent)}
                 tone={freshSession ? "fresh" : contextPercent === undefined ? undefined : contextPercent >= 95 ? "danger" : contextPercent >= 80 ? "warning" : undefined} />
-              {quota?.fiveHour && <QuotaReading label="5-hour quota" icon={Clock} window={quota.fiveHour} />}
-              {quota?.weekly && <QuotaReading label="Weekly quota" icon={CalendarDays} window={quota.weekly} />}
+              {quota?.fiveHour && <QuotaReading label="5-hour quota" window={quota.fiveHour} />}
+              {quota?.weekly && <QuotaReading label="Weekly quota" window={quota.weekly} />}
             </div>
 
             <PermissionSelect compact value={permissionMode} disabled={permissionSaving} onChange={onPermissionChanged} />
-            {steerByDefault ? <Button variant="ghost" disabled={draftUnavailable || !permissionMode} onClick={submit}
-              title="Queue this message for a new turn">Queue</Button>
-              : steerTurn && <Button variant="ghost" disabled={draftUnavailable} onClick={steerTurn}
-                title="Send to the running turn">Steer</Button>}
+            {steerByDefault && <Button variant="ghost" disabled={draftUnavailable || !permissionMode} onClick={submit}
+              title="Queue this message for a new turn">Queue</Button>}
             {stopTurn && <IconButton className="stop-turn" label="Stop turn" shortcut={<kbd>Esc</kbd>} aria-keyshortcuts="Escape"
               onClick={stopTurn}><Square size={12} fill="currentColor" /></IconButton>}
-            <Tooltip text={queueBlocked ? "Queueing is unavailable" : sendLabel}><button className="send-button" type="submit"
-              aria-label={sendLabel} disabled={draftUnavailable || (!steerByDefault && (!permissionMode || queueBlocked))}>
-              {steerByDefault ? <CornerUpRight size={18} /> : queueing ? <ListPlus size={18} /> : <ArrowUp size={20} />}
-            </button></Tooltip>
+            <div className="send-actions">
+              <Tooltip side="left" text={queueBlocked ? "Queueing is unavailable" : sendLabel}><button className="send-button" type="submit"
+                aria-label={sendLabel} disabled={draftUnavailable || (!steerByDefault && (!permissionMode || queueBlocked))}>
+                {steerByDefault ? <CornerUpRight size={18} /> : queueing ? <ListPlus size={18} /> : <ArrowUp size={16} />}
+              </button></Tooltip>
+              {!locked && <div className="send-attachment">
+                <IconButton label="Attach files" onClick={() => picker.current?.click()}>
+                  <Paperclip size={15} aria-hidden="true" />
+                </IconButton>
+              </div>}
+            </div>
           </div>
         </div>
       </form>

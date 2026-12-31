@@ -1,7 +1,7 @@
 import { lazy, Suspense, useEffect, useRef, useState } from "react";
 import { isTauri } from "@tauri-apps/api/core";
 import { PanelResize } from "./PanelResize.tsx";
-import { ChevronDown, ChevronRight, CodeXml, ExternalLink, Search, ArrowLeftRight, Check, Maximize2, Minimize2, Copy, GitCompareArrows, PanelRightClose } from "lucide-react";
+import { ChevronDown, ChevronRight, CodeXml, ExternalLink, Search, ArrowLeftRight, Check, Maximize2, Minimize2, Copy, GitCompareArrows, PanelRight } from "lucide-react";
 import { Button, IconButton, Input, SegmentedControl, Select } from "./components/ui/Controls.tsx";
 import { ChangedFileRow } from "./components/ui/FilePresentation.tsx";
 import { useCopy } from "./components/ui/Feedback.tsx";
@@ -48,7 +48,7 @@ const viewOptions = [
   { value: "divergence", label: "A vs B" }, { value: "left", label: "A vs Base" }, { value: "right", label: "B vs Base" },
 ] as const;
 
-export function Diff({ changes, turnId, threadId, leafId, checkpoint, initialScope, fileRequest, variants, initialLeft, apply, close, overlay, width, resize, displaySplit, expanded, toggleExpanded }: {
+export function Diff({ changes, turnId, threadId, leafId, checkpoint, initialScope, fileRequest, variants, initialLeft, apply, close, overlay, width, resize, expanded, toggleExpanded }: {
   changes: Change[];
   turnId?: string;
   threadId: string;
@@ -63,7 +63,6 @@ export function Diff({ changes, turnId, threadId, leafId, checkpoint, initialSco
   overlay: boolean;
   width: number;
   resize: (width: number) => void;
-  displaySplit: (split: boolean) => void;
   expanded: boolean;
   toggleExpanded: () => void;
 }) {
@@ -157,20 +156,20 @@ export function Diff({ changes, turnId, threadId, leafId, checkpoint, initialSco
   }}>
     {!expanded && <PanelResize panel="diff" width={width} update={resize} />}
     <header className="diff-header" data-tauri-drag-region={overlay ? "deep" : undefined}>
-      <div className="diff-title"><GitCompareArrows size={17} /><h2>Changes</h2><span className="count">{files.length}</span></div>
+      <div className="diff-title"><GitCompareArrows size={14} /><h2>Changes</h2><span className="count">{files.length}</span></div>
       <div className="diff-modes">
         {comparing ? <SegmentedControl label="Compare variants" value={comparison} options={viewOptions} onChange={setComparison} />
           : turnId && <SegmentedControl label="Changes scope" value={scope}
             options={[{ value: "turn", label: "Turn" }, { value: "thread", label: "All" }]} onChange={setScope} />}
       </div>
       <IconButton onClick={toggleExpanded} label={expanded ? "Restore changes width" : "Expand changes"}>
-        {expanded ? <Minimize2 size={16} /> : <Maximize2 size={16} />}
+        {expanded ? <Minimize2 size={14} /> : <Maximize2 size={14} />}
       </IconButton>
-      <IconButton onClick={close} label="Close changes"><PanelRightClose size={17} /></IconButton>
+      <IconButton onClick={close} label="Close changes"><PanelRight size={15} /></IconButton>
     </header>
     {comparing && <div className="diff-pair">
       <span>A</span><Select label="Variant A" value={left!} options={options.filter(({ value }) => value !== right)} onChange={setLeft} />
-      <IconButton label="Swap variants" onClick={() => { setLeft(right); setRight(left); }}><ArrowLeftRight size={14} /></IconButton>
+      <IconButton label="Swap variants" onClick={() => { setLeft(right); setRight(left); }}><ArrowLeftRight size={13} /></IconButton>
       <span>B</span><Select label="Variant B" value={right!} options={options.filter(({ value }) => value !== left)} onChange={setRight} />
     </div>}
     {error && <p className="patch-empty" role="alert">{error}</p>}
@@ -195,7 +194,7 @@ export function Diff({ changes, turnId, threadId, leafId, checkpoint, initialSco
     {chosen ? <div className="patch">
         <div className="patch-title"><CodeXml size={15} /><span title={chosen.path}>{chosenName}</span>
           {!!patch && /^@@ /m.test(patch) && <SegmentedControl label="Diff layout" value={style}
-            options={[{ value: "unified", label: "Unified" }, { value: "split", label: "Split" }]} onChange={(layout) => { setStyle(layout); displaySplit(layout === "split"); }} />}
+            options={[{ value: "unified", label: "Unified" }, { value: "split", label: "Split" }]} onChange={setStyle} />}
           {patch && <IconButton label="Copy patch" onClick={() => void copy(patch, "Patch copied")}><Copy size={15} /></IconButton>}
           {isTauri() && chosen.status !== "D" && !patch?.includes("\ndeleted file mode ") && <IconButton label="Open file in editor" onClick={() => {
             void api("/open-link", { href: projectFileHref(chosen.path), threadId }).catch((failure) => setError(String(failure)));

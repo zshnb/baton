@@ -240,7 +240,8 @@ fn setup(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
     let window = window
         .title_bar_style(tauri::TitleBarStyle::Overlay)
         .hidden_title(true)
-        .traffic_light_position(tauri::LogicalPosition::new(14.0, 14.0))
+        // Wry treats y as a title bar inset, so this centers the buttons in the 48px sidebar header.
+        .traffic_light_position(tauri::LogicalPosition::new(16.0, 26.0))
         .transparent(true)
         .effects(tauri::window::EffectsBuilder::new().effect(tauri::window::Effect::Sidebar).build());
     let is_preview_blob = is_workspace_blob.clone();

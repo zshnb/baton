@@ -20,10 +20,12 @@ export function Button({ variant = "secondary", loading, className, children, ty
   </button>;
 }
 
-export function Tooltip({ text, shortcut, children }: { text: string; shortcut?: ReactNode; children: ReactElement }) {
+export function Tooltip({ text, shortcut, side, children }: {
+  text: string; shortcut?: ReactNode; side?: "top" | "right" | "bottom" | "left"; children: ReactElement;
+}) {
   return <BaseTooltip.Root>
     <BaseTooltip.Trigger render={children} />
-    <BaseTooltip.Portal><BaseTooltip.Positioner sideOffset={7} collisionPadding={8} className="tooltip-positioner">
+    <BaseTooltip.Portal><BaseTooltip.Positioner side={side} sideOffset={7} collisionPadding={8} className="tooltip-positioner">
       <BaseTooltip.Popup className="ui-tooltip"><span>{text}</span>{shortcut}</BaseTooltip.Popup>
     </BaseTooltip.Positioner></BaseTooltip.Portal>
   </BaseTooltip.Root>;

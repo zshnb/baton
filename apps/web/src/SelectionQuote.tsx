@@ -50,7 +50,8 @@ export function SelectionQuote({ scroll, add }: {
       const text = selection.toString();
       const rect = range.getBoundingClientRect();
       const bounds = view.getBoundingClientRect();
-      if (!text.trim() || rect.bottom <= bounds.top || rect.top >= bounds.bottom ||
+      const inset = Number.parseFloat(getComputedStyle(view).scrollPaddingTop) || 0;
+      if (!text.trim() || rect.bottom <= bounds.top + inset || rect.top >= bounds.bottom ||
           rect.right <= bounds.left || rect.left >= bounds.right) return setPill(undefined);
       const code = start.closest(".code-card");
       const language = code?.contains(end) ? code.getAttribute("data-language") : null;
@@ -59,7 +60,7 @@ export function SelectionQuote({ scroll, add }: {
       const location = turnId.startsWith("pending:") ? undefined : messageLocation(start, end);
       const above = rect.top - bounds.top - 38;
       setPill({
-        top: above >= 0 ? above : Math.min(bounds.height - 32, rect.bottom - bounds.top + 8),
+        top: Math.max(inset, above >= inset ? above : Math.min(bounds.height - 32, rect.bottom - bounds.top + 8)),
         left: Math.max(46, Math.min(bounds.width - 46, rect.left + rect.width / 2 - bounds.left)),
         quote: { text, turnId, source, location,
           language: language === null ? undefined : language === "Code" ? "" : language },
