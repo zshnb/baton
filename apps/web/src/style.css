@@ -454,6 +454,22 @@ a.file-attachment:hover { background: var(--hover); }
 .diagram-preview img { display: block; margin: auto; max-width: none; }
 :root[data-theme="dark"] .diagram-preview img { filter: invert(1) hue-rotate(180deg); }
 .code-card pre:focus-visible { outline-offset: -3px; }
+.artifact-toolbar { flex-wrap: wrap; gap: 4px 8px; min-height: 38px; }
+.artifact-toolbar strong { display: inline-flex; align-items: center; gap: 7px; margin-inline-end: auto; font: 600 12px system-ui; }
+.artifact-views, .artifact-actions { display: flex; align-items: center; gap: 2px; }
+.artifact-views .button { min-height: 26px; padding: 3px 8px; font: 12px system-ui; }
+.artifact-views .button[aria-pressed="true"] { background: var(--hover); color: var(--text); }
+.artifact-actions .icon-button { width: 28px; height: 28px; }
+.artifact-frame { display: block; width: 100%; height: clamp(320px, 56vh, 620px); border: 0; background: white; }
+.artifact-placeholder { display: grid; min-height: 128px; place-items: center; background: var(--subtle); }
+.artifact-source pre { max-height: 25rem; overflow: auto; }
+.artifact-dialog[open] {
+  display: grid; grid-template-rows: auto minmax(0, 1fr); position: fixed; inset: 0; margin: auto;
+  overflow: hidden; padding: 0; width: calc(100% - 24px); height: calc(100% - 24px); max-width: none; max-height: none;
+  border: 1px solid var(--border); border-radius: var(--r-lg); background: var(--elevated); color: var(--text);
+}
+.artifact-dialog::backdrop { background: var(--backdrop); }
+.artifact-dialog .artifact-frame { height: 100%; }
 .activities { display: grid; gap: 4px; padding-inline-start: 12px; margin: 4px 8px 8px; border-inline-start: 1.5px solid var(--border); }
 .activities > .activity { position: relative; }
 .activities > .activity::before {

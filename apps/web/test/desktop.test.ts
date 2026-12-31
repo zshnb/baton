@@ -95,7 +95,14 @@ test("the desktop service gates requests, checks updates, persists appearance an
       assert.match(page.headers.get("content-security-policy") ?? "", /frame-ancestors 'none'/);
       assert.match(page.headers.get("content-security-policy") ?? "", /script-src 'self'; style-src 'self' 'unsafe-inline'; worker-src 'self' blob:/);
       assert.match(page.headers.get("content-security-policy") ?? "", /img-src 'self' blob: https:/);
+      assert.ok(page.headers.get("content-security-policy")?.includes(`frame-src ${prefix}/artifact-preview`));
       assert.match(await page.text(), /content="light dark" data-desktop/);
+      assert.equal((await fetch(`${origin}/artifact-preview`)).status, 404);
+      const runner = await fetch(`${prefix}/artifact-preview`);
+      assert.equal(runner.status, 200);
+      assert.equal(runner.headers.get("referrer-policy"), "no-referrer");
+      assert.match(runner.headers.get("content-security-policy") ?? "", /^default-src 'none'; .*frame-src blob:; frame-ancestors 'self'$/);
+      assert.match(await runner.text(), /sandbox="allow-scripts" referrerpolicy="no-referrer"/);
       const asset = await fetch(`${prefix}/assets/sample.js`);
       assert.match(asset.headers.get("content-type") ?? "", /javascript/);
       assert.equal(await asset.text(), "export {};");

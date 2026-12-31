@@ -1,4 +1,5 @@
 import { ConversationNavigator, type JumpRef } from "./ConversationNavigator.tsx";
+import { ArtifactPreview } from "./ArtifactPreview.tsx";
 import { SelectionQuote } from "./SelectionQuote.tsx";
 import { splitPrompt, type DraftQuote } from "./quotes.ts";
 import { Fragment, lazy, memo, Suspense, useCallback, useEffect, useDeferredValue, useId, useLayoutEffect, useMemo, useRef, useState } from "react";
@@ -481,17 +482,6 @@ function TurnTime({ start, end, running, progress, waiting }: {
   </>;
 }
 
-const markdownComponents: Components = {
-  ...conversationMarkdown.components,
-  pre: ({ children, node }) => {
-    const code = node?.children[0];
-    if (code?.type !== "element" || code.tagName !== "code") return <pre>{children}</pre>;
-    const language = String(code.properties.className ?? "").match(/language-([^\s,]+)/)?.[1] ?? "Code";
-    const source = code.children.map((child) => child.type === "text" ? child.value : "").join("");
-    return <CodeCard language={language} source={source}>{children}</CodeCard>;
-  },
-};
-
 export type PendingTurn = Turn & { preparing?: boolean; filePreviews: { name: string; src?: string }[] };
 
 function CommandLog({ turnId, commandId }: { turnId: string; commandId: string }) {
@@ -922,8 +912,19 @@ const TurnItem = memo(function TurnItem({ turn, pending, sessionNumber, multiSes
         return target ? () => showDiff(target, path) : undefined;
       } : undefined} />;
   }, [changes, findChangedTurn, gitBranch, id, showDiff, threadId, workspacePath]);
+  const completed = turn.status === "completed";
   const replyComponents = useMemo<Components>(() => ({
-    ...markdownComponents,
+    ...conversationMarkdown.components,
+    pre: ({ children, node }) => {
+      const code = node?.children[0];
+      if (code?.type !== "element" || code.tagName !== "code") return <pre>{children}</pre>;
+      const language = String(code.properties.className ?? "").match(/language-([^\s,]+)/)?.[1] ?? "Code";
+      const source = code.children.map((child) => child.type === "text" ? child.value : "").join("");
+      if (completed && language.toLowerCase() === "artifact" && source.trim()) {
+        return <ArtifactPreview key={source} source={source} />;
+      }
+      return <CodeCard language={language} source={source}>{children}</CodeCard>;
+    },
     a: ({ node, ...props }) => {
       const file = props.href && isProjectFileLink(props.href) ? projectFileLocation(props.href) : undefined;
       if (hasImageChild(node as HastNode | undefined)) {
@@ -943,7 +944,7 @@ const TurnItem = memo(function TurnItem({ turn, pending, sessionNumber, multiSes
       <MarkdownImage src={src} alt={alt} title={title} threadId={threadId} turnId={id} workspacePath={workspacePath}
         registerImage={registerMarkdownImage} openGallery={openMarkdownGallery} findViewDiff={findDiffForPath} />
     ),
-  }), [findDiffForPath, id, openMarkdownGallery, registerMarkdownImage, renderFile, threadId, workspacePath]);
+  }), [completed, findDiffForPath, id, openMarkdownGallery, registerMarkdownImage, renderFile, threadId, workspacePath]);
 
   const dividerLabel = turn.freshSession
     ? `New ${providerName[turn.provider]} session${sessionNumber ? ` #${sessionNumber}` : ""}`

@@ -1,5 +1,6 @@
 import { defineConfig, type Plugin } from "vite";
 import { createApi } from "./server/api.ts";
+import { serveArtifactPreview } from "./server/artifact-preview.ts";
 import { openExternalUrl } from "./server/links.ts";
 
 function baton(): Plugin {
@@ -8,10 +9,12 @@ function baton(): Plugin {
     name: "baton-local-api",
     configureServer(server) {
       service = createApi({ openUrl: openExternalUrl });
+      server.middlewares.use(serveArtifactPreview);
       server.middlewares.use(service.handle);
     },
     configurePreviewServer(server) {
       service = createApi({ openUrl: openExternalUrl });
+      server.middlewares.use(serveArtifactPreview);
       server.middlewares.use(service.handle);
       server.httpServer.once("close", () => { void service?.close(); });
     },

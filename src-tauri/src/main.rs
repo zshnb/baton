@@ -204,6 +204,11 @@ fn setup(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
     let image_prefix = format!("{prefix}api/images/");
     let page = format!("http://127.0.0.1:{}{}", endpoint.port, prefix).parse()?;
     let port = endpoint.port;
+    let blob_origin = format!("http://127.0.0.1:{port}/");
+    let is_uuid = |id: &str| id.len() == 36 && id.bytes().all(|byte| byte.is_ascii_hexdigit() || byte == b'-');
+    let is_workspace_blob = move |url: &Url| {
+        url.scheme() == "blob" && url.path().strip_prefix(&blob_origin).is_some_and(is_uuid)
+    };
     let capability = CapabilityBuilder::new("desktop-workspace")
         .local(false)
         .remote(format!("http://127.0.0.1:{port}/*"))
@@ -238,12 +243,13 @@ fn setup(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
         .traffic_light_position(tauri::LogicalPosition::new(14.0, 14.0))
         .transparent(true)
         .effects(tauri::window::EffectsBuilder::new().effect(tauri::window::Effect::Sidebar).build());
+    let is_preview_blob = is_workspace_blob.clone();
     let window = window
         .on_navigation(move |url| {
-            let local = url.scheme() == "http"
+            let local = is_preview_blob(url) || (url.scheme() == "http"
                 && url.host_str() == Some("127.0.0.1")
                 && url.port() == Some(port)
-                && url.path().starts_with(&prefix);
+                && url.path().starts_with(&prefix));
             if !local {
                 open_external_link(&url);
             }
@@ -255,12 +261,11 @@ fn setup(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
         })
         .on_download(move |_, event| match event {
             DownloadEvent::Requested { url, .. } => {
-                let is_uuid = |id: &str| id.len() == 36 && id.bytes().all(|byte| byte.is_ascii_hexdigit() || byte == b'-');
-                url.scheme() == "http"
+                is_workspace_blob(&url) || (url.scheme() == "http"
                     && url.host_str() == Some("127.0.0.1")
                     && url.port() == Some(port)
                     && (url.path().strip_prefix(&attachment_prefix).is_some_and(is_uuid)
-                        || url.path().strip_prefix(&image_prefix).is_some_and(is_uuid))
+                        || url.path().strip_prefix(&image_prefix).is_some_and(is_uuid)))
             }
             _ => true,
         })

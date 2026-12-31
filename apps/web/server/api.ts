@@ -6,6 +6,7 @@ import { isAbsolute, join, sep } from "node:path";
 import { gt, parse as parseVersion } from "semver";
 import { z } from "zod";
 import { NativeSessionActiveWriterError, NativeSessionReferencedError, NativeSessionUnavailableError, type HarnessDriver, type HarnessSession, type PermissionMode, type Quota } from "@baton/harness";
+import { artifactInstructions } from "../artifact.ts";
 import { attachmentLimit, exceedsAttachmentSize, maxAttachmentBytes, turnContentType } from "../src/attachments.ts";
 import { imageTypes, maxImageBytes, maxPreviewImageBytes, type DisplayImageType, type ImageType } from "../src/images.ts";
 import { isProjectFileLink } from "../src/links.ts";
@@ -1036,7 +1037,7 @@ export function createApi(options: {
       }
       const withSkills = await skillInput(input.prompt, staged?.context);
       run.signal.signal.throwIfAborted();
-      const turnInput = { ...withSkills, handoffNotice, ...(images.length ? { images } : {}) };
+      const turnInput = { ...withSkills, handoffNotice, hostNotice: artifactInstructions, ...(images.length ? { images } : {}) };
       origin = {};
       const steer = entry.session.steer?.bind(entry.session);
       if (steer) {

@@ -44,7 +44,8 @@ test("streams Codex message boundaries, thinking and command output and steers t
       if (method === "project/list") return send({ id, result: { data: [] } });
       if (method === "initialize") return send({ id, result: {} });
       if (method === "turn/start") {
-        assert.equal(params.input[0].text, "Do the work with $baton-fixture");
+        assert.match(params.input[0].text, /^\\[Baton preview capability\\]\\n/);
+        assert.ok(params.input[0].text.endsWith("\\n\\nCurrent request:\\nDo the work with $baton-fixture"));
         assert.deepEqual(params.input[1], { type: "skill", name: "baton-fixture",
           path: require("node:path").join(process.cwd(), ".agents/skills/baton-fixture/SKILL.md") });
         send({ id, result: { turn: { id: "turn" } } });

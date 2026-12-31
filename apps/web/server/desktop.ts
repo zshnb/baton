@@ -1,10 +1,12 @@
 import { randomBytes } from "node:crypto";
 import { readdirSync } from "node:fs";
 import { readFile } from "node:fs/promises";
-import { createServer } from "node:http";
+import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import { homedir } from "node:os";
 import { delimiter, dirname, isAbsolute, join } from "node:path";
+import { artifactPreviewPath } from "../artifact.ts";
 import { createApi } from "./api.ts";
+import { serveArtifactPreview } from "./artifact-preview.ts";
 import { openExternalUrl } from "./links.ts";
 
 const web = process.argv[2];
@@ -48,7 +50,6 @@ const csp = [
 ].join("; ");
 
 const server = createServer((request, response) => {
-  response.setHeader("Content-Security-Policy", csp);
   response.setHeader("Referrer-Policy", "no-referrer");
   response.setHeader("X-Content-Type-Options", "nosniff");
   response.setHeader("Cache-Control", "no-store");
@@ -59,6 +60,11 @@ const server = createServer((request, response) => {
     return;
   }
   request.url = `/${request.url.slice(prefix.length)}`;
+  response.setHeader("Content-Security-Policy", `${csp}; frame-src http://127.0.0.1:${address.port}${prefix}${artifactPreviewPath}`);
+  serveArtifactPreview(request, response, () => serveWorkspace(request, response));
+});
+
+function serveWorkspace(request: IncomingMessage, response: ServerResponse) {
   api.handle(request, response, () => {
     if (request.method !== "GET" && request.method !== "HEAD") {
       response.writeHead(405).end();
@@ -88,7 +94,7 @@ const server = createServer((request, response) => {
       () => response.writeHead(404).end(),
     );
   });
-});
+}
 
 function shutdown() {
   server.close();

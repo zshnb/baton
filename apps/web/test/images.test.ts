@@ -74,13 +74,18 @@ for (const provider of ["codex", "antigravity", "deepseek"] as const) {
           case "session/set_mode": result({}); break;
           case "turn/start": case "session/prompt": {
             const content = codex ? params.input : params.prompt;
+            assert.equal(content[0].type, "text");
+            assert.match(content[0].text, /^\\[Baton preview capability\\]\\n/);
+            assert.match(content[0].text, /Decide from the user's intent and conversation context/);
+            assert.ok(content[0].text.includes('code fence labeled \\x60artifact\\x60'));
             if (deepseek && !imageSupported) {
               assert.equal(content.length, 1);
+              assert.ok(content[0].text.endsWith("\\n\\nCurrent request:\\nStart with text."));
               result({ stopReason: "end_turn" });
               break;
             }
-            assert.equal(content[0].type, "text");
-            assert.equal(content[0].text, codex ? "See the attached images." : "Inspect the screenshot.");
+            const request = codex ? "See the attached images." : "Inspect the screenshot.";
+            assert.ok(content[0].text.endsWith("\\n\\nCurrent request:\\n" + request));
             assert.deepEqual(content[1], codex
               ? { type: "image", url: "data:" + image.mimeType + ";base64," + image.data }
               : { type: "image", mimeType: image.mimeType, data: image.data });

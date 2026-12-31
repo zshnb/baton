@@ -101,10 +101,11 @@ export function stripImagePayloads(value: unknown, depth = 0): unknown {
   return out;
 }
 export type SkillReference = { name: string; path: string };
-export type TurnInput = { prompt: string; handoffNotice?: string; images?: PromptImage[]; skills?: SkillReference[] };
-export function formatTurnPrompt({ prompt, handoffNotice, images }: TurnInput): string {
+export type TurnInput = { prompt: string; handoffNotice?: string; hostNotice?: string; images?: PromptImage[]; skills?: SkillReference[] };
+export function formatTurnPrompt({ prompt, handoffNotice, hostNotice, images }: TurnInput): string {
   const text = !prompt.trim() && images?.length ? "See the attached images." : prompt;
-  return handoffNotice ? `${handoffNotice}\n\nCurrent request:\n${text}` : text;
+  const context = [hostNotice, handoffNotice].filter(Boolean).join("\n\n");
+  return context ? `${context}\n\nCurrent request:\n${text}` : text;
 }
 export type ApprovalDecision = "allow" | "deny" | "cancel";
 export type PermissionMode = "auto" | "full-access";
